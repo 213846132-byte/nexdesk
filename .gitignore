@@ -1,0 +1,14 @@
+node_modules/
+dist/
+build/
+.turbo/
+*.log
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+native/NexDesk.WinBridge/bin/
+native/NexDesk.WinBridge/obj/
+apps/desktop-ui/dist/
+.nexdesk/

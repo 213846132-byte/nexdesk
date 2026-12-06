@@ -1,0 +1,684 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { once } from 'node:events';
+import test from 'node:test';
+import type { AddressInfo } from 'node:net';
+import { WebSocketServer } from 'ws';
+import type { AuditEvent, DeviceInfo } from '@nexdesk/protocol';
+import {
+  DEFAULT_OWNER_TOKEN,
+  DEFAULT_SERVER_URL,
+  loadConfig,
+  saveConfig,
+} from './config.js';
+import { FILE_CHUNK_SIZE, NexDeskClient } from './client.js';
+import { createLocalGateway } from './gateway.js';
+import { CliUsageError, parseCliArgs } from './cli.js';
+
+const ALL_SCOPES = [
+  'view_screen',
+  'input_control',
+  'file_transfer',
+  'shell_exec',
+  'ai_automation',
+] as const;
+
+const DEVICE_FIXTURE: DeviceInfo = {
+  deviceId: 'dev-1',
+  name: 'Unit Test PC',
+  hostname: 'unit-test-pc',
+  platform: 'win32',
+  arch: 'x64',
+  osVersion: '10.0.26100',
+  mode: 'owned',
+  online: true,
+  lastSeenAt: Date.now(),
+  endpoints: [{ kind: 'ipv4_lan', host: '127.0.0.1', port: 18790, priority: 1 }],
+  stream: {
+    apolloInstalled: true,
+    apolloRunning: false,
+    apolloPort: 47989,
+    virtualDisplayAvailable: true,
+    codecs: ['hevc', 'h264'],
+    maxFps: 144,
+    supports444: true,
+    supportsHdr: true,
+  },
+  grantedScopes: [...ALL_SCOPES],
+};
+
+const AUDIT_FIXTURE: AuditEvent = {
+  id: 'audit-1',
+  timestamp: Date.now(),
+  deviceId: 'dev-1',
+  sessionId: 'sess-1',
+  actor: 'human:test',
+  method: 'sys.info',
+  summary: 'unit test audit event',
+  riskLevel: 'safe',
+  status: 'ok',
+};
+
+interface MockUpload {
+  chunks: Buffer[];
+  totalSize: number;
+  expectedSha256?: string;
+}
+
+interface MockServer {
+  port: number;
+  messages: Array<Record<string, unknown>>;
+  uploads: Map<string, MockUpload>;
+  downloads: Map<string, Buffer>;
+  close(): Promise<void>;
+}
+
+async function startMockServer(): Promise<MockServer> {
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await once(wss, 'listening');
+  const address = wss.address() as AddressInfo;
+  const messages: Array<Record<string, unknown>> = [];
+  const uploads = new Map<string, MockUpload>();
+  const downloads = new Map<string, Buffer>();
+
+  wss.on('connection', (socket) => {
+    socket.on('message', (raw: Buffer) => {
+      const message = JSON.parse(raw.toString()) as Record<string, any>;
+      messages.push(message);
+
+      const reply = (payload: unknown): void => {
+        socket.send(JSON.stringify(payload));
+      };
+      const rpcOk = (result: unknown): void => {
+        reply({
+          type: 'rpc.response',
+          requestId: message.requestId,
+          sessionId: message.sessionId,
+          ok: true,
+          result,
+          durationMs: 1,
+        });
+      };
+      const rpcError = (code: string, text: string): void => {
+        reply({
+          type: 'rpc.response',
+          requestId: message.requestId,
+          sessionId: message.sessionId,
+          ok: false,
+          error: { code, message: text },
+          durationMs: 1,
+        });
+      };
+
+      switch (message.type) {
+        case 'controller.auth': {
+          reply({
+            type: 'controller.authed',
+            controllerId: message.controllerId,
+            hasOwnerAccess: true,
+            serverTime: Date.now(),
+          });
+          return;
+        }
+        case 'devices.list': {
+          reply({
+            type: 'devices.list.result',
+            requestId: message.requestId,
+            devices: [DEVICE_FIXTURE],
+          });
+          return;
+        }
+        case 'session.connect_owned': {
+          reply({
+            type: 'session.ready',
+            requestId: message.requestId,
+            sessionId: 'sess-1',
+            device: DEVICE_FIXTURE,
+            grantedScopes: message.requestedScopes ?? [...ALL_SCOPES],
+            directControlUrl: 'ws://127.0.0.1:18791/control',
+          });
+          reply({ type: 'audit.push', event: AUDIT_FIXTURE });
+          return;
+        }
+        case 'session.connect_assist': {
+          reply({
+            type: 'session.ready',
+            requestId: message.requestId,
+            sessionId: 'sess-assist',
+            device: DEVICE_FIXTURE,
+            grantedScopes: message.requestedScopes ?? [...ALL_SCOPES],
+          });
+          return;
+        }
+        case 'session.close': {
+          reply({
+            type: 'session.closed',
+            sessionId: message.sessionId,
+            reason: message.reason ?? 'closed',
+          });
+          return;
+        }
+        case 'rpc.request': {
+          const params = message.params as Record<string, any>;
+          switch (message.method) {
+            case 'shell.exec': {
+              rpcOk({
+                exitCode: 0,
+                stdout: 'mock stdout\n',
+                stderr: '',
+                durationMs: 1,
+                truncated: false,
+                shellUsed: 'pwsh',
+              });
+              return;
+            }
+            case 'fs.upload_chunk': {
+              const existing: MockUpload = uploads.get(params.path) ?? {
+                chunks: [] as Buffer[],
+                totalSize: params.totalSize,
+              };
+              existing.chunks.push(Buffer.from(params.dataBase64, 'base64'));
+              existing.totalSize = params.totalSize;
+              if (params.expectedSha256) {
+                existing.expectedSha256 = params.expectedSha256;
+              }
+              uploads.set(params.path, existing);
+              const bytesWritten = existing.chunks.reduce((sum, item) => sum + item.length, 0);
+              if (params.final) {
+                const sha256 = crypto
+                  .createHash('sha256')
+                  .update(Buffer.concat(existing.chunks))
+                  .digest('hex');
+                rpcOk({ path: params.path, bytesWritten, completed: true, sha256 });
+              } else {
+                rpcOk({ path: params.path, bytesWritten, completed: false });
+              }
+              return;
+            }
+            case 'fs.download_chunk': {
+              const data = downloads.get(params.path);
+              if (!data) {
+                rpcError('ENOENT', `mock file not found: ${params.path}`);
+                return;
+              }
+              const offset = Number(params.offset);
+              const chunkSize = Number(params.chunkSize ?? FILE_CHUNK_SIZE);
+              const chunk = data.subarray(offset, offset + chunkSize);
+              const eof = offset + chunk.length >= data.length;
+              rpcOk({
+                path: params.path,
+                offset,
+                totalSize: data.length,
+                dataBase64: chunk.toString('base64'),
+                eof,
+                // 与真实 Agent 行为一致：返回当前分片的 SHA-256。
+                sha256: crypto.createHash('sha256').update(chunk).digest('hex'),
+              });
+              return;
+            }
+            default: {
+              rpcError('UNKNOWN_METHOD', `mock does not implement ${String(message.method)}`);
+              return;
+            }
+          }
+        }
+        default:
+          return;
+      }
+    });
+  });
+
+  return {
+    port: address.port,
+    messages,
+    uploads,
+    downloads,
+    close: async () => {
+      for (const socket of wss.clients) {
+        socket.terminate();
+      }
+      await new Promise<void>((resolve) => {
+        wss.close(() => resolve());
+      });
+    },
+  };
+}
+
+test('loadConfig merges defaults, config file and environment with correct precedence', async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'nexdesk-config-'));
+  const keys = [
+    'NEXDESK_CONFIG_DIR',
+    'NEXDESK_SERVER',
+    'NEXDESK_OWNER_TOKEN',
+    'NEXDESK_CONTROLLER_LABEL',
+  ] as const;
+  const original = new Map(keys.map((key) => [key, process.env[key]]));
+
+  process.env.NEXDESK_CONFIG_DIR = directory;
+  delete process.env.NEXDESK_SERVER;
+  delete process.env.NEXDESK_OWNER_TOKEN;
+  delete process.env.NEXDESK_CONTROLLER_LABEL;
+
+  try {
+    const defaults = loadConfig();
+    assert.equal(defaults.serverUrl, DEFAULT_SERVER_URL);
+    assert.equal(defaults.ownerToken, DEFAULT_OWNER_TOKEN);
+    assert.equal(defaults.controllerLabel, os.hostname());
+
+    saveConfig({
+      serverUrl: 'ws://file.test:18790/ws',
+      ownerToken: 'file-token',
+      controllerLabel: 'file-label',
+    });
+
+    const stored = JSON.parse(
+      await fs.promises.readFile(path.join(directory, 'config.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    assert.deepEqual(stored, {
+      serverUrl: 'ws://file.test:18790/ws',
+      ownerToken: 'file-token',
+      controllerLabel: 'file-label',
+    });
+
+    const fromFile = loadConfig();
+    assert.equal(fromFile.serverUrl, 'ws://file.test:18790/ws');
+    assert.equal(fromFile.ownerToken, 'file-token');
+    assert.equal(fromFile.controllerLabel, 'file-label');
+
+    process.env.NEXDESK_SERVER = 'ws://env.test/ws';
+    process.env.NEXDESK_OWNER_TOKEN = 'env-token';
+    const fromEnv = loadConfig();
+    assert.equal(fromEnv.serverUrl, 'ws://env.test/ws');
+    assert.equal(fromEnv.ownerToken, 'env-token');
+    assert.equal(fromEnv.controllerLabel, 'file-label');
+
+    const overridden = loadConfig({
+      serverUrl: 'wss://override.test/ws',
+      controllerLabel: 'override-label',
+    });
+    assert.equal(overridden.serverUrl, 'wss://override.test/ws');
+    assert.equal(overridden.ownerToken, 'env-token');
+    assert.equal(overridden.controllerLabel, 'override-label');
+  } finally {
+    for (const key of keys) {
+      const value = original.get(key);
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('local gateway exposes MCP config, status and CORS preflight', async () => {
+  const gateway = await createLocalGateway({
+    port: 0,
+    autoConnect: false,
+    config: {
+      serverUrl: 'ws://127.0.0.1:9/ws',
+      ownerToken: 'gateway-token',
+      controllerLabel: 'gateway-test',
+    },
+    logger: () => undefined,
+  });
+
+  try {
+    const configResponse = await fetch(`${gateway.url}/api/mcp-config`);
+    assert.equal(configResponse.status, 200);
+    assert.equal(configResponse.headers.get('access-control-allow-origin'), '*');
+    const mcpConfig = (await configResponse.json()) as {
+      mcpServers: {
+        nexdesk: { command: string; args: string[]; env: Record<string, string> };
+      };
+    };
+    assert.ok(mcpConfig.mcpServers.nexdesk);
+    assert.ok(mcpConfig.mcpServers.nexdesk.command.length > 0);
+    assert.ok(mcpConfig.mcpServers.nexdesk.args[0]?.endsWith(path.join('dist', 'mcp.js')));
+    assert.equal(mcpConfig.mcpServers.nexdesk.env.NEXDESK_SERVER, 'ws://127.0.0.1:9/ws');
+    assert.equal(mcpConfig.mcpServers.nexdesk.env.NEXDESK_OWNER_TOKEN, 'gateway-token');
+    assert.equal(mcpConfig.mcpServers.nexdesk.env.NEXDESK_CONTROLLER_LABEL, 'gateway-test');
+
+    const statusResponse = await fetch(`${gateway.url}/api/status`);
+    assert.equal(statusResponse.status, 200);
+    const status = (await statusResponse.json()) as {
+      connectedToSignaling: boolean;
+      serverUrl: string;
+      hasOwnerAccess: boolean;
+      activeSessions: unknown[];
+    };
+    assert.equal(status.connectedToSignaling, false);
+    assert.equal(status.serverUrl, 'ws://127.0.0.1:9/ws');
+    assert.equal(status.hasOwnerAccess, false);
+    assert.deepEqual(status.activeSessions, []);
+
+    const preflight = await fetch(`${gateway.url}/api/config`, { method: 'OPTIONS' });
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get('access-control-allow-methods'), 'GET,POST,OPTIONS');
+    assert.equal(preflight.headers.get('access-control-allow-origin'), '*');
+
+    const badRequest = await fetch(`${gateway.url}/api/disconnect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(badRequest.status, 400);
+    const errorBody = (await badRequest.json()) as { error: string; code: string };
+    assert.equal(typeof errorBody.error, 'string');
+    assert.equal(errorBody.code, 'BAD_REQUEST');
+  } finally {
+    await gateway.close();
+  }
+});
+
+test('gateway proxies RPC and exposes full session/device views to the desktop UI', async () => {
+  const server = await startMockServer();
+  const gateway = await createLocalGateway({
+    port: 0,
+    autoConnect: true,
+    config: {
+      serverUrl: `ws://127.0.0.1:${server.port}/ws`,
+      ownerToken: 'gateway-owner',
+      controllerLabel: 'gateway-e2e',
+    },
+    logger: () => undefined,
+    reconnectDelayMs: 200,
+  });
+
+  const waitFor = async <T>(fn: () => Promise<T | undefined>, label: string): Promise<T> => {
+    const deadline = Date.now() + 5_000;
+    for (;;) {
+      const value = await fn();
+      if (value !== undefined) {
+        return value;
+      }
+      if (Date.now() > deadline) {
+        throw new Error(`timed out waiting for ${label}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  };
+
+  try {
+    await waitFor(async () => {
+      const status = (await (await fetch(`${gateway.url}/api/status`)).json()) as {
+        connectedToSignaling: boolean;
+      };
+      return status.connectedToSignaling ? status : undefined;
+    }, 'gateway signaling connection');
+
+    const connectResponse = await fetch(`${gateway.url}/api/connect/owned`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'dev-1', scopes: [...ALL_SCOPES] }),
+    });
+    assert.equal(connectResponse.status, 200);
+    const session = (await connectResponse.json()) as {
+      sessionId: string;
+      mode: string;
+      device: { deviceId: string; name: string };
+      grantedScopes: string[];
+    };
+    assert.equal(session.sessionId, 'sess-1');
+    assert.equal(session.mode, 'owned');
+    assert.equal(session.device.deviceId, 'dev-1');
+    assert.equal(session.device.name, 'Unit Test PC');
+
+    const rpcResponse = await fetch(`${gateway.url}/api/rpc`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: session.sessionId,
+        method: 'shell.exec',
+        params: { command: 'echo gateway' },
+        actor: 'human:desktop',
+      }),
+    });
+    assert.equal(rpcResponse.status, 200);
+    const rpcResult = (await rpcResponse.json()) as {
+      exitCode: number;
+      stdout: string;
+    };
+    assert.equal(rpcResult.exitCode, 0);
+    assert.equal(rpcResult.stdout, 'mock stdout\n');
+
+    const status = (await (await fetch(`${gateway.url}/api/status`)).json()) as {
+      activeSessions: Array<{ sessionId: string; device: { deviceId: string } }>;
+    };
+    assert.equal(status.activeSessions.length, 1);
+    assert.equal(status.activeSessions[0]?.sessionId, 'sess-1');
+    assert.equal(status.activeSessions[0]?.device.deviceId, 'dev-1');
+
+    const mcpConfig = (await (await fetch(`${gateway.url}/api/mcp-config`)).json()) as {
+      mcpServers: Record<string, unknown>;
+      cliHint: string;
+    };
+    assert.equal(typeof mcpConfig.cliHint, 'string');
+    assert.ok(mcpConfig.cliHint.includes('mcp.js'));
+
+    const abort = new AbortController();
+    const sseResponse = await fetch(`${gateway.url}/api/events`, { signal: abort.signal });
+    assert.equal(sseResponse.headers.get('content-type'), 'text/event-stream; charset=utf-8');
+    assert.equal(sseResponse.headers.get('access-control-allow-origin'), '*');
+    const reader = sseResponse.body?.getReader();
+    assert.ok(reader);
+    const firstChunk = await reader.read();
+    const sseText = new TextDecoder().decode(firstChunk.value);
+    assert.ok(sseText.includes('"type":"status"'));
+    abort.abort();
+    await reader.cancel().catch(() => undefined);
+  } finally {
+    await gateway.close();
+    await server.close();
+  }
+});
+
+test('parseCliArgs parses all core subcommands and rejects invalid flags', () => {
+  assert.deepEqual(parseCliArgs([]), { kind: 'help' });
+  assert.deepEqual(parseCliArgs(['devices', '--json']), { kind: 'devices', json: true });
+
+  assert.deepEqual(parseCliArgs(['config', 'show', '--json']), {
+    kind: 'config-show',
+    json: true,
+  });
+  assert.deepEqual(parseCliArgs(['config', 'set', '--server', 'ws://x/ws', '--token', 'tok']), {
+    kind: 'config-set',
+    serverUrl: 'ws://x/ws',
+    ownerToken: 'tok',
+  });
+
+  const execCommand = parseCliArgs([
+    'exec',
+    'dev-1',
+    'Get-Date',
+    '--pin',
+    '123456',
+    '--shell',
+    'pwsh',
+    '--cwd',
+    'C:\\work',
+  ]);
+  assert.equal(execCommand.kind, 'exec');
+  if (execCommand.kind === 'exec') {
+    assert.equal(execCommand.target, 'dev-1');
+    assert.equal(execCommand.command, 'Get-Date');
+    assert.equal(execCommand.pin, '123456');
+    assert.equal(execCommand.shell, 'pwsh');
+    assert.equal(execCommand.cwd, 'C:\\work');
+  }
+
+  const fsPush = parseCliArgs([
+    'fs',
+    'push',
+    'dev-1',
+    'C:\\local\\a.txt',
+    'C:\\remote\\a.txt',
+    '--pin',
+    '111111',
+  ]);
+  assert.equal(fsPush.kind, 'fs-push');
+  if (fsPush.kind === 'fs-push') {
+    assert.equal(fsPush.localPath, 'C:\\local\\a.txt');
+    assert.equal(fsPush.remotePath, 'C:\\remote\\a.txt');
+    assert.equal(fsPush.pin, '111111');
+  }
+
+  const fsList = parseCliArgs(['fs', 'ls', 'dev-1', 'C:\\work', '--hidden', '--json']);
+  assert.equal(fsList.kind, 'fs-ls');
+  if (fsList.kind === 'fs-ls') {
+    assert.equal(fsList.remotePath, 'C:\\work');
+    assert.equal(fsList.includeHidden, true);
+    assert.equal(fsList.json, true);
+  }
+
+  const screen = parseCliArgs([
+    'screen',
+    'dev-1',
+    '--out',
+    'shot.jpg',
+    '--format',
+    'jpeg',
+    '--display',
+    '1',
+  ]);
+  assert.equal(screen.kind, 'screen');
+  if (screen.kind === 'screen') {
+    assert.equal(screen.out, 'shot.jpg');
+    assert.equal(screen.format, 'jpeg');
+    assert.equal(screen.displayIndex, 1);
+  }
+
+  const hotkey = parseCliArgs(['input', 'hotkey', 'dev-1', 'ctrl+shift+s']);
+  assert.equal(hotkey.kind, 'input-hotkey');
+  if (hotkey.kind === 'input-hotkey') {
+    assert.deepEqual(hotkey.keys, ['ctrl', 'shift', 's']);
+  }
+
+  const stream = parseCliArgs([
+    'stream',
+    'prepare',
+    'dev-1',
+    '--fps',
+    '120',
+    '--444',
+    '--hdr',
+    '--virtual',
+  ]);
+  assert.equal(stream.kind, 'stream-prepare');
+  if (stream.kind === 'stream-prepare') {
+    assert.equal(stream.fps, 120);
+    assert.equal(stream.chroma444, true);
+    assert.equal(stream.hdr, true);
+    assert.equal(stream.virtualDisplay, true);
+    assert.equal(stream.privacyScreen, false);
+  }
+
+  const gateway = parseCliArgs(['gateway', '--port', '19000']);
+  assert.deepEqual(gateway, { kind: 'gateway', port: 19000, host: '127.0.0.1' });
+
+  assert.throws(() => parseCliArgs(['devices', '--bogus']), CliUsageError);
+  assert.throws(() => parseCliArgs(['fs', 'push', 'dev-1']), CliUsageError);
+  assert.throws(() => parseCliArgs(['exec', 'dev-1']), CliUsageError);
+});
+
+test('NexDeskClient authenticates, runs RPC and transfers files via mock signaling server', async () => {
+  const server = await startMockServer();
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'nexdesk-client-'));
+  const client = new NexDeskClient({
+    serverUrl: `ws://127.0.0.1:${server.port}/ws`,
+    ownerToken: 'owner-secret',
+    controllerLabel: 'unit-test-controller',
+    controllerId: 'ctl_unit_test',
+    requestTimeoutMs: 5_000,
+  });
+
+  try {
+    const auditPromise = new Promise<AuditEvent>((resolve) => {
+      client.on('audit', resolve);
+    });
+
+    await client.connect();
+    assert.equal(client.connected, true);
+    assert.equal(client.hasOwnerAccess, true);
+    assert.equal(client.controllerId, 'ctl_unit_test');
+
+    const devices = await client.listDevices();
+    assert.equal(devices.length, 1);
+    assert.equal(devices[0]?.deviceId, 'dev-1');
+
+    const session = await client.connectOwned('dev-1', ['shell_exec', 'file_transfer']);
+    assert.equal(session.sessionId, 'sess-1');
+    assert.equal(session.mode, 'owned');
+    assert.equal(session.device.name, 'Unit Test PC');
+    assert.equal(client.activeSessions.length, 1);
+
+    const auditEvent = await auditPromise;
+    assert.equal(auditEvent.id, 'audit-1');
+    assert.equal(auditEvent.method, 'sys.info');
+
+    const execResult = await client.rpc(
+      'sess-1',
+      'shell.exec',
+      { command: 'echo hi' },
+      'ai:mcp',
+    );
+    assert.equal(execResult.exitCode, 0);
+    assert.equal(execResult.stdout, 'mock stdout\n');
+
+    const execFrame = server.messages.find(
+      (message) => message.type === 'rpc.request' && message.method === 'shell.exec',
+    );
+    assert.ok(execFrame);
+    assert.equal(execFrame.actor, 'ai:mcp');
+
+    const localUpload = path.join(directory, 'upload.bin');
+    const uploadData = crypto.randomBytes(FILE_CHUNK_SIZE + 777);
+    await fs.promises.writeFile(localUpload, uploadData);
+
+    const pushResult = await client.pushFile(
+      'sess-1',
+      localUpload,
+      'C:\\remote\\upload.bin',
+      'ai:mcp',
+    );
+    assert.equal(pushResult.bytes, uploadData.length);
+    assert.equal(pushResult.chunks, 2);
+    assert.equal(
+      pushResult.sha256,
+      crypto.createHash('sha256').update(uploadData).digest('hex'),
+    );
+
+    const uploaded = server.uploads.get('C:\\remote\\upload.bin');
+    assert.ok(uploaded);
+    assert.equal(uploaded.chunks.length, 2);
+    assert.deepEqual(Buffer.concat(uploaded.chunks), uploadData);
+    assert.equal(uploaded.expectedSha256, pushResult.sha256);
+
+    const remoteData = Buffer.concat([
+      Buffer.from('nexdesk pull file content — 你好\n', 'utf8'),
+      crypto.randomBytes(FILE_CHUNK_SIZE * 2 + 123),
+    ]);
+    server.downloads.set('C:\\remote\\download.txt', remoteData);
+    const localDownload = path.join(directory, 'nested', 'download.txt');
+    const pullResult = await client.pullFile(
+      'sess-1',
+      'C:\\remote\\download.txt',
+      localDownload,
+      'ai:mcp',
+    );
+    assert.equal(pullResult.bytes, remoteData.length);
+    assert.equal(pullResult.checksumVerified, true);
+    assert.deepEqual(await fs.promises.readFile(localDownload), remoteData);
+
+    await client.disconnect('sess-1', 'test finished');
+    assert.equal(client.activeSessions.length, 0);
+  } finally {
+    await client.close();
+    await server.close();
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});

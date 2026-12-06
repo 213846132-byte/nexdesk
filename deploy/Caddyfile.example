@@ -1,0 +1,11 @@
+# NexDesk 自有域名信令中心反代配置示例 (Caddy)
+# 1. 将 ctrl.your-domain.com 同时解析 AAAA (你的 IPv6) 与 A (如有轻量云 IPv4 兜底)
+# 2. 启动信令服:
+#    NEXDESK_HOST=:: NEXDESK_PORT=18790 NEXDESK_OWNER_TOKEN="请换成你的强随机密钥" node apps/signaling-server/dist/index.js
+# 3. 使用本配置自动签发 HTTPS/WSS 证书
+
+ctrl.your-domain.com {
+    reverse_proxy [::1]:18790 {
+        header_up X-Real-IP {remote_host}
+    }
+}

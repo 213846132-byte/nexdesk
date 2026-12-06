@@ -1,0 +1,436 @@
+import type {
+  AgentMode,
+  AssistInvite,
+  AuditEvent,
+  DeviceInfo,
+  DisplayInfo,
+  NetworkEndpoint,
+  PermissionScope,
+  StreamCapabilities,
+  UiNode,
+  WindowInfo,
+} from './types.js';
+
+// ============================================================
+// RPC Method Contracts (Control Plane)
+// ============================================================
+
+export interface ShellExecParams {
+  command: string;
+  shell?: 'pwsh' | 'powershell' | 'cmd';
+  cwd?: string;
+  timeoutMs?: number;
+  env?: Record<string, string>;
+  allowConfirmBypass?: boolean;
+}
+
+export interface ShellExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  truncated: boolean;
+  shellUsed: string;
+}
+
+export interface FsListParams {
+  path: string;
+  includeHidden?: boolean;
+}
+
+export interface FsEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size: number;
+  mtimeMs: number;
+}
+
+export interface FsReadParams {
+  path: string;
+  encoding?: 'utf8' | 'base64';
+  maxBytes?: number;
+}
+
+export interface FsReadResult {
+  path: string;
+  encoding: 'utf8' | 'base64';
+  content: string;
+  size: number;
+  sha256: string;
+  truncated: boolean;
+}
+
+export interface FsWriteParams {
+  path: string;
+  content: string;
+  encoding?: 'utf8' | 'base64';
+  createDirs?: boolean;
+  append?: boolean;
+}
+
+export interface FsWriteResult {
+  path: string;
+  bytesWritten: number;
+  sha256: string;
+}
+
+export interface FsChunkUploadParams {
+  path: string;
+  offset: number;
+  dataBase64: string;
+  totalSize: number;
+  final: boolean;
+  expectedSha256?: string;
+}
+
+export interface FsChunkDownloadParams {
+  path: string;
+  offset: number;
+  chunkSize?: number;
+}
+
+export interface FsChunkDownloadResult {
+  path: string;
+  offset: number;
+  totalSize: number;
+  dataBase64: string;
+  eof: boolean;
+  sha256?: string;
+}
+
+export interface ScreenCaptureParams {
+  displayIndex?: number;
+  format?: 'png' | 'jpeg';
+  quality?: number;
+  maxWidth?: number;
+}
+
+export interface ScreenCaptureResult {
+  displayIndex: number;
+  width: number;
+  height: number;
+  mimeType: string;
+  base64: string;
+}
+
+export interface InputClickParams {
+  x: number;
+  y: number;
+  button?: 'left' | 'right' | 'middle';
+  doubleClick?: boolean;
+}
+
+export interface InputMoveParams {
+  x: number;
+  y: number;
+}
+
+export interface InputScrollParams {
+  deltaY: number;
+  deltaX?: number;
+  x?: number;
+  y?: number;
+}
+
+export interface InputTypeParams {
+  text: string;
+  pressEnter?: boolean;
+}
+
+export interface InputHotkeyParams {
+  keys: string[];
+}
+
+export interface StreamPrepareParams {
+  width?: number;
+  height?: number;
+  fps?: number;
+  bitrateKbps?: number;
+  chroma444?: boolean;
+  hdr?: boolean;
+  useVirtualDisplay?: boolean;
+  privacyScreen?: boolean;
+  clientName?: string;
+}
+
+export interface StreamPrepareResult {
+  ready: boolean;
+  reason?: string;
+  stream: StreamCapabilities;
+  recommendedEndpoint?: NetworkEndpoint;
+  candidates: NetworkEndpoint[];
+  moonlightArgs: string[];
+  directControlUrl?: string;
+}
+
+export interface RpcMethodMap {
+  'sys.info': {
+    params: Record<string, never> | undefined;
+    result: {
+      device: DeviceInfo;
+      uptimeSec: number;
+      cpuModel: string;
+      cpuCores: number;
+      totalMemMb: number;
+      freeMemMb: number;
+      displays: DisplayInfo[];
+    };
+  };
+  'shell.exec': {
+    params: ShellExecParams;
+    result: ShellExecResult;
+  };
+  'fs.list': {
+    params: FsListParams;
+    result: { path: string; entries: FsEntry[] };
+  };
+  'fs.read': {
+    params: FsReadParams;
+    result: FsReadResult;
+  };
+  'fs.write': {
+    params: FsWriteParams;
+    result: FsWriteResult;
+  };
+  'fs.mkdir': {
+    params: { path: string };
+    result: { path: string; created: boolean };
+  };
+  'fs.delete': {
+    params: { path: string; recursive?: boolean };
+    result: { path: string; deleted: boolean };
+  };
+  'fs.upload_chunk': {
+    params: FsChunkUploadParams;
+    result: { path: string; bytesWritten: number; completed: boolean; sha256?: string };
+  };
+  'fs.download_chunk': {
+    params: FsChunkDownloadParams;
+    result: FsChunkDownloadResult;
+  };
+  'screen.displays': {
+    params: Record<string, never> | undefined;
+    result: { displays: DisplayInfo[] };
+  };
+  'screen.capture': {
+    params: ScreenCaptureParams;
+    result: ScreenCaptureResult;
+  };
+  'ui.windows': {
+    params: Record<string, never> | undefined;
+    result: { windows: WindowInfo[] };
+  };
+  'ui.tree': {
+    params: { windowHandle?: string; maxDepth?: number };
+    result: { root: UiNode | null };
+  };
+  'input.click': {
+    params: InputClickParams;
+    result: { ok: true };
+  };
+  'input.move': {
+    params: InputMoveParams;
+    result: { ok: true };
+  };
+  'input.scroll': {
+    params: InputScrollParams;
+    result: { ok: true };
+  };
+  'input.type': {
+    params: InputTypeParams;
+    result: { ok: true };
+  };
+  'input.hotkey': {
+    params: InputHotkeyParams;
+    result: { ok: true };
+  };
+  'clipboard.get': {
+    params: Record<string, never> | undefined;
+    result: { text: string };
+  };
+  'clipboard.set': {
+    params: { text: string };
+    result: { ok: true };
+  };
+  'stream.prepare': {
+    params: StreamPrepareParams;
+    result: StreamPrepareResult;
+  };
+  'stream.pair_pin': {
+    params: { pin: string; clientName?: string };
+    result: { paired: boolean; message: string };
+  };
+  'net.probe': {
+    params: Record<string, never> | undefined;
+    result: {
+      endpoints: NetworkEndpoint[];
+      hasPublicIpv6: boolean;
+      hasEasyTier: boolean;
+      hasTailscale: boolean;
+    };
+  };
+  'audit.recent': {
+    params: { limit?: number };
+    result: { events: AuditEvent[] };
+  };
+}
+
+export type RpcMethod = keyof RpcMethodMap;
+
+// ============================================================
+// WebSocket Signaling & Tunnel Wire Frames
+// ============================================================
+
+export interface RpcRequestFrame<M extends RpcMethod = RpcMethod> {
+  type: 'rpc.request';
+  requestId: string;
+  sessionId: string;
+  actor: string;
+  method: M;
+  params: RpcMethodMap[M]['params'];
+}
+
+export interface RpcResponseFrame<M extends RpcMethod = RpcMethod> {
+  type: 'rpc.response';
+  requestId: string;
+  sessionId: string;
+  ok: boolean;
+  result?: RpcMethodMap[M]['result'];
+  error?: {
+    code: string;
+    message: string;
+    riskLevel?: 'confirm' | 'blocked';
+  };
+  durationMs?: number;
+}
+
+export type WireMessage =
+  // Handshake & Agent lifecycle
+  | {
+      type: 'agent.register';
+      deviceId: string;
+      name: string;
+      hostname: string;
+      platform: DeviceInfo['platform'];
+      arch: string;
+      osVersion: string;
+      mode: AgentMode;
+      ownerToken?: string;
+      endpoints: NetworkEndpoint[];
+      stream: StreamCapabilities;
+      directControlPort?: number;
+    }
+  | {
+      type: 'agent.registered';
+      deviceId: string;
+      assistInvite?: AssistInvite;
+      serverTime: number;
+    }
+  | {
+      type: 'agent.heartbeat';
+      deviceId: string;
+      endpoints?: NetworkEndpoint[];
+      stream?: StreamCapabilities;
+    }
+  | {
+      type: 'assist.refresh';
+      deviceId: string;
+    }
+  | {
+      type: 'assist.invite';
+      invite: AssistInvite;
+    }
+  | {
+      type: 'assist.request';
+      requestId: string;
+      sessionId: string;
+      controllerId: string;
+      controllerLabel: string;
+      requestedScopes: PermissionScope[];
+    }
+  | {
+      type: 'assist.decision';
+      requestId: string;
+      sessionId: string;
+      approved: boolean;
+      grantedScopes: PermissionScope[];
+      reason?: string;
+    }
+  | {
+      type: 'assist.revoke';
+      sessionId: string;
+      reason: string;
+    }
+  // Controller lifecycle
+  | {
+      type: 'controller.auth';
+      controllerId: string;
+      label: string;
+      ownerToken?: string;
+    }
+  | {
+      type: 'controller.authed';
+      controllerId: string;
+      hasOwnerAccess: boolean;
+      serverTime: number;
+    }
+  | {
+      type: 'devices.list';
+      requestId: string;
+    }
+  | {
+      type: 'devices.list.result';
+      requestId: string;
+      devices: DeviceInfo[];
+    }
+  | {
+      type: 'session.connect_owned';
+      requestId: string;
+      deviceId: string;
+      requestedScopes?: PermissionScope[];
+    }
+  | {
+      type: 'session.connect_assist';
+      requestId: string;
+      assistCode: string;
+      pin: string;
+      requestedScopes?: PermissionScope[];
+    }
+  | {
+      type: 'session.ready';
+      requestId: string;
+      sessionId: string;
+      device: DeviceInfo;
+      grantedScopes: PermissionScope[];
+      directControlUrl?: string;
+    }
+  | {
+      type: 'session.rejected';
+      requestId: string;
+      code: string;
+      message: string;
+    }
+  | {
+      type: 'session.close';
+      sessionId: string;
+      reason?: string;
+    }
+  | {
+      type: 'session.closed';
+      sessionId: string;
+      reason: string;
+    }
+  // RPC & Notifications
+  | RpcRequestFrame
+  | RpcResponseFrame
+  | {
+      type: 'audit.push';
+      event: AuditEvent;
+    }
+  | {
+      type: 'error';
+      code: string;
+      message: string;
+      requestId?: string;
+    };

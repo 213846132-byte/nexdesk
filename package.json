@@ -1,0 +1,26 @@
+{
+  "name": "nexdesk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Open-source ultra-low-latency remote desktop & AI-native remote control platform",
+  "license": "GPL-3.0-or-later",
+  "packageManager": "pnpm@11.7.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r --if-present build",
+    "test": "pnpm -r --if-present test",
+    "test:e2e": "node scripts/e2e-smoke.mjs",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "build:winbridge": "dotnet build native/NexDesk.WinBridge/NexDesk.WinBridge.csproj -c Release",
+    "dev:server": "pnpm --filter @nexdesk/signaling-server dev",
+    "dev:agent": "pnpm --filter @nexdesk/agent dev",
+    "dev:ui": "pnpm --filter @nexdesk/desktop-ui dev"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.2",
+    "typescript": "^5.8.2",
+    "@types/node": "^22.13.10"
+  }
+}

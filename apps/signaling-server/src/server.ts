@@ -1,0 +1,1736 @@
+import crypto from 'node:crypto';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { WebSocket, WebSocketServer } from 'ws';
+import {
+  ALL_PERMISSION_SCOPES,
+  DEFAULT_ASSIST_SCOPES,
+  REQUIRED_SCOPE_BY_METHOD,
+  assessCommandRisk,
+  formatHostForUrl,
+  generateAssistCode,
+  generateAssistPin,
+  hasRequiredScope,
+  normalizeAssistCode,
+} from '@nexdesk/protocol';
+import type {
+  AgentMode,
+  AssistInvite,
+  AuditEvent,
+  DeviceInfo,
+  EndpointKind,
+  NetworkEndpoint,
+  PermissionScope,
+  RiskLevel,
+  RpcMethod,
+  RpcRequestFrame,
+  RpcResponseFrame,
+  StreamCapabilities,
+  WireMessage,
+} from '@nexdesk/protocol';
+
+export const SIGNALING_SERVER_VERSION = '0.1.0';
+
+const DEFAULT_PORT = 18790;
+const DEFAULT_OWNER_TOKEN = 'nexdesk-dev-token';
+const DEFAULT_ASSIST_TTL_MS = 30 * 60 * 1000;
+const DEFAULT_ASSIST_APPROVAL_TIMEOUT_MS = 60 * 1000;
+const DEFAULT_MAX_AUDIT_EVENTS = 200;
+const MAX_ASSIST_PIN_ATTEMPTS = 5;
+const MAX_WS_PAYLOAD_BYTES = 32 * 1024 * 1024;
+
+const VALID_SCOPES = new Set<string>(ALL_PERMISSION_SCOPES);
+const ENDPOINT_KINDS = new Set<EndpointKind>(['ipv6', 'ipv4_lan', 'easytier', 'tailscale', 'relay']);
+const PLATFORMS = new Set<DeviceInfo['platform']>(['win32', 'android', 'linux', 'darwin']);
+
+const CORS_HEADERS: Record<string, string> = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'GET,POST,OPTIONS',
+  'access-control-allow-headers': 'Authorization,Content-Type',
+  'access-control-max-age': '86400',
+};
+
+export interface SignalingServerOptions {
+  /** Bind host. Defaults to NEXDESK_HOST or "::". */
+  host?: string;
+  /** Bind port. Defaults to NEXDESK_PORT or 18790. Use 0 for a random port in tests. */
+  port?: number;
+  /** Shared owner token. Defaults to NEXDESK_OWNER_TOKEN or "nexdesk-dev-token". */
+  ownerToken?: string;
+  /** How long an assist code/PIN stays valid. Defaults to 30 minutes. */
+  assistTtlMs?: number;
+  /** How long an assist request waits for the host decision. Defaults to 60 seconds. */
+  assistApprovalTimeoutMs?: number;
+  /** Number of audit events retained. Defaults to 200. */
+  maxAuditEvents?: number;
+  /** Optional diagnostic logger. */
+  logger?: (message: string) => void;
+}
+
+export interface SignalingAddress {
+  host: string;
+  port: number;
+  family: string;
+  ipv6: boolean;
+  httpUrl: string;
+  wsUrl: string;
+}
+
+export interface SignalingStats {
+  agentsOnline: number;
+  controllersOnline: number;
+  ownerControllers: number;
+  activeSessions: number;
+  pendingSessions: number;
+  assistCodesActive: number;
+  auditEventCount: number;
+  uptimeSec: number;
+  boundHost: string;
+  boundPort: number;
+  ipv6: boolean;
+}
+
+export interface SignalingServer {
+  server: http.Server;
+  wss: WebSocketServer;
+  start(): Promise<SignalingAddress>;
+  stop(): Promise<void>;
+  getStats(): SignalingStats;
+  getDevices(): DeviceInfo[];
+  getAuditEvents(): AuditEvent[];
+}
+
+type SessionKind = 'owned' | 'assist';
+type SessionStatus = 'pending' | 'active';
+
+interface AgentState {
+  ws: WebSocket;
+  deviceId: string;
+  name: string;
+  hostname: string;
+  platform: DeviceInfo['platform'];
+  arch: string;
+  osVersion: string;
+  mode: AgentMode;
+  endpoints: NetworkEndpoint[];
+  stream: StreamCapabilities;
+  directControlPort?: number;
+  registeredAt: number;
+  lastSeenAt: number;
+  remoteAddress?: string;
+  assistCode?: string;
+  activeSessionId?: string;
+}
+
+interface ControllerState {
+  ws: WebSocket;
+  controllerId: string;
+  label: string;
+  hasOwnerAccess: boolean;
+  authedAt: number;
+}
+
+interface AssistRecord {
+  code: string;
+  pin: string;
+  deviceId: string;
+  expiresAt: number;
+  failedAttempts: number;
+}
+
+interface SessionState {
+  sessionId: string;
+  requestId: string;
+  kind: SessionKind;
+  status: SessionStatus;
+  deviceId: string;
+  controller: WebSocket;
+  controllerId: string;
+  controllerLabel: string;
+  requestedScopes: PermissionScope[];
+  grantedScopes: PermissionScope[];
+  createdAt: number;
+  assistCode?: string;
+  approvalTimer?: ReturnType<typeof setTimeout>;
+}
+
+interface PendingRpc {
+  requestId: string;
+  sessionId: string;
+  deviceId: string;
+  controller: WebSocket;
+  actor: string;
+  method: RpcMethod;
+  riskLevel: RiskLevel;
+  summary: string;
+  startedAt: number;
+}
+
+interface BindingInfo {
+  host: string;
+  port: number;
+  family: string;
+  ipv6: boolean;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isOpen(ws: WebSocket): boolean {
+  return ws.readyState === WebSocket.OPEN;
+}
+
+function secureEqualString(left: string, right: string): boolean {
+  const leftBuffer = Buffer.from(left, 'utf8');
+  const rightBuffer = Buffer.from(right, 'utf8');
+  if (leftBuffer.length !== rightBuffer.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(leftBuffer, rightBuffer);
+}
+
+function sanitizeScopes(input: unknown, fallback: readonly PermissionScope[]): PermissionScope[] {
+  if (!Array.isArray(input)) {
+    return [...fallback];
+  }
+  const result: PermissionScope[] = [];
+  for (const item of input) {
+    if (typeof item === 'string' && VALID_SCOPES.has(item) && !result.includes(item as PermissionScope)) {
+      result.push(item as PermissionScope);
+    }
+  }
+  return result;
+}
+
+function parseEndpoints(input: unknown): NetworkEndpoint[] {
+  if (!Array.isArray(input)) {
+    return [];
+  }
+  const endpoints: NetworkEndpoint[] = [];
+  for (const item of input) {
+    if (!isRecord(item)) {
+      continue;
+    }
+    const kind = item.kind;
+    const host = item.host;
+    const port = item.port;
+    if (
+      typeof kind !== 'string' ||
+      !ENDPOINT_KINDS.has(kind as EndpointKind) ||
+      !isNonEmptyString(host) ||
+      typeof port !== 'number' ||
+      !Number.isInteger(port) ||
+      port <= 0 ||
+      port > 65535
+    ) {
+      continue;
+    }
+    const endpoint: NetworkEndpoint = {
+      kind: kind as EndpointKind,
+      host: host.trim(),
+      port,
+      priority: typeof item.priority === 'number' && Number.isFinite(item.priority) ? item.priority : 100,
+    };
+    if (typeof item.interfaceName === 'string' && item.interfaceName.trim()) {
+      endpoint.interfaceName = item.interfaceName.trim();
+    }
+    if (typeof item.rttMs === 'number' && Number.isFinite(item.rttMs)) {
+      endpoint.rttMs = item.rttMs;
+    }
+    endpoints.push(endpoint);
+  }
+  return endpoints;
+}
+
+function parseStreamCapabilities(input: unknown): StreamCapabilities {
+  const raw = isRecord(input) ? input : {};
+  const codecs = Array.isArray(raw.codecs)
+    ? raw.codecs.filter((codec): codec is string => typeof codec === 'string')
+    : [];
+  const stream: StreamCapabilities = {
+    apolloInstalled: raw.apolloInstalled === true,
+    apolloRunning: raw.apolloRunning === true,
+    apolloPort:
+      typeof raw.apolloPort === 'number' && Number.isInteger(raw.apolloPort) && raw.apolloPort > 0
+        ? raw.apolloPort
+        : 47989,
+    virtualDisplayAvailable: raw.virtualDisplayAvailable === true,
+    codecs,
+    maxFps: typeof raw.maxFps === 'number' && raw.maxFps > 0 ? raw.maxFps : 60,
+    supports444: raw.supports444 === true,
+    supportsHdr: raw.supportsHdr === true,
+  };
+  if (typeof raw.moonlightPath === 'string' && raw.moonlightPath.trim()) {
+    stream.moonlightPath = raw.moonlightPath;
+  }
+  if (typeof raw.apolloWebUrl === 'string' && raw.apolloWebUrl.trim()) {
+    stream.apolloWebUrl = raw.apolloWebUrl;
+  }
+  return stream;
+}
+
+function parsePlatform(value: unknown): DeviceInfo['platform'] {
+  return typeof value === 'string' && PLATFORMS.has(value as DeviceInfo['platform'])
+    ? (value as DeviceInfo['platform'])
+    : 'win32';
+}
+
+function isRpcMethod(value: unknown): value is RpcMethod {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(REQUIRED_SCOPE_BY_METHOD, value);
+}
+
+function riskForRequest(method: RpcMethod, params: unknown): RiskLevel {
+  if (method === 'shell.exec' && isRecord(params) && typeof params.command === 'string') {
+    return assessCommandRisk(params.command).level;
+  }
+  return 'safe';
+}
+
+function summarizeRequest(method: RpcMethod, params: unknown): string {
+  if (method === 'shell.exec' && isRecord(params) && typeof params.command === 'string') {
+    return params.command.trim().slice(0, 200);
+  }
+  if (isRecord(params) && typeof params.path === 'string') {
+    return `${method}: ${params.path.slice(0, 160)}`;
+  }
+  return method;
+}
+
+function normalizeAuditEvent(
+  raw: Record<string, unknown>,
+  fallbackDeviceId: string,
+  fallbackSessionId: string,
+): AuditEvent {
+  const riskLevel: RiskLevel =
+    raw.riskLevel === 'blocked' || raw.riskLevel === 'confirm' ? raw.riskLevel : 'safe';
+  const status = raw.status === 'denied' || raw.status === 'error' ? raw.status : 'ok';
+  const event: AuditEvent = {
+    id: isNonEmptyString(raw.id) ? raw.id : crypto.randomUUID(),
+    timestamp: typeof raw.timestamp === 'number' && Number.isFinite(raw.timestamp) ? raw.timestamp : Date.now(),
+    deviceId: isNonEmptyString(raw.deviceId) ? raw.deviceId : fallbackDeviceId,
+    sessionId: isNonEmptyString(raw.sessionId) ? raw.sessionId : fallbackSessionId,
+    actor: isNonEmptyString(raw.actor) ? raw.actor : 'unknown',
+    method: isNonEmptyString(raw.method) ? raw.method : 'unknown',
+    summary: typeof raw.summary === 'string' ? raw.summary : '',
+    riskLevel,
+    status,
+  };
+  if (typeof raw.durationMs === 'number' && Number.isFinite(raw.durationMs)) {
+    event.durationMs = raw.durationMs;
+  }
+  if (typeof raw.errorMessage === 'string' && raw.errorMessage) {
+    event.errorMessage = raw.errorMessage;
+  }
+  return event;
+}
+
+function isIpv6Family(family: string, host: string): boolean {
+  return family === 'IPv6' || family === '6' || host.includes(':');
+}
+
+/**
+ * Create a NexDesk signaling & coordination server.
+ *
+ * The returned HTTP server is not listening until `start()` is called.
+ */
+export function createSignalingServer(options: SignalingServerOptions = {}): SignalingServer {
+  const configuredHost = options.host ?? (process.env.NEXDESK_HOST || '::');
+  const configuredPort = options.port ?? Number(process.env.NEXDESK_PORT || DEFAULT_PORT);
+  const port = Number.isInteger(configuredPort) && configuredPort >= 0 && configuredPort <= 65535
+    ? configuredPort
+    : DEFAULT_PORT;
+  const ownerToken = options.ownerToken ?? process.env.NEXDESK_OWNER_TOKEN ?? DEFAULT_OWNER_TOKEN;
+  const assistTtlMs = options.assistTtlMs ?? DEFAULT_ASSIST_TTL_MS;
+  const assistApprovalTimeoutMs = options.assistApprovalTimeoutMs ?? DEFAULT_ASSIST_APPROVAL_TIMEOUT_MS;
+  const maxAuditEvents = options.maxAuditEvents ?? DEFAULT_MAX_AUDIT_EVENTS;
+  const logger = options.logger ?? ((message: string) => console.warn(message));
+
+  const createdAt = Date.now();
+  let startedAt: number | null = null;
+  let binding: BindingInfo | null = null;
+  let startPromise: Promise<SignalingAddress> | null = null;
+  let stopPromise: Promise<void> | null = null;
+
+  const agents = new Map<string, AgentState>();
+  const agentsBySocket = new Map<WebSocket, AgentState>();
+  const controllers = new Map<WebSocket, ControllerState>();
+  const sessions = new Map<string, SessionState>();
+  const assistCodes = new Map<string, AssistRecord>();
+  const pendingRpc = new Map<string, PendingRpc>();
+  const auditEvents: AuditEvent[] = [];
+  const remoteAddresses = new Map<WebSocket, string>();
+
+  const server = http.createServer((req, res) => {
+    handleHttpRequest(req, res);
+  });
+
+  const wss = new WebSocketServer({
+    noServer: true,
+    clientTracking: true,
+    maxPayload: MAX_WS_PAYLOAD_BYTES,
+  });
+
+  server.on('error', (error) => {
+    logger(`[signaling] http server error: ${error.message}`);
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    let pathname = '/';
+    try {
+      pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
+    } catch {
+      pathname = '/';
+    }
+    if (pathname !== '/ws' && pathname !== '/ws/') {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req);
+    });
+  });
+
+  wss.on('connection', (ws, req) => {
+    const remoteAddress = req.socket.remoteAddress;
+    if (remoteAddress) {
+      remoteAddresses.set(ws, remoteAddress);
+    }
+
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) {
+        sendError(ws, 'BAD_MESSAGE', 'Binary WebSocket frames are not supported');
+        return;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(data.toString());
+      } catch {
+        sendError(ws, 'BAD_JSON', 'Message must be valid JSON');
+        return;
+      }
+      if (!isRecord(parsed) || typeof parsed.type !== 'string') {
+        sendError(ws, 'BAD_MESSAGE', 'Message must be an object with a string type');
+        return;
+      }
+      const frame = parsed as unknown as WireMessage;
+      try {
+        dispatchFrame(ws, frame);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        logger(`[signaling] failed to handle ${frame.type}: ${message}`);
+        sendError(ws, 'INTERNAL_ERROR', 'Failed to process signaling frame');
+      }
+    });
+
+    ws.on('error', (error) => {
+      logger(`[signaling] websocket error: ${error.message}`);
+    });
+
+    ws.on('close', () => {
+      handleSocketClosed(ws);
+    });
+  });
+
+  // ============================================================
+  // HTTP
+  // ============================================================
+
+  function handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
+    for (const [name, value] of Object.entries(CORS_HEADERS)) {
+      res.setHeader(name, value);
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', 'http://localhost');
+    } catch {
+      writeJson(res, 400, { error: 'bad_request' });
+      return;
+    }
+
+    if (req.method !== 'GET') {
+      writeJson(res, 405, { error: 'method_not_allowed' });
+      return;
+    }
+
+    if (url.pathname === '/health') {
+      const stats = getStats();
+      writeJson(res, 200, {
+        ok: true,
+        version: SIGNALING_SERVER_VERSION,
+        uptimeSec: stats.uptimeSec,
+        agentsOnline: stats.agentsOnline,
+        activeSessions: stats.activeSessions,
+      });
+      return;
+    }
+
+    if (url.pathname === '/api/devices') {
+      if (!isHttpAuthorized(req, url)) {
+        writeJson(res, 401, { error: 'unauthorized' });
+        return;
+      }
+      writeJson(res, 200, { devices: getDevices() });
+      return;
+    }
+
+    if (url.pathname === '/api/audit') {
+      if (!isHttpAuthorized(req, url)) {
+        writeJson(res, 401, { error: 'unauthorized' });
+        return;
+      }
+      writeJson(res, 200, { events: getAuditEvents() });
+      return;
+    }
+
+    if (url.pathname === '/api/stats') {
+      if (!isHttpAuthorized(req, url)) {
+        writeJson(res, 401, { error: 'unauthorized' });
+        return;
+      }
+      writeJson(res, 200, getStats());
+      return;
+    }
+
+    writeJson(res, 404, { error: 'not_found' });
+  }
+
+  function writeJson(res: http.ServerResponse, statusCode: number, body: unknown): void {
+    const payload = JSON.stringify(body);
+    res.writeHead(statusCode, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': Buffer.byteLength(payload),
+    });
+    res.end(payload);
+  }
+
+  function isHttpAuthorized(req: http.IncomingMessage, url: URL): boolean {
+    const candidates: string[] = [];
+    const header = req.headers.authorization;
+    if (typeof header === 'string') {
+      const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+      if (match?.[1]) {
+        candidates.push(match[1].trim());
+      }
+    }
+    const queryToken = url.searchParams.get('token');
+    if (queryToken) {
+      candidates.push(queryToken);
+    }
+    return candidates.some((candidate) => secureEqualString(candidate, ownerToken));
+  }
+
+  // ============================================================
+  // Frame dispatch
+  // ============================================================
+
+  function dispatchFrame(ws: WebSocket, frame: WireMessage): void {
+    switch (frame.type) {
+      case 'agent.register':
+        handleAgentRegister(ws, frame);
+        break;
+      case 'agent.heartbeat':
+        handleAgentHeartbeat(ws, frame);
+        break;
+      case 'assist.refresh':
+        handleAssistRefresh(ws);
+        break;
+      case 'assist.decision':
+        handleAssistDecision(ws, frame);
+        break;
+      case 'assist.revoke':
+        handleSessionTermination(ws, frame, 'assist.revoke');
+        break;
+      case 'controller.auth':
+        handleControllerAuth(ws, frame);
+        break;
+      case 'devices.list':
+        handleDevicesList(ws, frame.requestId);
+        break;
+      case 'session.connect_owned':
+        handleConnectOwned(ws, frame);
+        break;
+      case 'session.connect_assist':
+        handleConnectAssist(ws, frame);
+        break;
+      case 'session.close':
+        handleSessionTermination(ws, frame, 'session.close');
+        break;
+      case 'rpc.request':
+        handleRpcRequest(ws, frame);
+        break;
+      case 'rpc.response':
+        handleRpcResponse(ws, frame);
+        break;
+      case 'audit.push':
+        handleAuditPush(ws, frame.event);
+        break;
+      default:
+        sendError(ws, 'UNKNOWN_MESSAGE', `Unsupported message type: ${String((frame as { type?: unknown }).type)}`);
+    }
+  }
+
+  // ============================================================
+  // Agents
+  // ============================================================
+
+  function handleAgentRegister(
+    ws: WebSocket,
+    frame: Extract<WireMessage, { type: 'agent.register' }>,
+  ): void {
+    if (agentsBySocket.has(ws)) {
+      sendError(ws, 'ALREADY_REGISTERED', 'This connection is already registered as an agent');
+      return;
+    }
+    if (!isNonEmptyString(frame.deviceId)) {
+      sendError(ws, 'BAD_REQUEST', 'agent.register requires a non-empty deviceId');
+      return;
+    }
+    if (frame.mode !== 'owned' && frame.mode !== 'assist') {
+      sendError(ws, 'BAD_REQUEST', 'agent.register mode must be "owned" or "assist"');
+      return;
+    }
+
+    const deviceId = frame.deviceId.trim();
+    const mode: AgentMode = frame.mode;
+
+    if (mode === 'owned' && !isOwnerToken(frame.ownerToken)) {
+      const rejection: WireMessage = {
+        type: 'error',
+        code: 'UNAUTHORIZED',
+        message: 'Invalid owner token',
+      };
+      const closeSocket = (): void => {
+        try {
+          ws.close(4001, 'invalid owner token');
+        } catch {
+          // Socket may already be closing.
+        }
+      };
+      if (isOpen(ws)) {
+        ws.send(JSON.stringify(rejection), closeSocket);
+        const forceCloseTimer = setTimeout(() => {
+          if (ws.readyState !== WebSocket.CLOSED) {
+            ws.terminate();
+          }
+        }, 500);
+        forceCloseTimer.unref?.();
+      } else {
+        closeSocket();
+      }
+      return;
+    }
+
+    const existing = agents.get(deviceId);
+    if (existing && existing.ws !== ws) {
+      sendError(existing.ws, 'DEVICE_REPLACED', 'A newer connection registered this device');
+      cleanupAgentConnection(existing.ws, 'device_replaced');
+      try {
+        existing.ws.close(4002, 'device replaced');
+      } catch {
+        // Socket may already be closing.
+      }
+    }
+
+    const now = Date.now();
+    const agent: AgentState = {
+      ws,
+      deviceId,
+      name: isNonEmptyString(frame.name) ? frame.name.trim() : deviceId,
+      hostname: isNonEmptyString(frame.hostname) ? frame.hostname.trim() : deviceId,
+      platform: parsePlatform(frame.platform),
+      arch: isNonEmptyString(frame.arch) ? frame.arch.trim() : 'unknown',
+      osVersion: isNonEmptyString(frame.osVersion) ? frame.osVersion.trim() : 'unknown',
+      mode,
+      endpoints: parseEndpoints(frame.endpoints),
+      stream: parseStreamCapabilities(frame.stream),
+      registeredAt: now,
+      lastSeenAt: now,
+    };
+    const remoteAddress = remoteAddresses.get(ws);
+    if (remoteAddress) {
+      agent.remoteAddress = remoteAddress;
+    }
+    if (
+      typeof frame.directControlPort === 'number' &&
+      Number.isInteger(frame.directControlPort) &&
+      frame.directControlPort > 0 &&
+      frame.directControlPort <= 65535
+    ) {
+      agent.directControlPort = frame.directControlPort;
+    }
+
+    agents.set(deviceId, agent);
+    agentsBySocket.set(ws, agent);
+
+    let assistInvite: AssistInvite | undefined;
+    if (mode === 'assist') {
+      assistInvite = issueAssistInvite(agent);
+    }
+
+    sendFrame(ws, {
+      type: 'agent.registered',
+      deviceId,
+      ...(assistInvite ? { assistInvite } : {}),
+      serverTime: Date.now(),
+    });
+  }
+
+  function handleAgentHeartbeat(
+    ws: WebSocket,
+    frame: Extract<WireMessage, { type: 'agent.heartbeat' }>,
+  ): void {
+    const agent = agentsBySocket.get(ws);
+    if (!agent) {
+      sendError(ws, 'NOT_REGISTERED', 'agent.heartbeat requires agent.register first');
+      return;
+    }
+    if (isNonEmptyString(frame.deviceId) && frame.deviceId.trim() !== agent.deviceId) {
+      sendError(ws, 'BAD_REQUEST', 'Heartbeat deviceId does not match the registered device');
+      return;
+    }
+    agent.lastSeenAt = Date.now();
+    if (frame.endpoints !== undefined) {
+      agent.endpoints = parseEndpoints(frame.endpoints);
+    }
+    if (frame.stream !== undefined) {
+      agent.stream = parseStreamCapabilities(frame.stream);
+    }
+  }
+
+  function handleAssistRefresh(ws: WebSocket): void {
+    const agent = agentsBySocket.get(ws);
+    if (!agent) {
+      sendError(ws, 'NOT_REGISTERED', 'assist.refresh requires agent.register first');
+      return;
+    }
+    if (agent.mode !== 'assist') {
+      sendError(ws, 'BAD_REQUEST', 'Only assist-mode agents can refresh assist codes');
+      return;
+    }
+    const invite = issueAssistInvite(agent);
+    sendFrame(ws, { type: 'assist.invite', invite });
+  }
+
+  function issueAssistInvite(agent: AgentState): AssistInvite {
+    if (agent.assistCode) {
+      assistCodes.delete(agent.assistCode);
+    }
+    let code = generateAssistCode();
+    for (let attempt = 0; assistCodes.has(code) && attempt < 20; attempt += 1) {
+      code = generateAssistCode();
+    }
+    const pin = generateAssistPin();
+    const expiresAt = Date.now() + assistTtlMs;
+    assistCodes.set(code, {
+      code,
+      pin,
+      deviceId: agent.deviceId,
+      expiresAt,
+      failedAttempts: 0,
+    });
+    agent.assistCode = code;
+    return { assistCode: code, pin, expiresAt, deviceId: agent.deviceId };
+  }
+
+  // ============================================================
+  // Controllers
+  // ============================================================
+
+  function handleControllerAuth(
+    ws: WebSocket,
+    frame: Extract<WireMessage, { type: 'controller.auth' }>,
+  ): void {
+    if (!isNonEmptyString(frame.controllerId)) {
+      sendError(ws, 'BAD_REQUEST', 'controller.auth requires a non-empty controllerId');
+      return;
+    }
+    const controller: ControllerState = {
+      ws,
+      controllerId: frame.controllerId.trim(),
+      label: isNonEmptyString(frame.label) ? frame.label.trim() : frame.controllerId.trim(),
+      hasOwnerAccess: isOwnerToken(frame.ownerToken),
+      authedAt: Date.now(),
+    };
+    controllers.set(ws, controller);
+    sendFrame(ws, {
+      type: 'controller.authed',
+      controllerId: controller.controllerId,
+      hasOwnerAccess: controller.hasOwnerAccess,
+      serverTime: Date.now(),
+    });
+  }
+
+  function handleDevicesList(ws: WebSocket, requestId: unknown): void {
+    const id = requireRequestId(ws, requestId);
+    if (!id) {
+      return;
+    }
+    const controller = controllers.get(ws);
+    if (!controller?.hasOwnerAccess) {
+      sendError(ws, 'FORBIDDEN', 'Owner access is required to list devices', id);
+      return;
+    }
+    sendFrame(ws, { type: 'devices.list.result', requestId: id, devices: getDevices() });
+  }
+
+  // ============================================================
+  // Sessions
+  // ============================================================
+
+  function handleConnectOwned(
+    ws: WebSocket,
+    frame: Extract<WireMessage, { type: 'session.connect_owned' }>,
+  ): void {
+    const requestId = requireRequestId(ws, frame.requestId);
+    if (!requestId) {
+      return;
+    }
+    const controller = controllers.get(ws);
+    if (!controller?.hasOwnerAccess) {
+      sendRejected(ws, requestId, 'FORBIDDEN', 'Owner access is required to connect to an owned device');
+      return;
+    }
+    if (!isNonEmptyString(frame.deviceId)) {
+      sendRejected(ws, requestId, 'BAD_REQUEST', 'deviceId is required');
+      return;
+    }
+
+    const agent = agents.get(frame.deviceId.trim());
+    if (!agent || !isOpen(agent.ws)) {
+      sendRejected(ws, requestId, 'DEVICE_OFFLINE', 'Target device is not online');
+      return;
+    }
+    if (agent.mode !== 'owned') {
+      sendRejected(ws, requestId, 'DEVICE_NOT_OWNED', 'Target device is not registered in owned mode');
+      return;
+    }
+    if (hasActiveSession(agent)) {
+      sendRejected(ws, requestId, 'DEVICE_BUSY', 'Target device already has an active controller');
+      return;
+    }
+
+    const requestedScopes =
+      frame.requestedScopes === undefined
+        ? [...ALL_PERMISSION_SCOPES]
+        : sanitizeScopes(frame.requestedScopes, []);
+    const sessionId = `sess_${crypto.randomUUID()}`;
+    const session: SessionState = {
+      sessionId,
+      requestId,
+      kind: 'owned',
+      status: 'active',
+      deviceId: agent.deviceId,
+      controller: ws,
+      controllerId: controller.controllerId,
+      controllerLabel: controller.label,
+      requestedScopes,
+      grantedScopes: requestedScopes,
+      createdAt: Date.now(),
+    };
+    sessions.set(sessionId, session);
+    agent.activeSessionId = sessionId;
+
+    const directControlUrl = buildDirectControlUrl(agent);
+    sendFrame(ws, {
+      type: 'session.ready',
+      requestId,
+      sessionId,
+      device: buildDeviceInfo(agent),
+      grantedScopes: [...requestedScopes],
+      ...(directControlUrl ? { directControlUrl } : {}),
+    });
+  }
+
+  function handleConnectAssist(
+    ws: WebSocket,
+    frame: Extract<WireMessage, { type: 'session.connect_assist' }>,
+  ): void {
+    const requestId = requireRequestId(ws, frame.requestId);
+    if (!requestId) {
+      return;
+    }
+    const controller = controllers.get(ws);
+    if (!controller) {
+      sendError(ws, 'UNAUTHORIZED', 'controller.auth is required before connecting', requestId);
+      return;
+    }
+    if (!isNonEmptyString(frame.assistCode) || typeof frame.pin !== 'string') {
+      sendRejected(ws, requestId, 'BAD_REQUEST', 'assistCode and pin are required');
+      return;
+    }
+
+    const code = normalizeAssistCode(frame.assistCode);
+    const record = assistCodes.get(code);
+    if (!record) {
+      sendRejected(ws, requestId, 'ASSIST_CODE_INVALID', 'Assist code is invalid, expired, or already used');
+      return;
+    }
+    if (record.expiresAt <= Date.now()) {
+      invalidateAssistRecord(record);
+      sendRejected(ws, requestId, 'ASSIST_CODE_EXPIRED', 'Assist code has expired');
+      return;
+    }
+
+    if (!secureEqualString(record.pin, frame.pin.trim())) {
+      record.failedAttempts += 1;
+      if (record.failedAttempts >= MAX_ASSIST_PIN_ATTEMPTS) {
+        invalidateAssistRecord(record);
+        const agent = agents.get(record.deviceId);
+        if (agent) {
+          sendError(
+            agent.ws,
+            'ASSIST_CODE_LOCKED',
+            'Assist code revoked after too many invalid PIN attempts. Call assist.refresh to issue a new code.',
+          );
+        }
+        sendRejected(
+          ws,
+          requestId,
+          'ASSIST_CODE_LOCKED',
+          'Assist code revoked after too many invalid PIN attempts. Ask the host to refresh the code.',
+        );
+      } else {
+        sendRejected(
+          ws,
+          requestId,
+          'PIN_INVALID',
+          `Incorrect PIN (${record.failedAttempts}/${MAX_ASSIST_PIN_ATTEMPTS} attempts)`,
+        );
+      }
+      return;
+    }
+
+    const agent = agents.get(record.deviceId);
+    if (!agent || !isOpen(agent.ws)) {
+      invalidateAssistRecord(record);
+      sendRejected(ws, requestId, 'DEVICE_OFFLINE', 'Target device is not online');
+      return;
+    }
+    if (hasActiveSession(agent)) {
+      sendRejected(ws, requestId, 'DEVICE_BUSY', 'Target device already has an active controller');
+      return;
+    }
+
+    record.failedAttempts = 0;
+    const requestedScopes =
+      frame.requestedScopes === undefined
+        ? [...DEFAULT_ASSIST_SCOPES]
+        : sanitizeScopes(frame.requestedScopes, []);
+    const sessionId = `sess_${crypto.randomUUID()}`;
+    const session: SessionState = {
+      sessionId,
+      requestId,
+      kind: 'assist',
+      status: 'pending',
+      deviceId: agent.deviceId,
+      controller: ws,
+      controllerId: controller.controllerId,
+      controllerLabel: controller.label,
+      requestedScopes,
+      grantedScopes: [],
+      createdAt: Date.now(),
+      assistCode: record.code,
+    };
+    sessions.set(sessionId, session);
+
+    sendFrame(agent.ws, {
+      type: 'assist.request',
+      requestId,
+      sessionId,
+      controllerId: controller.controllerId,
+      controllerLabel: controller.label,
+      requestedScopes: [...requestedScopes],
+    });
+
+    const timer = setTimeout(() => {
+      const current = sessions.get(sessionId);
+      if (!current || current.status !== 'pending') {
+        return;
+      }
+      sessions.delete(sessionId);
+      clearSessionApprovalTimer(current);
+      sendRejected(
+        current.controller,
+        current.requestId,
+        'ASSIST_TIMEOUT',
+        'Assist request was not approved within 60 seconds',
+      );
+    }, assistApprovalTimeoutMs);
+    timer.unref?.();
+    session.approvalTimer = timer;
+  }
+
+  function handleAssistDecision(
+    ws: WebSocket,
+    frame: Extract<WireMessage, { type: 'assist.decision' }>,
+  ): void {
+    const agent = agentsBySocket.get(ws);
+    if (!agent) {
+      sendError(ws, 'NOT_REGISTERED', 'assist.decision requires agent.register first');
+      return;
+    }
+    if (!isNonEmptyString(frame.sessionId)) {
+      sendError(ws, 'BAD_REQUEST', 'assist.decision requires a sessionId');
+      return;
+    }
+    const session = sessions.get(frame.sessionId);
+    if (!session) {
+      sendError(ws, 'SESSION_NOT_FOUND', 'Session no longer exists');
+      return;
+    }
+    if (session.kind !== 'assist' || session.deviceId !== agent.deviceId) {
+      sendError(ws, 'FORBIDDEN', 'Session does not belong to this device');
+      return;
+    }
+    if (session.status !== 'pending') {
+      sendError(ws, 'SESSION_NOT_PENDING', 'Session is not awaiting approval');
+      return;
+    }
+    if (isNonEmptyString(frame.requestId) && frame.requestId !== session.requestId) {
+      sendError(ws, 'BAD_REQUEST', 'assist.decision requestId does not match the pending request');
+      return;
+    }
+
+    clearSessionApprovalTimer(session);
+
+    if (frame.approved !== true) {
+      sessions.delete(session.sessionId);
+      sendRejected(
+        session.controller,
+        session.requestId,
+        'ASSIST_DENIED',
+        isNonEmptyString(frame.reason) ? frame.reason : 'The host declined the assist request',
+      );
+      return;
+    }
+
+    if (hasActiveSession(agent, session.sessionId)) {
+      sessions.delete(session.sessionId);
+      sendRejected(
+        session.controller,
+        session.requestId,
+        'DEVICE_BUSY',
+        'Target device already has an active controller',
+      );
+      return;
+    }
+
+    const granted =
+      frame.grantedScopes === undefined
+        ? [...session.requestedScopes]
+        : sanitizeScopes(frame.grantedScopes, []).filter((scope) => session.requestedScopes.includes(scope));
+
+    session.grantedScopes = granted;
+    session.status = 'active';
+    agent.activeSessionId = session.sessionId;
+
+    const directControlUrl = buildDirectControlUrl(agent);
+    sendFrame(session.controller, {
+      type: 'session.ready',
+      requestId: session.requestId,
+      sessionId: session.sessionId,
+      device: buildDeviceInfo(agent),
+      grantedScopes: [...granted],
+      ...(directControlUrl ? { directControlUrl } : {}),
+    });
+  }
+
+  function handleSessionTermination(
+    ws: WebSocket,
+    frame: Extract<WireMessage, { type: 'assist.revoke' | 'session.close' }>,
+    source: 'assist.revoke' | 'session.close',
+  ): void {
+    if (!isNonEmptyString(frame.sessionId)) {
+      sendError(ws, 'BAD_REQUEST', `${source} requires a sessionId`);
+      return;
+    }
+    const session = sessions.get(frame.sessionId);
+    if (!session) {
+      sendFrame(ws, {
+        type: 'session.closed',
+        sessionId: frame.sessionId,
+        reason: 'already_closed',
+      });
+      return;
+    }
+    const agent = agentsBySocket.get(ws);
+    const isAgent = agent?.deviceId === session.deviceId;
+    const isController = session.controller === ws;
+    if (!isAgent && !isController) {
+      sendError(ws, 'FORBIDDEN', 'Only the controller or target agent can close this session');
+      return;
+    }
+    const reason = isNonEmptyString(frame.reason)
+      ? frame.reason.trim()
+      : source === 'assist.revoke'
+        ? 'assist_revoked'
+        : 'session_closed';
+    closeSession(session, reason, ws);
+  }
+
+  function closeSession(session: SessionState, reason: string, initiator?: WebSocket): void {
+    if (sessions.get(session.sessionId) !== session) {
+      return;
+    }
+    sessions.delete(session.sessionId);
+    clearSessionApprovalTimer(session);
+
+    const agent = agents.get(session.deviceId);
+    if (agent?.activeSessionId === session.sessionId) {
+      delete agent.activeSessionId;
+    }
+
+    for (const [requestId, pending] of pendingRpc) {
+      if (pending.sessionId === session.sessionId) {
+        pendingRpc.delete(requestId);
+      }
+    }
+
+    if (session.kind === 'assist' && session.assistCode) {
+      const record = assistCodes.get(session.assistCode);
+      if (record) {
+        invalidateAssistRecord(record);
+      }
+    }
+
+    if (session.controller !== initiator) {
+      sendFrame(session.controller, {
+        type: 'session.closed',
+        sessionId: session.sessionId,
+        reason,
+      });
+    }
+    if (agent && agent.ws !== initiator) {
+      sendFrame(agent.ws, {
+        type: 'session.closed',
+        sessionId: session.sessionId,
+        reason,
+      });
+    }
+  }
+
+  function clearSessionApprovalTimer(session: SessionState): void {
+    if (session.approvalTimer) {
+      clearTimeout(session.approvalTimer);
+      delete session.approvalTimer;
+    }
+  }
+
+  function hasActiveSession(agent: AgentState, exceptSessionId?: string): boolean {
+    for (const session of sessions.values()) {
+      if (
+        session.deviceId === agent.deviceId &&
+        session.status === 'active' &&
+        session.sessionId !== exceptSessionId
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function invalidateAssistRecord(record: AssistRecord): void {
+    assistCodes.delete(record.code);
+    const agent = agents.get(record.deviceId);
+    if (agent?.assistCode === record.code) {
+      delete agent.assistCode;
+    }
+  }
+
+  // ============================================================
+  // RPC relay
+  // ============================================================
+
+  function handleRpcRequest(ws: WebSocket, frame: RpcRequestFrame): void {
+    if (!isNonEmptyString(frame.requestId) || !isNonEmptyString(frame.sessionId)) {
+      sendError(ws, 'BAD_REQUEST', 'rpc.request requires requestId and sessionId', frame.requestId);
+      return;
+    }
+    if (typeof frame.actor !== 'string' || frame.actor.length === 0) {
+      respondRpcError(ws, frame, 'BAD_REQUEST', 'rpc.request requires an actor');
+      return;
+    }
+    if (!isRpcMethod(frame.method)) {
+      respondRpcError(ws, frame, 'METHOD_NOT_ALLOWED', `Unsupported RPC method: ${String(frame.method)}`);
+      recordRpcAudit({
+        session: sessions.get(frame.sessionId),
+        sessionId: frame.sessionId,
+        actor: frame.actor,
+        method: String(frame.method),
+        summary: String(frame.method),
+        riskLevel: 'blocked',
+        status: 'denied',
+        errorMessage: 'Unsupported RPC method',
+      });
+      return;
+    }
+
+    const session = sessions.get(frame.sessionId);
+    if (!session || session.status !== 'active') {
+      respondRpcError(ws, frame, 'FORBIDDEN', 'Session does not exist or is no longer active');
+      recordRpcAudit({
+        session,
+        sessionId: frame.sessionId,
+        actor: frame.actor,
+        method: frame.method,
+        summary: summarizeRequest(frame.method, frame.params),
+        riskLevel: 'blocked',
+        status: 'denied',
+        errorMessage: 'Session not active',
+      });
+      return;
+    }
+    if (session.controller !== ws) {
+      respondRpcError(ws, frame, 'FORBIDDEN', 'Only the session controller may issue RPC requests');
+      recordRpcAudit({
+        session,
+        sessionId: frame.sessionId,
+        actor: frame.actor,
+        method: frame.method,
+        summary: summarizeRequest(frame.method, frame.params),
+        riskLevel: 'blocked',
+        status: 'denied',
+        errorMessage: 'Caller is not the session controller',
+      });
+      return;
+    }
+
+    const isAiActor = frame.actor.startsWith('ai:');
+    if (!hasRequiredScope(session.grantedScopes, frame.method, isAiActor)) {
+      const message = isAiActor
+        ? `AI actor lacks permission for ${frame.method} (requires ai_automation plus the method scope)`
+        : `Controller lacks the required permission scope for ${frame.method}`;
+      respondRpcError(ws, frame, 'FORBIDDEN', message);
+      recordRpcAudit({
+        session,
+        sessionId: frame.sessionId,
+        actor: frame.actor,
+        method: frame.method,
+        summary: summarizeRequest(frame.method, frame.params),
+        riskLevel: 'blocked',
+        status: 'denied',
+        errorMessage: message,
+      });
+      return;
+    }
+
+    const agent = agents.get(session.deviceId);
+    if (!agent || !isOpen(agent.ws)) {
+      respondRpcError(ws, frame, 'DEVICE_OFFLINE', 'Target device is no longer online');
+      recordRpcAudit({
+        session,
+        sessionId: frame.sessionId,
+        actor: frame.actor,
+        method: frame.method,
+        summary: summarizeRequest(frame.method, frame.params),
+        riskLevel: riskForRequest(frame.method, frame.params),
+        status: 'error',
+        errorMessage: 'Target device offline',
+      });
+      return;
+    }
+
+    if (pendingRpc.has(frame.requestId)) {
+      respondRpcError(ws, frame, 'DUPLICATE_REQUEST_ID', 'requestId is already in flight');
+      return;
+    }
+
+    pendingRpc.set(frame.requestId, {
+      requestId: frame.requestId,
+      sessionId: frame.sessionId,
+      deviceId: session.deviceId,
+      controller: session.controller,
+      actor: frame.actor,
+      method: frame.method,
+      riskLevel: riskForRequest(frame.method, frame.params),
+      summary: summarizeRequest(frame.method, frame.params),
+      startedAt: Date.now(),
+    });
+
+    if (!sendFrame(agent.ws, frame)) {
+      pendingRpc.delete(frame.requestId);
+      respondRpcError(ws, frame, 'DEVICE_OFFLINE', 'Failed to deliver RPC request to the target device');
+      recordRpcAudit({
+        session,
+        sessionId: frame.sessionId,
+        actor: frame.actor,
+        method: frame.method,
+        summary: summarizeRequest(frame.method, frame.params),
+        riskLevel: riskForRequest(frame.method, frame.params),
+        status: 'error',
+        errorMessage: 'Failed to deliver RPC request',
+      });
+    }
+  }
+
+  function handleRpcResponse(ws: WebSocket, frame: RpcResponseFrame): void {
+    const agent = agentsBySocket.get(ws);
+    if (!agent) {
+      sendError(ws, 'NOT_REGISTERED', 'rpc.response requires agent.register first');
+      return;
+    }
+    if (!isNonEmptyString(frame.requestId)) {
+      sendError(ws, 'BAD_REQUEST', 'rpc.response requires a requestId');
+      return;
+    }
+    const pending = pendingRpc.get(frame.requestId);
+    if (!pending) {
+      return;
+    }
+    if (pending.deviceId !== agent.deviceId) {
+      sendError(ws, 'FORBIDDEN', 'RPC response does not belong to this device');
+      return;
+    }
+    pendingRpc.delete(frame.requestId);
+
+    const session = sessions.get(pending.sessionId);
+    if (session) {
+      sendFrame(session.controller, frame);
+    }
+
+    const status = frame.ok ? 'ok' : 'error';
+    pushAudit({
+      id: crypto.randomUUID(),
+      timestamp: Date.now(),
+      deviceId: pending.deviceId,
+      sessionId: pending.sessionId,
+      actor: pending.actor,
+      method: pending.method,
+      summary: pending.summary,
+      riskLevel: pending.riskLevel,
+      status,
+      durationMs:
+        typeof frame.durationMs === 'number' && Number.isFinite(frame.durationMs)
+          ? frame.durationMs
+          : Date.now() - pending.startedAt,
+      ...(!frame.ok && frame.error?.message ? { errorMessage: frame.error.message } : {}),
+    });
+  }
+
+  function respondRpcError(
+    ws: WebSocket,
+    frame: RpcRequestFrame,
+    code: string,
+    message: string,
+  ): void {
+    sendFrame(ws, {
+      type: 'rpc.response',
+      requestId: frame.requestId,
+      sessionId: frame.sessionId,
+      ok: false,
+      error: { code, message },
+      durationMs: 0,
+    });
+  }
+
+  function recordRpcAudit(input: {
+    session?: SessionState;
+    sessionId: string;
+    actor: string;
+    method: string;
+    summary: string;
+    riskLevel: RiskLevel;
+    status: AuditEvent['status'];
+    errorMessage?: string;
+  }): void {
+    pushAudit({
+      id: crypto.randomUUID(),
+      timestamp: Date.now(),
+      deviceId: input.session?.deviceId ?? 'unknown',
+      sessionId: input.sessionId,
+      actor: input.actor,
+      method: input.method,
+      summary: input.summary,
+      riskLevel: input.riskLevel,
+      status: input.status,
+      durationMs: 0,
+      ...(input.errorMessage ? { errorMessage: input.errorMessage } : {}),
+    });
+  }
+
+  // ============================================================
+  // Audit
+  // ============================================================
+
+  function handleAuditPush(ws: WebSocket, rawEvent: unknown): void {
+    const agent = agentsBySocket.get(ws);
+    const controller = controllers.get(ws);
+    if (!agent && !controller?.hasOwnerAccess) {
+      sendError(ws, 'FORBIDDEN', 'Only registered agents or owner controllers can push audit events');
+      return;
+    }
+    if (!isRecord(rawEvent)) {
+      sendError(ws, 'BAD_REQUEST', 'audit.push requires an event object');
+      return;
+    }
+    const fallbackDeviceId = agent?.deviceId ?? 'unknown';
+    const agentSession = agent
+      ? [...sessions.values()].find((session) => session.deviceId === agent.deviceId && session.status === 'active')
+      : undefined;
+    pushAudit(normalizeAuditEvent(rawEvent, fallbackDeviceId, agentSession?.sessionId ?? ''));
+  }
+
+  function pushAudit(event: AuditEvent): void {
+    auditEvents.unshift(event);
+    if (auditEvents.length > maxAuditEvents) {
+      auditEvents.length = maxAuditEvents;
+    }
+    const payload: WireMessage = { type: 'audit.push', event };
+    for (const [ws, controller] of controllers) {
+      if (controller.hasOwnerAccess && isOpen(ws)) {
+        sendFrame(ws, payload);
+      }
+    }
+  }
+
+  // ============================================================
+  // Disconnect cleanup
+  // ============================================================
+
+  function handleSocketClosed(ws: WebSocket): void {
+    cleanupAgentConnection(ws, 'agent_disconnected');
+    cleanupControllerConnection(ws, 'controller_disconnected');
+    remoteAddresses.delete(ws);
+    pendingRpc.forEach((pending, requestId) => {
+      if (pending.controller === ws) {
+        pendingRpc.delete(requestId);
+      }
+    });
+  }
+
+  function cleanupAgentConnection(ws: WebSocket, reason: string): void {
+    const agent = agentsBySocket.get(ws);
+    if (!agent) {
+      return;
+    }
+    agentsBySocket.delete(ws);
+    if (agents.get(agent.deviceId) === agent) {
+      agents.delete(agent.deviceId);
+    }
+    if (agent.assistCode) {
+      const record = assistCodes.get(agent.assistCode);
+      if (record?.deviceId === agent.deviceId) {
+        assistCodes.delete(agent.assistCode);
+      }
+    }
+    const affectedSessions = [...sessions.values()].filter(
+      (session) => session.deviceId === agent.deviceId,
+    );
+    for (const session of affectedSessions) {
+      closeSession(session, reason, ws);
+    }
+  }
+
+  function cleanupControllerConnection(ws: WebSocket, reason: string): void {
+    const controller = controllers.get(ws);
+    if (!controller) {
+      return;
+    }
+    controllers.delete(ws);
+    const affectedSessions = [...sessions.values()].filter(
+      (session) => session.controller === ws,
+    );
+    for (const session of affectedSessions) {
+      closeSession(session, reason, ws);
+    }
+  }
+
+  // ============================================================
+  // Helpers
+  // ============================================================
+
+  function isOwnerToken(token: unknown): boolean {
+    return typeof token === 'string' && secureEqualString(token, ownerToken);
+  }
+
+  function requireRequestId(ws: WebSocket, value: unknown): string | undefined {
+    if (!isNonEmptyString(value)) {
+      sendError(ws, 'BAD_REQUEST', 'requestId is required');
+      return undefined;
+    }
+    return value;
+  }
+
+  function sendError(ws: WebSocket, code: string, message: string, requestId?: string): void {
+    sendFrame(ws, {
+      type: 'error',
+      code,
+      message,
+      ...(requestId ? { requestId } : {}),
+    });
+  }
+
+  function sendRejected(ws: WebSocket, requestId: string, code: string, message: string): void {
+    sendFrame(ws, { type: 'session.rejected', requestId, code, message });
+  }
+
+  function sendFrame(ws: WebSocket, frame: WireMessage): boolean {
+    if (!isOpen(ws)) {
+      return false;
+    }
+    try {
+      ws.send(JSON.stringify(frame));
+      return true;
+    } catch (error) {
+      logger(`[signaling] failed to send ${frame.type}: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+  }
+
+  function buildDeviceInfo(agent: AgentState): DeviceInfo {
+    const activeSession = agent.activeSessionId ? sessions.get(agent.activeSessionId) : undefined;
+    const isActive = activeSession?.status === 'active' ? activeSession : undefined;
+    const info: DeviceInfo = {
+      deviceId: agent.deviceId,
+      name: agent.name,
+      hostname: agent.hostname,
+      platform: agent.platform,
+      arch: agent.arch,
+      osVersion: agent.osVersion,
+      mode: agent.mode,
+      online: isOpen(agent.ws),
+      lastSeenAt: agent.lastSeenAt,
+      endpoints: agent.endpoints.map((endpoint) => ({ ...endpoint })),
+      stream: { ...agent.stream, codecs: [...agent.stream.codecs] },
+      grantedScopes: isActive ? [...isActive.grantedScopes] : [],
+    };
+    if (agent.mode === 'assist' && agent.assistCode) {
+      info.assistCode = agent.assistCode;
+    }
+    if (isActive) {
+      info.activeController = {
+        sessionId: isActive.sessionId,
+        controllerId: isActive.controllerId,
+        label: isActive.controllerLabel,
+        connectedAt: isActive.createdAt,
+        scopes: [...isActive.grantedScopes],
+      };
+    }
+    return info;
+  }
+
+  function buildDirectControlUrl(agent: AgentState): string | undefined {
+    const candidates = agent.endpoints
+      .filter((endpoint) => endpoint.port > 0 && endpoint.host.length > 0)
+      .slice()
+      .sort((left, right) => {
+        const leftKindRank = left.kind === 'ipv6' ? 0 : 1;
+        const rightKindRank = right.kind === 'ipv6' ? 0 : 1;
+        return leftKindRank - rightKindRank || left.priority - right.priority;
+      });
+    const endpoint = candidates[0];
+    let host = endpoint?.host;
+    let port = endpoint?.port ?? agent.directControlPort;
+    if (!host && agent.remoteAddress) {
+      host = agent.remoteAddress.startsWith('::ffff:') ? agent.remoteAddress.slice(7) : agent.remoteAddress;
+    }
+    if (!host || !port) {
+      return undefined;
+    }
+    return `ws://${formatHostForUrl(host)}:${port}`;
+  }
+
+  function getDevices(): DeviceInfo[] {
+    return [...agents.values()]
+      .filter((agent) => isOpen(agent.ws))
+      .map(buildDeviceInfo)
+      .sort(
+        (left, right) =>
+          Number(right.online) - Number(left.online) ||
+          left.name.localeCompare(right.name, 'en') ||
+          left.deviceId.localeCompare(right.deviceId, 'en'),
+      );
+  }
+
+  function getAuditEvents(): AuditEvent[] {
+    return auditEvents.map((event) => ({ ...event }));
+  }
+
+  function getStats(): SignalingStats {
+    let activeSessions = 0;
+    let pendingSessions = 0;
+    for (const session of sessions.values()) {
+      if (session.status === 'active') {
+        activeSessions += 1;
+      } else {
+        pendingSessions += 1;
+      }
+    }
+    const now = Date.now();
+    let assistCodesActive = 0;
+    for (const record of assistCodes.values()) {
+      if (record.expiresAt > now) {
+        assistCodesActive += 1;
+      }
+    }
+    return {
+      agentsOnline: [...agents.values()].filter((agent) => isOpen(agent.ws)).length,
+      controllersOnline: controllers.size,
+      ownerControllers: [...controllers.values()].filter((controller) => controller.hasOwnerAccess).length,
+      activeSessions,
+      pendingSessions,
+      assistCodesActive,
+      auditEventCount: auditEvents.length,
+      uptimeSec: Math.max(0, Math.floor((Date.now() - (startedAt ?? createdAt)) / 1000)),
+      boundHost: binding?.host ?? configuredHost,
+      boundPort: binding?.port ?? port,
+      ipv6: binding?.ipv6 ?? false,
+    };
+  }
+
+  // ============================================================
+  // Lifecycle
+  // ============================================================
+
+  function start(): Promise<SignalingAddress> {
+    if (binding) {
+      return Promise.resolve(toSignalingAddress(binding));
+    }
+    if (!startPromise) {
+      startPromise = doStart().finally(() => {
+        startPromise = null;
+      });
+    }
+    return startPromise;
+  }
+
+  async function doStart(): Promise<SignalingAddress> {
+    let actualHost = configuredHost;
+    let address: AddressInfo;
+    try {
+      address = await listenOn(configuredHost, port);
+    } catch (error) {
+      if (configuredHost !== '::') {
+        throw error;
+      }
+      const reason = error instanceof Error ? error.message : String(error);
+      logger(`[signaling] failed to bind [::]:${port} (${reason}); falling back to 0.0.0.0`);
+      actualHost = '0.0.0.0';
+      address = await listenOn(actualHost, port);
+    }
+
+    startedAt = Date.now();
+    binding = {
+      host: actualHost,
+      port: address.port,
+      family: String(address.family),
+      ipv6: isIpv6Family(String(address.family), actualHost),
+    };
+    const result = toSignalingAddress(binding);
+    logger(`[signaling] listening on ${result.httpUrl} (ws: ${result.wsUrl})`);
+    return result;
+  }
+
+  function listenOn(listenHost: string, listenPort: number): Promise<AddressInfo> {
+    return new Promise<AddressInfo>((resolve, reject) => {
+      const onError = (error: Error): void => {
+        cleanup();
+        reject(error);
+      };
+      const onListening = (): void => {
+        cleanup();
+        const address = server.address();
+        if (address && typeof address === 'object') {
+          resolve(address);
+        } else {
+          reject(new Error('Server did not return a TCP address'));
+        }
+      };
+      const cleanup = (): void => {
+        server.off('error', onError);
+        server.off('listening', onListening);
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      try {
+        server.listen({ port: listenPort, host: listenHost });
+      } catch (error) {
+        cleanup();
+        reject(error);
+      }
+    });
+  }
+
+  function toSignalingAddress(info: BindingInfo): SignalingAddress {
+    const urlHost = formatHostForUrl(info.host);
+    return {
+      ...info,
+      httpUrl: `http://${urlHost}:${info.port}`,
+      wsUrl: `ws://${urlHost}:${info.port}/ws`,
+    };
+  }
+
+  function stop(): Promise<void> {
+    if (!stopPromise) {
+      stopPromise = doStop();
+    }
+    return stopPromise;
+  }
+
+  async function doStop(): Promise<void> {
+    for (const session of sessions.values()) {
+      clearSessionApprovalTimer(session);
+    }
+    for (const client of wss.clients) {
+      try {
+        client.terminate();
+      } catch {
+        // Already closed.
+      }
+    }
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = (): void => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
+      wss.close(() => finish());
+      const timer = setTimeout(finish, 1000);
+      timer.unref?.();
+    });
+    await new Promise<void>((resolve) => {
+      if (!server.listening) {
+        resolve();
+        return;
+      }
+      server.close(() => resolve());
+      const timer = setTimeout(resolve, 1000);
+      timer.unref?.();
+    });
+
+    sessions.clear();
+    pendingRpc.clear();
+    assistCodes.clear();
+    agents.clear();
+    agentsBySocket.clear();
+    controllers.clear();
+    remoteAddresses.clear();
+    binding = null;
+    startedAt = null;
+  }
+
+  return {
+    server,
+    wss,
+    start,
+    stop,
+    getStats,
+    getDevices,
+    getAuditEvents,
+  };
+}

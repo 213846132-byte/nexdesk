@@ -1,0 +1,799 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { TestContext } from 'node:test';
+import { WebSocket } from 'ws';
+import { ALL_PERMISSION_SCOPES } from '@nexdesk/protocol';
+import type {
+  StreamCapabilities,
+  WireMessage,
+} from '@nexdesk/protocol';
+import { createSignalingServer } from './server.js';
+import type { SignalingServer, SignalingServerOptions } from './server.js';
+
+const OWNER_TOKEN = 'test-owner-token-9f3a';
+
+const STREAM_CAPS: StreamCapabilities = {
+  apolloInstalled: true,
+  apolloRunning: true,
+  apolloPort: 47989,
+  virtualDisplayAvailable: true,
+  codecs: ['hevc', 'av1'],
+  maxFps: 144,
+  supports444: true,
+  supportsHdr: true,
+};
+
+interface Harness {
+  signaling: SignalingServer;
+  httpUrl: string;
+  wsUrl: string;
+}
+
+type JsonResponse = {
+  status: number;
+  headers: Headers;
+  body: any;
+};
+
+interface Waiter {
+  label: string;
+  predicate: (message: any) => boolean;
+  resolve: (message: any) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function getJson(url: string, token?: string): Promise<JsonResponse> {
+  const response = await fetch(url, {
+    headers: token ? { authorization: `Bearer ${token}` } : undefined,
+  });
+  return {
+    status: response.status,
+    headers: response.headers,
+    body: await response.json(),
+  };
+}
+
+async function startHarness(
+  t: TestContext,
+  options: Partial<SignalingServerOptions> = {},
+): Promise<Harness> {
+  const signaling = createSignalingServer({
+    host: '127.0.0.1',
+    port: 0,
+    ownerToken: OWNER_TOKEN,
+    logger: () => undefined,
+    ...options,
+  });
+  const address = await signaling.start();
+  t.after(async () => {
+    await signaling.stop();
+  });
+  return {
+    signaling,
+    httpUrl: `http://127.0.0.1:${address.port}`,
+    wsUrl: `ws://127.0.0.1:${address.port}/ws`,
+  };
+}
+
+class TestClient {
+  readonly ws: WebSocket;
+  private readonly queue: any[] = [];
+  private readonly waiters: Waiter[] = [];
+
+  constructor(ws: WebSocket) {
+    this.ws = ws;
+    ws.on('message', (data) => {
+      let message: any;
+      try {
+        message = JSON.parse(data.toString());
+      } catch {
+        message = { raw: data.toString() };
+      }
+      const waiterIndex = this.waiters.findIndex((waiter) => waiter.predicate(message));
+      if (waiterIndex >= 0) {
+        const [waiter] = this.waiters.splice(waiterIndex, 1);
+        clearTimeout(waiter.timer);
+        waiter.resolve(message);
+        return;
+      }
+      this.queue.push(message);
+    });
+    ws.on('close', () => {
+      for (const waiter of this.waiters.splice(0)) {
+        clearTimeout(waiter.timer);
+        waiter.reject(new Error(`socket closed while waiting for ${waiter.label}`));
+      }
+    });
+    ws.on('error', () => {
+      // Connection errors surface through the open/close promises and test timeouts.
+    });
+  }
+
+  static async connect(url: string): Promise<TestClient> {
+    const ws = new WebSocket(url);
+    const client = new TestClient(ws);
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('timed out opening WebSocket')), 3000);
+      timer.unref?.();
+      ws.once('open', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      ws.once('error', (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+    });
+    return client;
+  }
+
+  send(frame: Record<string, unknown> | WireMessage): void {
+    this.ws.send(JSON.stringify(frame));
+  }
+
+  next(
+    predicate: (message: any) => boolean = () => true,
+    timeoutMs = 3000,
+    label = 'signaling message',
+  ): Promise<any> {
+    const queueIndex = this.queue.findIndex(predicate);
+    if (queueIndex >= 0) {
+      return Promise.resolve(this.queue.splice(queueIndex, 1)[0]);
+    }
+    return new Promise((resolve, reject) => {
+      const waiter: Waiter = {
+        label,
+        predicate,
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          const index = this.waiters.indexOf(waiter);
+          if (index >= 0) {
+            this.waiters.splice(index, 1);
+          }
+          reject(new Error(`timed out waiting for ${label}; queued: ${JSON.stringify(this.queue)}`));
+        }, timeoutMs),
+      };
+      waiter.timer.unref?.();
+      this.waiters.push(waiter);
+    });
+  }
+
+  nextOfType(type: string, timeoutMs = 3000): Promise<any> {
+    return this.next(
+      (message) => message.type === type,
+      timeoutMs,
+      `message type "${type}"`,
+    );
+  }
+
+  async expectSilence(
+    predicate: (message: any) => boolean,
+    waitMs = 150,
+    label = 'unexpected message',
+  ): Promise<void> {
+    await delay(waitMs);
+    const found = this.queue.find(predicate);
+    assert.equal(found, undefined, `${label}: ${JSON.stringify(found)}`);
+  }
+
+  async waitForClose(timeoutMs = 3000): Promise<void> {
+    if (this.ws.readyState === WebSocket.CLOSED) {
+      return;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('timed out waiting for socket close')), timeoutMs);
+      timer.unref?.();
+      this.ws.once('close', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+
+  async close(): Promise<void> {
+    if (this.ws.readyState === WebSocket.CLOSED) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = (): void => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
+      this.ws.once('close', finish);
+      this.ws.close();
+      const timer = setTimeout(() => {
+        this.ws.terminate();
+        finish();
+      }, 500);
+      timer.unref?.();
+    });
+  }
+}
+
+function ownedRegistration(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    type: 'agent.register',
+    deviceId: 'dev-owned-1',
+    name: 'Studio PC',
+    hostname: 'studio-pc',
+    platform: 'win32',
+    arch: 'x64',
+    osVersion: 'Windows 11 24H2',
+    mode: 'owned',
+    ownerToken: OWNER_TOKEN,
+    endpoints: [
+      { kind: 'ipv4_lan', host: '192.168.1.20', port: 18791, priority: 20 },
+      { kind: 'ipv6', host: '2001:db8::10', port: 18791, priority: 10 },
+    ],
+    stream: STREAM_CAPS,
+    directControlPort: 18791,
+    ...overrides,
+  };
+}
+
+function assistRegistration(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return ownedRegistration({
+    deviceId: 'dev-assist-1',
+    name: 'QA Laptop',
+    hostname: 'qa-laptop',
+    mode: 'assist',
+    ownerToken: undefined,
+    endpoints: [{ kind: 'ipv6', host: '2001:db8::20', port: 18791, priority: 5 }],
+    ...overrides,
+  });
+}
+
+async function authController(
+  client: TestClient,
+  controllerId: string,
+  label: string,
+  ownerToken?: string,
+): Promise<any> {
+  client.send({
+    type: 'controller.auth',
+    controllerId,
+    label,
+    ...(ownerToken ? { ownerToken } : {}),
+  });
+  return client.nextOfType('controller.authed');
+}
+
+test('health is public while device and audit APIs require the owner token', async (t) => {
+  const harness = await startHarness(t);
+
+  const health = await getJson(`${harness.httpUrl}/health`);
+  assert.equal(health.status, 200);
+  assert.equal(health.body.ok, true);
+  assert.equal(health.body.version, '0.1.0');
+  assert.equal(health.body.agentsOnline, 0);
+  assert.equal(health.body.activeSessions, 0);
+  assert.equal(typeof health.body.uptimeSec, 'number');
+  assert.equal(health.headers.get('access-control-allow-origin'), '*');
+
+  const unauthorizedDevices = await getJson(`${harness.httpUrl}/api/devices`);
+  assert.equal(unauthorizedDevices.status, 401);
+  assert.deepEqual(unauthorizedDevices.body, { error: 'unauthorized' });
+
+  const unauthorizedAudit = await getJson(`${harness.httpUrl}/api/audit`);
+  assert.equal(unauthorizedAudit.status, 401);
+
+  const wrongToken = await getJson(`${harness.httpUrl}/api/devices?token=not-the-owner`);
+  assert.equal(wrongToken.status, 401);
+
+  const queryToken = await getJson(
+    `${harness.httpUrl}/api/devices?token=${encodeURIComponent(OWNER_TOKEN)}`,
+  );
+  assert.equal(queryToken.status, 200);
+  assert.deepEqual(queryToken.body.devices, []);
+
+  const headerToken = await getJson(`${harness.httpUrl}/api/devices`, OWNER_TOKEN);
+  assert.equal(headerToken.status, 200);
+  assert.deepEqual(headerToken.body.devices, []);
+
+  const audit = await getJson(`${harness.httpUrl}/api/audit`, OWNER_TOKEN);
+  assert.equal(audit.status, 200);
+  assert.deepEqual(audit.body.events, []);
+});
+
+test('owned registration, listing, session setup, RPC relay, and audit trail', async (t) => {
+  const harness = await startHarness(t);
+
+  const agent = await TestClient.connect(harness.wsUrl);
+  agent.send(ownedRegistration());
+  const registered = await agent.nextOfType('agent.registered');
+  assert.equal(registered.deviceId, 'dev-owned-1');
+  assert.equal(registered.assistInvite, undefined);
+
+  const controller = await TestClient.connect(harness.wsUrl);
+  const authed = await authController(controller, 'ctrl-1', 'Alice Laptop', OWNER_TOKEN);
+  assert.equal(authed.controllerId, 'ctrl-1');
+  assert.equal(authed.hasOwnerAccess, true);
+
+  controller.send({ type: 'devices.list', requestId: 'list-1' });
+  const listed = await controller.next(
+    (message) => message.type === 'devices.list.result' && message.requestId === 'list-1',
+  );
+  assert.equal(listed.devices.length, 1);
+  const listedDevice = listed.devices[0];
+  assert.equal(listedDevice.deviceId, 'dev-owned-1');
+  assert.equal(listedDevice.name, 'Studio PC');
+  assert.equal(listedDevice.online, true);
+  assert.equal(listedDevice.endpoints.length, 2);
+
+  const httpDevices = await getJson(`${harness.httpUrl}/api/devices`, OWNER_TOKEN);
+  assert.equal(httpDevices.body.devices.length, 1);
+  assert.equal(httpDevices.body.devices[0].deviceId, 'dev-owned-1');
+
+  controller.send({
+    type: 'session.connect_owned',
+    requestId: 'connect-1',
+    deviceId: 'dev-owned-1',
+  });
+  const ready = await controller.next(
+    (message) => message.type === 'session.ready' && message.requestId === 'connect-1',
+  );
+  const sessionId: string = ready.sessionId;
+  assert.match(sessionId, /^sess_/);
+  assert.deepEqual(ready.grantedScopes, [...ALL_PERMISSION_SCOPES]);
+  assert.equal(ready.directControlUrl, 'ws://[2001:db8::10]:18791');
+  assert.equal(ready.device.activeController.sessionId, sessionId);
+  assert.equal(ready.device.activeController.controllerId, 'ctrl-1');
+  assert.deepEqual(ready.device.activeController.scopes, [...ALL_PERMISSION_SCOPES]);
+
+  controller.send({
+    type: 'rpc.request',
+    requestId: 'rpc-1',
+    sessionId,
+    actor: 'human:alice',
+    method: 'sys.info',
+    params: {},
+  });
+  const forwarded = await agent.next(
+    (message) => message.type === 'rpc.request' && message.requestId === 'rpc-1',
+  );
+  assert.equal(forwarded.sessionId, sessionId);
+  assert.equal(forwarded.method, 'sys.info');
+
+  const rpcResult = {
+    device: listedDevice,
+    uptimeSec: 123,
+    cpuModel: 'Test CPU',
+    cpuCores: 8,
+    totalMemMb: 32768,
+    freeMemMb: 16384,
+    displays: [],
+  };
+  agent.send({
+    type: 'rpc.response',
+    requestId: 'rpc-1',
+    sessionId,
+    ok: true,
+    result: rpcResult,
+    durationMs: 7,
+  });
+  const rpcResponse = await controller.next(
+    (message) => message.type === 'rpc.response' && message.requestId === 'rpc-1',
+  );
+  assert.equal(rpcResponse.ok, true);
+  assert.deepEqual(rpcResponse.result, rpcResult);
+  assert.equal(rpcResponse.durationMs, 7);
+
+  agent.send({
+    type: 'audit.push',
+    event: {
+      id: 'evt-agent-1',
+      timestamp: Date.now(),
+      deviceId: 'dev-owned-1',
+      sessionId,
+      actor: 'agent',
+      method: 'stream.prepare',
+      summary: 'Prepared stream',
+      riskLevel: 'safe',
+      status: 'ok',
+    },
+  });
+  const pushed = await controller.next(
+    (message) => message.type === 'audit.push' && message.event.id === 'evt-agent-1',
+  );
+  assert.equal(pushed.event.method, 'stream.prepare');
+
+  const audit = await getJson(`${harness.httpUrl}/api/audit`, OWNER_TOKEN);
+  const rpcEvent = audit.body.events.find(
+    (event: any) => event.sessionId === sessionId && event.method === 'sys.info',
+  );
+  assert.ok(rpcEvent, 'RPC audit event should be recorded');
+  assert.equal(rpcEvent.actor, 'human:alice');
+  assert.equal(rpcEvent.deviceId, 'dev-owned-1');
+  assert.equal(rpcEvent.status, 'ok');
+  assert.equal(rpcEvent.durationMs, 7);
+  const pushedEvent = audit.body.events.find((event: any) => event.id === 'evt-agent-1');
+  assert.ok(pushedEvent, 'agent audit.push event should be recorded');
+
+  const stats = harness.signaling.getStats();
+  assert.equal(stats.agentsOnline, 1);
+  assert.equal(stats.ownerControllers, 1);
+  assert.equal(stats.activeSessions, 1);
+  assert.equal(harness.signaling.getDevices()[0]?.activeController?.sessionId, sessionId);
+  assert.ok(harness.signaling.getAuditEvents().length >= 2);
+
+  await controller.close();
+  await agent.close();
+});
+
+test('disconnecting the agent clears online state and closes its active session', async (t) => {
+  const harness = await startHarness(t);
+
+  const agent = await TestClient.connect(harness.wsUrl);
+  agent.send(ownedRegistration());
+  await agent.nextOfType('agent.registered');
+
+  const controller = await TestClient.connect(harness.wsUrl);
+  await authController(controller, 'ctrl-cleanup', 'Cleanup Controller', OWNER_TOKEN);
+  controller.send({
+    type: 'session.connect_owned',
+    requestId: 'connect-cleanup',
+    deviceId: 'dev-owned-1',
+  });
+  const ready = await controller.next(
+    (message) => message.type === 'session.ready' && message.requestId === 'connect-cleanup',
+  );
+
+  await agent.close();
+  const closed = await controller.next(
+    (message) => message.type === 'session.closed' && message.sessionId === ready.sessionId,
+  );
+  assert.equal(closed.reason, 'agent_disconnected');
+
+  const health = await getJson(`${harness.httpUrl}/health`);
+  assert.equal(health.body.agentsOnline, 0);
+  assert.equal(health.body.activeSessions, 0);
+
+  await controller.close();
+});
+
+test('assist code rejects incorrect PINs and locks after five consecutive failures', async (t) => {
+  const harness = await startHarness(t);
+
+  const agent = await TestClient.connect(harness.wsUrl);
+  agent.send(assistRegistration());
+  const registered = await agent.nextOfType('agent.registered');
+  const invite = registered.assistInvite;
+  assert.ok(invite, 'assist registration must return an invite');
+  assert.match(invite.assistCode, /^\d{3}-\d{3}-\d{3}$/);
+  assert.match(invite.pin, /^\d{6}$/);
+  assert.equal(invite.deviceId, 'dev-assist-1');
+  assert.ok(invite.expiresAt > Date.now());
+
+  const controller = await TestClient.connect(harness.wsUrl);
+  const authed = await authController(controller, 'ctrl-pin', 'Guest Phone');
+  assert.equal(authed.hasOwnerAccess, false);
+
+  const digitsOnlyCode = invite.assistCode.replace(/-/g, '');
+  const wrongPin = invite.pin === '000000' ? '111111' : '000000';
+
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    const requestId = `bad-pin-${attempt}`;
+    controller.send({
+      type: 'session.connect_assist',
+      requestId,
+      assistCode: digitsOnlyCode,
+      pin: wrongPin,
+    });
+    const rejected = await controller.next(
+      (message) => message.type === 'session.rejected' && message.requestId === requestId,
+    );
+    assert.equal(rejected.code, 'PIN_INVALID');
+    assert.match(rejected.message, new RegExp(`${attempt}/5`));
+  }
+
+  controller.send({
+    type: 'session.connect_assist',
+    requestId: 'bad-pin-5',
+    assistCode: digitsOnlyCode,
+    pin: wrongPin,
+  });
+  const locked = await controller.next(
+    (message) => message.type === 'session.rejected' && message.requestId === 'bad-pin-5',
+  );
+  assert.equal(locked.code, 'ASSIST_CODE_LOCKED');
+
+  const agentLocked = await agent.next(
+    (message) => message.type === 'error' && message.code === 'ASSIST_CODE_LOCKED',
+  );
+  assert.match(agentLocked.message, /assist\.refresh/);
+
+  controller.send({
+    type: 'session.connect_assist',
+    requestId: 'after-lock',
+    assistCode: invite.assistCode,
+    pin: invite.pin,
+  });
+  const afterLock = await controller.next(
+    (message) => message.type === 'session.rejected' && message.requestId === 'after-lock',
+  );
+  assert.equal(afterLock.code, 'ASSIST_CODE_INVALID');
+
+  agent.send({ type: 'assist.refresh', deviceId: 'dev-assist-1' });
+  const refreshed = await agent.nextOfType('assist.invite');
+  assert.notEqual(refreshed.invite.assistCode, invite.assistCode);
+  assert.match(refreshed.invite.assistCode, /^\d{3}-\d{3}-\d{3}$/);
+  assert.ok(refreshed.invite.expiresAt > Date.now());
+
+  controller.send({
+    type: 'session.connect_assist',
+    requestId: 'old-code',
+    assistCode: invite.assistCode,
+    pin: invite.pin,
+  });
+  const oldCode = await controller.next(
+    (message) => message.type === 'session.rejected' && message.requestId === 'old-code',
+  );
+  assert.equal(oldCode.code, 'ASSIST_CODE_INVALID');
+
+  controller.send({
+    type: 'session.connect_assist',
+    requestId: 'fresh-code',
+    assistCode: refreshed.invite.assistCode.replace(/-/g, ''),
+    pin: refreshed.invite.pin,
+    requestedScopes: ['view_screen'],
+  });
+  const assistRequest = await agent.next(
+    (message) => message.type === 'assist.request' && message.requestId === 'fresh-code',
+  );
+  assert.equal(assistRequest.controllerId, 'ctrl-pin');
+  assert.equal(assistRequest.controllerLabel, 'Guest Phone');
+  assert.deepEqual(assistRequest.requestedScopes, ['view_screen']);
+
+  await controller.close();
+  await agent.close();
+});
+
+test('assist approval, AI scope enforcement, and host revoke kill the session immediately', async (t) => {
+  const harness = await startHarness(t);
+
+  const agent = await TestClient.connect(harness.wsUrl);
+  agent.send(assistRegistration());
+  const registered = await agent.nextOfType('agent.registered');
+  const invite = registered.assistInvite;
+  assert.ok(invite);
+
+  const controller = await TestClient.connect(harness.wsUrl);
+  const authed = await authController(controller, 'ctrl-assist', 'Guest Phone');
+  assert.equal(authed.hasOwnerAccess, false);
+
+  controller.send({
+    type: 'devices.list',
+    requestId: 'owner-only-list',
+  });
+  const forbiddenList = await controller.next(
+    (message) => message.type === 'error' && message.requestId === 'owner-only-list',
+  );
+  assert.equal(forbiddenList.code, 'FORBIDDEN');
+
+  controller.send({
+    type: 'session.connect_assist',
+    requestId: 'assist-connect-1',
+    assistCode: invite.assistCode,
+    pin: invite.pin,
+    requestedScopes: ['view_screen', 'file_transfer', 'shell_exec'],
+  });
+  const assistRequest = await agent.next(
+    (message) => message.type === 'assist.request' && message.requestId === 'assist-connect-1',
+  );
+  assert.equal(assistRequest.sessionId.startsWith('sess_'), true);
+  assert.equal(assistRequest.controllerId, 'ctrl-assist');
+  assert.equal(assistRequest.controllerLabel, 'Guest Phone');
+  assert.deepEqual(assistRequest.requestedScopes, ['view_screen', 'file_transfer', 'shell_exec']);
+
+  agent.send({
+    type: 'assist.decision',
+    requestId: assistRequest.requestId,
+    sessionId: assistRequest.sessionId,
+    approved: true,
+    grantedScopes: ['view_screen', 'file_transfer', 'shell_exec'],
+  });
+  const ready = await controller.next(
+    (message) =>
+      message.type === 'session.ready' && message.requestId === 'assist-connect-1',
+  );
+  const sessionId: string = ready.sessionId;
+  assert.deepEqual(ready.grantedScopes, ['view_screen', 'file_transfer', 'shell_exec']);
+  assert.equal(ready.device.activeController.controllerId, 'ctrl-assist');
+  assert.equal(ready.directControlUrl, 'ws://[2001:db8::20]:18791');
+
+  controller.send({
+    type: 'rpc.request',
+    requestId: 'ai-shell-1',
+    sessionId,
+    actor: 'ai:t3-code',
+    method: 'shell.exec',
+    params: { command: 'whoami' },
+  });
+  const aiDenied = await controller.next(
+    (message) => message.type === 'rpc.response' && message.requestId === 'ai-shell-1',
+  );
+  assert.equal(aiDenied.ok, false);
+  assert.equal(aiDenied.error.code, 'FORBIDDEN');
+  assert.match(aiDenied.error.message, /ai_automation/);
+  await agent.expectSilence(
+    (message) => message.type === 'rpc.request' && message.requestId === 'ai-shell-1',
+    150,
+    'AI shell.exec must not be forwarded without ai_automation',
+  );
+
+  const auditAfterDenial = await getJson(`${harness.httpUrl}/api/audit`, OWNER_TOKEN);
+  const deniedEvent = auditAfterDenial.body.events.find(
+    (event: any) => event.sessionId === sessionId && event.method === 'shell.exec',
+  );
+  assert.ok(deniedEvent, 'denied AI shell.exec should be audited');
+  assert.equal(deniedEvent.actor, 'ai:t3-code');
+  assert.equal(deniedEvent.status, 'denied');
+
+  controller.send({
+    type: 'rpc.request',
+    requestId: 'ai-info-1',
+    sessionId,
+    actor: 'ai:t3-code',
+    method: 'sys.info',
+    params: {},
+  });
+  const forwardedInfo = await agent.next(
+    (message) => message.type === 'rpc.request' && message.requestId === 'ai-info-1',
+  );
+  assert.equal(forwardedInfo.method, 'sys.info');
+  agent.send({
+    type: 'rpc.response',
+    requestId: 'ai-info-1',
+    sessionId,
+    ok: true,
+    result: { ok: true },
+  });
+  const infoResponse = await controller.next(
+    (message) => message.type === 'rpc.response' && message.requestId === 'ai-info-1',
+  );
+  assert.equal(infoResponse.ok, true);
+
+  agent.send({
+    type: 'assist.revoke',
+    sessionId,
+    reason: 'host pressed stop',
+  });
+  const closed = await controller.next(
+    (message) => message.type === 'session.closed' && message.sessionId === sessionId,
+  );
+  assert.equal(closed.reason, 'host pressed stop');
+
+  controller.send({
+    type: 'rpc.request',
+    requestId: 'after-revoke-rpc',
+    sessionId,
+    actor: 'human:guest',
+    method: 'sys.info',
+    params: {},
+  });
+  const revokedResponse = await controller.next(
+    (message) => message.type === 'rpc.response' && message.requestId === 'after-revoke-rpc',
+  );
+  assert.equal(revokedResponse.ok, false);
+  assert.equal(revokedResponse.error.code, 'FORBIDDEN');
+
+  controller.send({
+    type: 'session.connect_assist',
+    requestId: 'reuse-code',
+    assistCode: invite.assistCode,
+    pin: invite.pin,
+  });
+  const reused = await controller.next(
+    (message) => message.type === 'session.rejected' && message.requestId === 'reuse-code',
+  );
+  assert.equal(reused.code, 'ASSIST_CODE_INVALID');
+
+  const stats = harness.signaling.getStats();
+  assert.equal(stats.activeSessions, 0);
+  assert.equal(stats.pendingSessions, 0);
+  assert.equal(stats.assistCodesActive, 0);
+
+  await controller.close();
+  await agent.close();
+});
+
+test('assist requests time out when the host never answers', async (t) => {
+  const harness = await startHarness(t, { assistApprovalTimeoutMs: 120 });
+
+  const agent = await TestClient.connect(harness.wsUrl);
+  agent.send(assistRegistration());
+  const registered = await agent.nextOfType('agent.registered');
+  const invite = registered.assistInvite;
+
+  const controller = await TestClient.connect(harness.wsUrl);
+  await authController(controller, 'ctrl-timeout', 'Timeout Guest');
+  controller.send({
+    type: 'session.connect_assist',
+    requestId: 'timeout-connect',
+    assistCode: invite.assistCode,
+    pin: invite.pin,
+  });
+  const assistRequest = await agent.next(
+    (message) => message.type === 'assist.request' && message.requestId === 'timeout-connect',
+  );
+  assert.ok(assistRequest.sessionId.startsWith('sess_'));
+
+  const rejected = await controller.next(
+    (message) => message.type === 'session.rejected' && message.requestId === 'timeout-connect',
+    2000,
+  );
+  assert.equal(rejected.code, 'ASSIST_TIMEOUT');
+  assert.equal(harness.signaling.getStats().pendingSessions, 0);
+  assert.equal(harness.signaling.getStats().activeSessions, 0);
+
+  await controller.close();
+  await agent.close();
+});
+
+test('only the session controller may issue RPC requests', async (t) => {
+  const harness = await startHarness(t);
+
+  const agent = await TestClient.connect(harness.wsUrl);
+  agent.send(ownedRegistration());
+  await agent.nextOfType('agent.registered');
+
+  const owner = await TestClient.connect(harness.wsUrl);
+  await authController(owner, 'ctrl-owner', 'Owner', OWNER_TOKEN);
+  owner.send({
+    type: 'session.connect_owned',
+    requestId: 'connect-owner',
+    deviceId: 'dev-owned-1',
+  });
+  const ready = await owner.next(
+    (message) => message.type === 'session.ready' && message.requestId === 'connect-owner',
+  );
+
+  const intruder = await TestClient.connect(harness.wsUrl);
+  await authController(intruder, 'ctrl-intruder', 'Intruder', OWNER_TOKEN);
+  intruder.send({
+    type: 'rpc.request',
+    requestId: 'intruder-rpc',
+    sessionId: ready.sessionId,
+    actor: 'human:intruder',
+    method: 'sys.info',
+    params: {},
+  });
+  const denied = await intruder.next(
+    (message) => message.type === 'rpc.response' && message.requestId === 'intruder-rpc',
+  );
+  assert.equal(denied.ok, false);
+  assert.equal(denied.error.code, 'FORBIDDEN');
+  await agent.expectSilence(
+    (message) => message.type === 'rpc.request' && message.requestId === 'intruder-rpc',
+    150,
+    'non-controller RPC must not be forwarded',
+  );
+
+  await intruder.close();
+  await owner.close();
+  await agent.close();
+});
+
+test('owned registration with a bad owner token is rejected and the socket is closed', async (t) => {
+  const harness = await startHarness(t);
+
+  const agent = await TestClient.connect(harness.wsUrl);
+  agent.send(ownedRegistration({ ownerToken: 'wrong-token' }));
+  const error = await agent.next(
+    (message) => message.type === 'error' && message.code === 'UNAUTHORIZED',
+  );
+  assert.equal(error.message, 'Invalid owner token');
+  await agent.waitForClose();
+  assert.equal(harness.signaling.getStats().agentsOnline, 0);
+});

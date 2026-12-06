@@ -1,0 +1,201 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+/** 默认信令服地址（本机开发模式）。 */
+export const DEFAULT_SERVER_URL = 'ws://127.0.0.1:18790/ws';
+/** 默认自有设备共享令牌（仅用于本地开发，生产环境必须替换）。 */
+export const DEFAULT_OWNER_TOKEN = 'nexdesk-dev-token';
+/** 本机控制网关默认端口。 */
+export const DEFAULT_GATEWAY_PORT = 18792;
+
+export interface NexDeskConfig {
+  /** 信令服 WebSocket 地址，例如 ws://127.0.0.1:18790/ws */
+  serverUrl: string;
+  /** 自有设备（owned）模式的共享令牌。 */
+  ownerToken: string;
+  /** 本机主控显示名称，默认使用主机名。 */
+  controllerLabel: string;
+}
+
+export class NexDeskConfigError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'NexDeskConfigError';
+  }
+}
+
+/**
+ * 配置目录：默认 `~/.nexdesk`。
+ * 允许通过 `NEXDESK_CONFIG_DIR` 覆盖（测试与绿色版部署使用）。
+ */
+export function configDir(): string {
+  const override = process.env.NEXDESK_CONFIG_DIR?.trim();
+  if (override) {
+    return path.resolve(override);
+  }
+  return path.join(os.homedir(), '.nexdesk');
+}
+
+/** 配置文件完整路径：`~/.nexdesk/config.json`。 */
+export function configPath(): string {
+  return path.join(configDir(), 'config.json');
+}
+
+function cleanString(value: unknown): string | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function firstDefined(...values: Array<string | undefined>): string | undefined {
+  for (const value of values) {
+    if (value !== undefined) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+/** 读取配置文件；文件不存在时返回空对象。 */
+export function readConfigFile(): Partial<NexDeskConfig> {
+  const filePath = configPath();
+  let raw: string;
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return {};
+    }
+    throw new NexDeskConfigError(`无法读取配置文件 ${filePath}: ${(error as Error).message}`, {
+      cause: error,
+    });
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new NexDeskConfigError(`配置文件不是合法 JSON: ${filePath}`, { cause: error });
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new NexDeskConfigError(`配置文件结构无效（应为对象）: ${filePath}`);
+  }
+
+  const record = parsed as Record<string, unknown>;
+  const result: Partial<NexDeskConfig> = {};
+  const serverUrl = cleanString(record.serverUrl);
+  const ownerToken = cleanString(record.ownerToken);
+  const controllerLabel = cleanString(record.controllerLabel);
+  if (serverUrl) {
+    result.serverUrl = serverUrl;
+  }
+  if (ownerToken) {
+    result.ownerToken = ownerToken;
+  }
+  if (controllerLabel) {
+    result.controllerLabel = controllerLabel;
+  }
+  return result;
+}
+
+/**
+ * 加载最终配置。优先级：显式传入 > 环境变量 > 配置文件 > 内置默认值。
+ * 环境变量：`NEXDESK_SERVER`、`NEXDESK_OWNER_TOKEN`、`NEXDESK_CONTROLLER_LABEL`。
+ */
+export function loadConfig(overrides: Partial<NexDeskConfig> = {}): NexDeskConfig {
+  const fileConfig = readConfigFile();
+  const env = process.env;
+
+  const serverUrl =
+    firstDefined(
+      cleanString(overrides.serverUrl),
+      cleanString(env.NEXDESK_SERVER),
+      fileConfig.serverUrl,
+      DEFAULT_SERVER_URL,
+    ) ?? DEFAULT_SERVER_URL;
+
+  const ownerToken =
+    firstDefined(
+      cleanString(overrides.ownerToken),
+      cleanString(env.NEXDESK_OWNER_TOKEN),
+      fileConfig.ownerToken,
+      DEFAULT_OWNER_TOKEN,
+    ) ?? DEFAULT_OWNER_TOKEN;
+
+  const controllerLabel =
+    firstDefined(
+      cleanString(overrides.controllerLabel),
+      cleanString(env.NEXDESK_CONTROLLER_LABEL),
+      fileConfig.controllerLabel,
+      cleanString(os.hostname()),
+      'NexDesk Controller',
+    ) ?? 'NexDesk Controller';
+
+  return { serverUrl, ownerToken, controllerLabel };
+}
+
+/**
+ * 保存配置（先与磁盘上的配置文件合并，再原子写入）。
+ * 注意：环境变量只影响运行时生效值，不会被写进配置文件。
+ * 传入空字符串表示从配置文件中删除该项。
+ */
+export function saveConfig(patch: Partial<NexDeskConfig>): NexDeskConfig {
+  const next: Partial<NexDeskConfig> = { ...readConfigFile() };
+
+  for (const key of ['serverUrl', 'ownerToken', 'controllerLabel'] as const) {
+    if (!(key in patch)) {
+      continue;
+    }
+    const cleaned = cleanString(patch[key]);
+    if (cleaned !== undefined) {
+      next[key] = cleaned;
+    } else {
+      delete next[key];
+    }
+  }
+
+  const directory = configDir();
+  const target = configPath();
+  fs.mkdirSync(directory, { recursive: true });
+
+  const tempPath = path.join(directory, `.config.${process.pid}.${Date.now()}.tmp`);
+  const payload = `${JSON.stringify(next, null, 2)}\n`;
+  try {
+    fs.writeFileSync(tempPath, payload, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tempPath, target);
+  } catch (error) {
+    try {
+      fs.rmSync(tempPath, { force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+    throw new NexDeskConfigError(`无法写入配置文件 ${target}: ${(error as Error).message}`, {
+      cause: error,
+    });
+  }
+
+  return loadConfig();
+}
+
+/**
+ * 由主控标签生成稳定 controllerId（同一标签始终得到同一 ID）。
+ */
+export function deriveControllerId(label: string): string {
+  const digest = crypto.createHash('sha256').update(label.trim().toLowerCase()).digest('hex');
+  return `ctl_${digest.slice(0, 16)}`;
+}
+
+/** 用于终端展示时遮蔽令牌，避免直接泄露到日志。 */
+export function maskToken(token: string): string {
+  if (!token) {
+    return '(empty)';
+  }
+  if (token.length <= 8) {
+    return `${token.slice(0, 2)}****`;
+  }
+  return `${token.slice(0, 4)}****${token.slice(-4)}`;
+}

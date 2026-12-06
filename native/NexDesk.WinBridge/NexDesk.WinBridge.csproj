@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>NexDesk.WinBridge</AssemblyName>
+    <RootNamespace>NexDesk.WinBridge</RootNamespace>
+    <StartupObject>NexDesk.WinBridge.Program</StartupObject>
+    <CodePage>65001</CodePage>
+    <Version>0.1.0</Version>
+    <Authors>NexDesk</Authors>
+    <Description>NexDesk native Windows bridge: screens, windows, UIA, SendInput, clipboard, consent dialog and emergency stop bar.</Description>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <DebugType>portable</DebugType>
+  </PropertyGroup>
+
+</Project>
