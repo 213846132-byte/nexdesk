@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net6.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>NexDesk.Mesh</AssemblyName>
+    <RootNamespace>NexDesk.Mesh</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\nexdesk-mesh.ico</ApplicationIcon>
+    <Version>0.1.0</Version>
+    <Authors>NexDesk</Authors>
+    <Product>NexDesk 联机</Product>
+    <Description>NexDesk Mesh: one-click virtual LAN for remote multiplayer gaming, powered by EasyTier.</Description>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <DebugType>portable</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\nexdesk-mesh.ico" />
+  </ItemGroup>
+
+</Project>

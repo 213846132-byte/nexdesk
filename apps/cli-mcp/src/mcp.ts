@@ -11,6 +11,7 @@ import {
   coercePermissionScopes,
   type ActiveSession,
 } from './client.js';
+import { getMeshStatus } from './mesh.js';
 
 const MCP_VERSION = '0.1.0';
 const AI_ACTOR = 'ai:mcp';
@@ -168,6 +169,17 @@ const sessionIdSchema = z
   .describe('目标会话 ID。省略时使用最近一次连接的会话。');
 
 function registerTools(server: McpServer): void {
+  server.registerTool(
+    'nexdesk_mesh_status',
+    {
+      title: 'NexDesk 联机状态',
+      description: '读取本机 NexDesk Mesh 联机状态，包括房间、虚拟 IPv4、NAT 和节点列表。',
+      inputSchema: {},
+      annotations: { readOnlyHint: true },
+    },
+    withToolErrors(async () => textResult(await getMeshStatus())),
+  );
+
   // ------------------------------------------------------------
   // 会话与设备
   // ------------------------------------------------------------

@@ -126,7 +126,7 @@ function interfaceLooksEasyTier(name: string, host: string): boolean {
   const lower = name.toLowerCase();
   const compact = lower.replace(/[\s_-]+/g, '');
 
-  if (compact.includes('easytier')) {
+  if (compact.includes('easytier') || compact.includes('nexdeskmesh')) {
     return true;
   }
   // EasyTier's TUN adapter is commonly aliased to "et", "et0", "et1"...

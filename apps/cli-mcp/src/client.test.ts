@@ -17,6 +17,7 @@ import {
 import { FILE_CHUNK_SIZE, NexDeskClient } from './client.js';
 import { createLocalGateway } from './gateway.js';
 import { CliUsageError, parseCliArgs } from './cli.js';
+import { getMeshStatus, parseEasyTierPeers, type MeshLocalStatus } from './mesh.js';
 
 const ALL_SCOPES = [
   'view_screen',
@@ -323,6 +324,124 @@ test('loadConfig merges defaults, config file and environment with correct prece
   }
 });
 
+const meshPeerRows = [
+  {
+    id: '121', ipv4: '10.126.126.1/24', hostname: '本机', cost: 'Local',
+    lat_ms: '-', loss_rate: '-', rx_bytes: '-', tx_bytes: '-', tunnel_proto: '-', nat_type: 'FullCone',
+  },
+  {
+    id: 122, cidr: '10.126.126.2/24', hostname: '玩家二', cost: 'p2p',
+    lat_ms: '12.25', loss_rate: '0.0%', rx_bytes: '2 kB', tx_bytes: '3 kB', tunnel_proto: 'udp', nat_type: 'Restricted',
+  },
+];
+
+test('parseEasyTierPeers normalizes CIDR, numeric values and local latency', () => {
+  assert.deepEqual(parseEasyTierPeers(JSON.stringify(meshPeerRows)), [
+    {
+      id: '121', ipv4: '10.126.126.1', hostname: '本机', cost: 'Local',
+      isLocal: true, isP2P: false, latencyMs: null, lossRate: '-',
+      rxBytes: '-', txBytes: '-', tunnel: '-', natType: 'FullCone',
+    },
+    {
+      id: '122', ipv4: '10.126.126.2', hostname: '玩家二', cost: 'p2p',
+      isLocal: false, isP2P: true, latencyMs: 12.25, lossRate: '0.0%',
+      rxBytes: '2 kB', txBytes: '3 kB', tunnel: 'udp', natType: 'Restricted',
+    },
+  ]);
+});
+
+test('getMeshStatus skips CLI queries when state is missing or the PID is stale', async (t) => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'nexdesk-mesh-status-'));
+  t.after(() => fs.promises.rm(directory, { recursive: true, force: true }));
+  const stateFilePath = path.join(directory, 'state.json');
+  const runCli = async (): Promise<string> => assert.fail('stopped Mesh should not run EasyTier CLI');
+  const missing = await getMeshStatus({ stateFilePath, runCli });
+  assert.equal(missing.running, false);
+  assert.deepEqual(missing.peers, []);
+
+  await fs.promises.writeFile(stateFilePath, JSON.stringify({ pid: 1234, roomTitle: '旧房间' }));
+  const stale = await getMeshStatus({
+    stateFilePath,
+    runCli,
+    isPidAlive: (pid) => {
+      assert.equal(pid, 1234);
+      return false;
+    },
+  });
+  assert.deepEqual(stale, missing);
+});
+
+test('getMeshStatus reads active room and normalizes EasyTier CLI output', async (t) => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'nexdesk-mesh-status-'));
+  t.after(() => fs.promises.rm(directory, { recursive: true, force: true }));
+  const stateFilePath = path.join(directory, 'state.json');
+  const cliPath = path.join(directory, 'easytier-cli.exe');
+  const corePath = path.join(directory, 'easytier-core.exe');
+  await fs.promises.writeFile(corePath, '');
+  const state = {
+    pid: 1234,
+    guiPid: 5678,
+    rpcPortal: '127.0.0.1:15890',
+    cliPath,
+    corePath,
+    deviceName: 'NexDeskMesh',
+    roomTitle: '测试联机',
+    networkName: 'nexdesk-test',
+    startedAt: '2026-12-07T10:00:00.000Z',
+  };
+  await fs.promises.writeFile(stateFilePath, JSON.stringify(state));
+
+  const requests: string[][] = [];
+  const status = await getMeshStatus({
+    stateFilePath,
+    isPidAlive: (pid) => pid === state.pid,
+    runCli: async (executable, args, timeoutMs) => {
+      assert.equal(executable, cliPath);
+      assert.equal(timeoutMs, 3_000);
+      requests.push(args);
+      return JSON.stringify(args[4] === 'peer' ? meshPeerRows : {
+        ipv4_addr: '10.126.126.1/24',
+        stun_info: { udp_nat_type: 3 },
+      });
+    },
+  });
+  assert.deepEqual(requests, [
+    ['-p', state.rpcPortal, '-o', 'json', 'peer', 'list'],
+    ['-p', state.rpcPortal, '-o', 'json', 'node', 'info'],
+  ]);
+  assert.equal(status.running, true);
+  assert.equal(status.pid, state.pid);
+  assert.equal(status.roomTitle, state.roomTitle);
+  assert.equal(status.networkName, state.networkName);
+  assert.equal(status.deviceName, state.deviceName);
+  assert.equal(status.rpcPortal, state.rpcPortal);
+  assert.equal(status.startedAt, state.startedAt);
+  assert.equal(status.easyTierPath, corePath);
+  assert.equal(status.virtualIpv4, '10.126.126.1');
+  assert.equal(status.natType, 'FullCone');
+  assert.equal(status.error, undefined);
+  assert.deepEqual(status.peers, parseEasyTierPeers(JSON.stringify(meshPeerRows)));
+
+  const partial = await getMeshStatus({
+    stateFilePath,
+    isPidAlive: () => true,
+    runCli: async (_executable, args) => {
+      if (args[4] === 'node') throw new Error('timed out');
+      return JSON.stringify(meshPeerRows);
+    },
+  });
+  assert.equal(partial.running, true);
+  assert.equal(partial.virtualIpv4, '10.126.126.1');
+  assert.equal(partial.natType, 'FullCone');
+  assert.deepEqual(partial.peers, status.peers);
+  assert.match(partial.error ?? '', /node info.*timed out/);
+});
+
+test('parseCliArgs parses Mesh status and UI commands', () => {
+  assert.deepEqual(parseCliArgs(['mesh', 'status', '--json']), { kind: 'mesh-status', json: true });
+  assert.deepEqual(parseCliArgs(['mesh', 'ui']), { kind: 'mesh-ui' });
+});
+
 test('local gateway exposes MCP config, status and CORS preflight', async () => {
   const gateway = await createLocalGateway({
     port: 0,
@@ -363,6 +482,12 @@ test('local gateway exposes MCP config, status and CORS preflight', async () => 
     assert.equal(status.serverUrl, 'ws://127.0.0.1:9/ws');
     assert.equal(status.hasOwnerAccess, false);
     assert.deepEqual(status.activeSessions, []);
+
+    const meshResponse = await fetch(`${gateway.url}/api/mesh/status`);
+    assert.equal(meshResponse.status, 200);
+    const mesh = (await meshResponse.json()) as MeshLocalStatus;
+    assert.equal(typeof mesh.running, 'boolean');
+    assert.ok(Array.isArray(mesh.peers));
 
     const preflight = await fetch(`${gateway.url}/api/config`, { method: 'OPTIONS' });
     assert.equal(preflight.status, 204);

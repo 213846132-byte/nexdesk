@@ -91,8 +91,13 @@ async function main() {
     await mcpClient.connect(transport);
 
     const toolsRes = await mcpClient.listTools();
-    assert.equal(toolsRes.tools.length, 24, `Expected 24 MCP tools, got ${toolsRes.tools.length}`);
+    assert.equal(toolsRes.tools.length, 25, `Expected 25 MCP tools, got ${toolsRes.tools.length}`);
     console.log(`[E2E] MCP 工具注册通过: ${toolsRes.tools.length} 个`);
+
+    const meshToolRes = await mcpClient.callTool({ name: 'nexdesk_mesh_status', arguments: {} });
+    assert(!meshToolRes.isError, `nexdesk_mesh_status failed: ${JSON.stringify(meshToolRes)}`);
+    const meshToolText = meshToolRes.content.find((c) => c.type === 'text')?.text ?? '';
+    assert(meshToolText.includes('"peers"'), `Expected mesh status JSON, got: ${meshToolText}`);
 
     const listRes = await mcpClient.callTool({ name: 'nexdesk_list_devices', arguments: {} });
     const listText = listRes.content.find((c) => c.type === 'text')?.text ?? '';
@@ -227,7 +232,12 @@ async function main() {
     assert.equal(mobileRes.status, 200);
     const mobileJson = await mobileRes.json();
     assert(mobileJson.serverUrl, 'Expected serverUrl in /api/mobile/connect-info');
-    console.log(`[E2E] Gateway 静态前端托管 + /api/mobile/connect-info 验收通过 (port=${gateway.port})`);
+
+    const meshRes = await fetch(`${gwBase}/api/mesh/status`);
+    assert.equal(meshRes.status, 200);
+    const meshJson = await meshRes.json();
+    assert(Array.isArray(meshJson.peers), 'Expected peers array in /api/mesh/status');
+    console.log(`[E2E] Gateway 静态前端托管 + /api/mobile/connect-info + /api/mesh/status 验收通过 (port=${gateway.port})`);
 
     console.log('[E2E] 6/6 检查审计记录完整性...');
     const audit = signaling.getAuditEvents();

@@ -18,6 +18,7 @@ import {
   type ActiveSession,
 } from './client.js';
 import { createLocalGateway, findMoonlightExecutable } from './gateway.js';
+import { findLocalEasyTierCore, findMeshExecutable, getMeshStatus, launchMeshUi } from './mesh.js';
 
 const CLI_VERSION = '0.1.0';
 const CLI_ACTOR = 'human:cli';
@@ -28,6 +29,8 @@ export type CliCommand =
   | { kind: 'help' }
   | { kind: 'version' }
   | { kind: 'doctor' }
+  | { kind: 'mesh-status'; json: boolean }
+  | { kind: 'mesh-ui' }
   | { kind: 'wol'; target: string; via?: string }
   | { kind: 'stream-control'; action: 'status' | 'bootstrap' | 'privacy'; target: string; pin?: string; apply: boolean; enabled?: boolean; json: boolean }
   | { kind: 'config-show'; json: boolean }
@@ -342,6 +345,15 @@ export function parseCliArgs(argv: readonly string[]): CliCommand {
       const tokens = tokenize(rest, {});
       if (tokens.positionals.length) throw new CliUsageError('doctor 不接受额外参数');
       return { kind: 'doctor' };
+    }
+    case 'mesh': {
+      const [action, ...flags] = rest;
+      if (action !== 'status' && action !== 'ui') {
+        throw new CliUsageError('用法：nexdesk mesh status [--json] 或 nexdesk mesh ui');
+      }
+      const tokens = tokenize(flags, action === 'status' ? { json: 'boolean' } : {});
+      if (tokens.positionals.length) throw new CliUsageError(`mesh ${action} 不接受额外参数`);
+      return action === 'status' ? { kind: 'mesh-status', json: boolFlag(tokens, 'json') } : { kind: 'mesh-ui' };
     }
     case 'wol': {
       const tokens = tokenize(rest, { via: 'value' });
@@ -759,6 +771,8 @@ export function renderHelp(): string {
   nexdesk config set --server <ws://...> --token <ownerToken> [--label <name>]
   nexdesk devices [--json]
   nexdesk doctor
+  nexdesk mesh status [--json]
+  nexdesk mesh ui
   nexdesk wol <mac-or-deviceId> --via <onlineDeviceId>
   nexdesk exec <deviceId|assistCode> "<command>" [--pin <pin>] [--shell pwsh|powershell|cmd] [--cwd <dir>] [--timeout <ms>]
   nexdesk fs ls <target> <remotePath> [--hidden] [--json] [--pin <pin>]
@@ -922,6 +936,8 @@ async function execute(command: CliCommand): Promise<number> {
         return undefined;
       };
       const moonlight = findMoonlightExecutable().executable;
+      const easyTier = findLocalEasyTierCore();
+      const mesh = findMeshExecutable();
       const repoRootFromCli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
       const winBridgeCandidates = [
         process.env.NEXDESK_WINBRIDGE_PATH,
@@ -936,12 +952,35 @@ async function execute(command: CliCommand): Promise<number> {
         { name: 'Signaling /health', ok: health, detail: healthDetail },
         { name: 'Apollo', ok: !!(process.env.NEXDESK_APOLLO_PATH && fs.existsSync(process.env.NEXDESK_APOLLO_PATH)) || !!findOnPath(['Apollo.exe']), detail: '检查 NEXDESK_APOLLO_PATH / PATH' },
         { name: 'Moonlight', ok: !!moonlight, detail: moonlight ?? '未找到可执行文件' },
-        { name: 'EasyTier', ok: !!findOnPath(['easytier-core.exe', 'easytier-core']), detail: '检查 easytier-core 是否在 PATH' },
+        { name: 'EasyTier', ok: !!easyTier, detail: easyTier ?? '未找到 easytier-core' },
+        { name: 'NexDesk.Mesh.exe', ok: !!mesh, detail: mesh ?? '运行 pnpm build:mesh 或设置 NEXDESK_MESH_PATH' },
         { name: 'NexDesk.WinBridge.exe', ok: !!winBridge, detail: winBridge ?? '设置 NEXDESK_WINBRIDGE_PATH' },
         { name: 'mcp.js', ok: fs.existsSync(mcpScript), detail: mcpScript },
       ];
       for (const check of checks) console.log(`${check.ok ? 'OK' : 'FAIL'}  ${check.name}: ${check.detail}`);
       return checks.every((check) => check.ok) ? 0 : 1;
+    }
+    case 'mesh-status': {
+      const status = await getMeshStatus();
+      if (command.json) {
+        console.log(JSON.stringify(status, null, 2));
+      } else {
+        console.log(status.running ? 'NexDesk Mesh 运行中' : 'NexDesk Mesh 未运行');
+        if (status.roomTitle) console.log(`房间：${status.roomTitle}`);
+        if (status.virtualIpv4) console.log(`虚拟 IPv4：${status.virtualIpv4}`);
+        if (status.natType) console.log(`NAT：${status.natType}`);
+        for (const peer of status.peers) {
+          console.log([peer.ipv4, peer.hostname, peer.cost, peer.latencyMs === null ? '-' : `${peer.latencyMs} ms`].join('\t'));
+        }
+        if (status.error) console.error(status.error);
+      }
+      return 0;
+    }
+    case 'mesh-ui': {
+      const result = await launchMeshUi();
+      if (result.ok) console.log(result.message);
+      else console.error(result.message);
+      return result.ok ? 0 : 1;
     }
     case 'config-show': {
       console.log(describeConfig(loadConfig(), command.json));

@@ -1,0 +1,1011 @@
+<Window x:Class="NexDesk.Mesh.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
+        Title="NexDesk 联机 — 异地虚拟局域网"
+        Width="1060" Height="720"
+        MinWidth="880" MinHeight="600"
+        WindowStartupLocation="CenterScreen"
+        Background="{StaticResource BgCanvas}"
+        Foreground="{StaticResource TextPrimary}"
+        FontFamily="{StaticResource UiFont}"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
+        TextOptions.TextFormattingMode="Ideal"
+        TextOptions.TextRenderingMode="ClearType"
+        Icon="Assets/nexdesk-mesh.ico">
+
+    <shell:WindowChrome.WindowChrome>
+        <shell:WindowChrome CaptionHeight="46"
+                            ResizeBorderThickness="6"
+                            GlassFrameThickness="0"
+                            CornerRadius="12"
+                            UseAeroCaptionButtons="False"/>
+    </shell:WindowChrome.WindowChrome>
+
+    <Border x:Name="RootBorder" Background="{StaticResource CanvasBackdropBrush}"
+            BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1">
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="218"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- ══════════════════ LEFT NAVIGATION RAIL ══════════════════ -->
+            <Border Grid.Column="0" Background="{StaticResource BgRail}"
+                    BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,0,1,0">
+                <Grid Margin="14,14,14,14">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="18"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <!-- Brand Mark -->
+                    <StackPanel Grid.Row="0" Margin="4,4,4,0">
+                        <DockPanel LastChildFill="False">
+                            <Border Width="34" Height="34" CornerRadius="10" Margin="0,0,10,0"
+                                    Background="#132234" BorderBrush="#4034E8C6" BorderThickness="1">
+                                <Canvas Width="20" Height="20" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                    <Line X1="10" Y1="3" X2="4" Y2="16" Stroke="#4EA1FF" StrokeThickness="1.7"/>
+                                    <Line X1="4" Y1="16" X2="16" Y2="16" Stroke="#4EA1FF" StrokeThickness="1.7"/>
+                                    <Line X1="16" Y1="16" X2="10" Y2="3" Stroke="#4EA1FF" StrokeThickness="1.7"/>
+                                    <Line X1="10" Y1="3" X2="10" Y2="11" Stroke="#34E8C6" StrokeThickness="1.4"/>
+                                    <Line X1="4" Y1="16" X2="10" Y2="11" Stroke="#34E8C6" StrokeThickness="1.4"/>
+                                    <Line X1="16" Y1="16" X2="10" Y2="11" Stroke="#34E8C6" StrokeThickness="1.4"/>
+                                    <Ellipse Canvas.Left="7.5" Canvas.Top="0.5" Width="5" Height="5" Fill="#34E8C6"/>
+                                    <Ellipse Canvas.Left="1.5" Canvas.Top="13.5" Width="5" Height="5" Fill="#34E8C6"/>
+                                    <Ellipse Canvas.Left="13.5" Canvas.Top="13.5" Width="5" Height="5" Fill="#34E8C6"/>
+                                    <Ellipse Canvas.Left="7.5" Canvas.Top="8.5" Width="5" Height="5" Fill="#EDF3FB"/>
+                                </Canvas>
+                            </Border>
+                            <StackPanel VerticalAlignment="Center">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="NexDesk" FontSize="16" FontWeight="Bold" Foreground="{StaticResource TextPrimary}"/>
+                                    <Border Margin="6,1,0,0" Padding="6,1" CornerRadius="5"
+                                            Background="{StaticResource SignalCyanSoft}" VerticalAlignment="Center">
+                                        <TextBlock Text="联机" FontSize="11" FontWeight="Bold" Foreground="{StaticResource SignalCyan}"/>
+                                    </Border>
+                                </StackPanel>
+                                <TextBlock Text="异地游戏虚拟局域网" FontSize="11" Foreground="{StaticResource TextMuted}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </DockPanel>
+                    </StackPanel>
+
+                    <!-- Navigation Items -->
+                    <StackPanel Grid.Row="2">
+                        <RadioButton Style="{StaticResource NavItem}" GroupName="MainNav" Tag="&#xE7FC;"
+                                     IsChecked="{Binding IsLobbyPage, Mode=TwoWay}" Content="联机大厅"/>
+                        <RadioButton Style="{StaticResource NavItem}" GroupName="MainNav" Tag="&#xE945;"
+                                     IsChecked="{Binding IsTuningPage, Mode=TwoWay}" Content="加速与网络"/>
+                        <RadioButton Style="{StaticResource NavItem}" GroupName="MainNav" Tag="&#xE7C3;"
+                                     IsChecked="{Binding IsGamesPage, Mode=TwoWay}" Content="游戏指南"/>
+                        <RadioButton Style="{StaticResource NavItem}" GroupName="MainNav" Tag="&#xE9D9;"
+                                     IsChecked="{Binding IsDiagPage, Mode=TwoWay}" Content="体检与日志"/>
+                    </StackPanel>
+
+                    <!-- Bottom Engine & Privilege Status Card -->
+                    <Border Grid.Row="4" Background="{StaticResource BgSurface}"
+                            BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1"
+                            CornerRadius="12" Padding="12">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,6">
+                                <Ellipse Width="8" Height="8" VerticalAlignment="Center" Margin="0,0,7,0">
+                                    <Ellipse.Style>
+                                        <Style TargetType="Ellipse">
+                                            <Setter Property="Fill" Value="{StaticResource SignalCyan}"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding EngineMissing}" Value="True">
+                                                    <Setter Property="Fill" Value="{StaticResource SignalAmber}"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Ellipse.Style>
+                                </Ellipse>
+                                <TextBlock Text="{Binding EngineStatus}" FontSize="11.5"
+                                           Foreground="{StaticResource TextPrimary}" TextTrimming="CharacterEllipsis"/>
+                            </DockPanel>
+
+                            <DockPanel Margin="0,0,0,4">
+                                <TextBlock FontFamily="{StaticResource IconFont}" FontSize="11" VerticalAlignment="Center" Margin="0,0,6,0">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Text" Value="&#xEA18;"/>
+                                            <Setter Property="Foreground" Value="{StaticResource SignalCyan}"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsAdministrator}" Value="False">
+                                                    <Setter Property="Text" Value="&#xE7BA;"/>
+                                                    <Setter Property="Foreground" Value="{StaticResource SignalDanger}"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                                <TextBlock FontSize="11" Foreground="{StaticResource TextSecondary}">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Text" Value="管理员权限 · 虚拟网卡可用"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsAdministrator}" Value="False">
+                                                    <Setter Property="Text" Value="缺少管理员权限"/>
+                                                    <Setter Property="Foreground" Value="{StaticResource SignalDanger}"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                            </DockPanel>
+
+                            <Button Content="一键下载 EasyTier 引擎" Style="{StaticResource SecondaryButton}"
+                                    Padding="8,5" FontSize="11.5" Margin="0,6,0,0"
+                                    Visibility="{Binding EngineMissing, Converter={StaticResource BoolToVis}}"
+                                    Command="{Binding DownloadEngineCommand}"/>
+
+                            <TextBlock Text="{Binding DownloadProgress}" FontSize="11" TextWrapping="Wrap"
+                                       Foreground="{StaticResource SignalBlue}" Margin="0,6,0,0"
+                                       Visibility="{Binding IsDownloading, Converter={StaticResource BoolToVis}}"/>
+                        </StackPanel>
+                    </Border>
+                </Grid>
+            </Border>
+
+            <!-- ══════════════════ RIGHT WORKSPACE ══════════════════ -->
+            <Grid Grid.Column="1">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="46"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+
+                <!-- Custom Title Bar -->
+                <Border Grid.Row="0" Background="#B00B1018" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,0,0,1"
+                        Padding="18,0,10,0">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+
+                        <!-- Live Connection Status Pill -->
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Border CornerRadius="99" Padding="10,4" Background="{StaticResource BgElevated}"
+                                    BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Ellipse Width="8" Height="8" Margin="0,0,7,0" VerticalAlignment="Center">
+                                        <Ellipse.Style>
+                                            <Style TargetType="Ellipse">
+                                                <Setter Property="Fill" Value="{StaticResource TextMuted}"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding StatusKind}" Value="online">
+                                                        <Setter Property="Fill" Value="{StaticResource SignalCyan}"/>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding StatusKind}" Value="starting">
+                                                        <Setter Property="Fill" Value="{StaticResource SignalAmber}"/>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding StatusKind}" Value="error">
+                                                        <Setter Property="Fill" Value="{StaticResource SignalDanger}"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Ellipse.Style>
+                                    </Ellipse>
+                                    <TextBlock Text="{Binding StatusTitle}" FontSize="12" FontWeight="SemiBold"
+                                               Foreground="{StaticResource TextPrimary}" VerticalAlignment="Center"/>
+                                    <TextBlock Text=" · " Foreground="{StaticResource TextMuted}" FontSize="12"
+                                               Visibility="{Binding Uptime, Converter={StaticResource StrToVis}}"/>
+                                    <TextBlock Text="{Binding Uptime}" FontFamily="{StaticResource MonoFont}" FontSize="11.5"
+                                               Foreground="{StaticResource SignalCyan}" VerticalAlignment="Center"
+                                               Visibility="{Binding Uptime, Converter={StaticResource StrToVis}}"/>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Quick Copy IP Chip when connected -->
+                            <Button Margin="10,0,0,0" Style="{StaticResource GhostButton}"
+                                    shell:WindowChrome.IsHitTestVisibleInChrome="True"
+                                    Visibility="{Binding IsConnected, Converter={StaticResource BoolToVis}}"
+                                    Command="{Binding CopyTextCommand}" CommandParameter="{Binding MyIp}"
+                                    ToolTip="点击复制本机虚拟局域网 IP">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="虚拟 IP " Foreground="{StaticResource TextMuted}" FontSize="11.5"/>
+                                    <TextBlock Text="{Binding MyIp}" FontFamily="{StaticResource MonoFont}"
+                                               Foreground="{StaticResource SignalCyan}" FontWeight="Bold" FontSize="12"/>
+                                    <TextBlock Text=" &#xE8C8;" FontFamily="{StaticResource IconFont}"
+                                               Foreground="{StaticResource TextSecondary}" FontSize="11" VerticalAlignment="Center" Margin="4,0,0,0"/>
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+
+                        <!-- Window Controls -->
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"
+                                    shell:WindowChrome.IsHitTestVisibleInChrome="True">
+                            <Button Content="&#xE921;" Style="{StaticResource ChromeButton}" Click="Minimize_Click" ToolTip="最小化"/>
+                            <Button x:Name="MaxButton" Content="&#xE922;" Style="{StaticResource ChromeButton}" Click="Maximize_Click" ToolTip="最大化 / 还原"/>
+                            <Button Content="&#xE8BB;" Style="{StaticResource ChromeCloseButton}" Click="Close_Click" ToolTip="关闭"/>
+                        </StackPanel>
+                    </Grid>
+                </Border>
+
+                <!-- ══════════════════ MAIN PAGE CONTENT ══════════════════ -->
+                <Grid Grid.Row="1">
+
+                    <!-- ─── PAGE 1: LOBBY ─── -->
+                    <ScrollViewer Visibility="{Binding IsLobbyPage, Converter={StaticResource BoolToVis}}"
+                                  VerticalScrollBarVisibility="Auto" Padding="24,20,24,28">
+                        <StackPanel>
+
+                            <!-- Non-admin warning -->
+                            <Border Margin="0,0,0,16" Padding="14,10" CornerRadius="10"
+                                    Background="{StaticResource SignalDangerSoft}" BorderBrush="#55F25C69" BorderThickness="1"
+                                    Visibility="{Binding IsAdministrator, Converter={StaticResource InvBoolToVis}}">
+                                <DockPanel>
+                                    <TextBlock Text="&#xE7BA;" FontFamily="{StaticResource IconFont}" FontSize="15"
+                                               Foreground="{StaticResource SignalDanger}" Margin="0,0,10,0" VerticalAlignment="Center"/>
+                                    <TextBlock Text="当前未以管理员身份运行：无法创建 WinTun 虚拟网卡与转发局域网广播。请关闭后右键选择「以管理员身份运行」。"
+                                               Foreground="{StaticResource TextPrimary}" FontSize="12.5" TextWrapping="Wrap"/>
+                                </DockPanel>
+                            </Border>
+
+                            <!-- ══ IDLE VIEW (Create / Join / Saved Rooms) ══ -->
+                            <StackPanel Visibility="{Binding IsIdle, Converter={StaticResource BoolToVis}}">
+                                <!-- Hero Intro Strip -->
+                                <Border CornerRadius="16" Padding="22,18" Margin="0,0,0,18"
+                                        Background="{StaticResource HeroGlowBrush}"
+                                        BorderBrush="#3534E8C6" BorderThickness="1">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0">
+                                            <TextBlock Text="异地游戏联机 · 虚拟局域网" FontSize="20" FontWeight="Bold"
+                                                       Foreground="{StaticResource TextPrimary}"/>
+                                            <TextBlock Text="{Binding StatusDetail}" FontSize="13" Margin="0,6,0,0"
+                                                       Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"/>
+                                            <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                                                <Border CornerRadius="6" Padding="8,3" Margin="0,0,8,0" Background="#1E34E8C6">
+                                                    <TextBlock Text="P2P 自动打洞直连" FontSize="11.5" Foreground="{StaticResource SignalCyan}"/>
+                                                </Border>
+                                                <Border CornerRadius="6" Padding="8,3" Margin="0,0,8,0" Background="#1E4EA1FF">
+                                                    <TextBlock Text="局域网广播转发 (MC / 饥荒 / 魔兽)" FontSize="11.5" Foreground="{StaticResource SignalBlue}"/>
+                                                </Border>
+                                                <Border CornerRadius="6" Padding="8,3" Background="#1EF5B947">
+                                                    <TextBlock Text="KCP 抗丢包 + 自动防火墙放行" FontSize="11.5" Foreground="{StaticResource SignalAmber}"/>
+                                                </Border>
+                                            </StackPanel>
+                                        </StackPanel>
+                                        <Button Grid.Column="1" VerticalAlignment="Center" Margin="14,0,0,0"
+                                                Style="{StaticResource SecondaryButton}" Content="先做一次网络体检"
+                                                Command="{Binding NavigateCommand}" CommandParameter="diag"/>
+                                    </Grid>
+                                </Border>
+
+                                <!-- Two-Column Action + Rooms Grid -->
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="1.15*"/>
+                                        <ColumnDefinition Width="18"/>
+                                        <ColumnDefinition Width="0.95*"/>
+                                    </Grid.ColumnDefinitions>
+
+                                    <!-- Left: Create + Join Cards -->
+                                    <StackPanel Grid.Column="0">
+                                        <!-- Create Room -->
+                                        <Border Style="{StaticResource Card}" Margin="0,0,0,16">
+                                            <StackPanel>
+                                                <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                                    <TextBlock Text="&#xE710;" FontFamily="{StaticResource IconFont}"
+                                                               Foreground="{StaticResource SignalCyan}" FontSize="15" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                                    <TextBlock Text="创建联机房间" FontSize="15.5" FontWeight="Bold"/>
+                                                </StackPanel>
+                                                <TextBlock Text="创建专属加密虚拟局域网并自动生成邀请码，发给好友粘贴即入。"
+                                                           FontSize="12.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,14"/>
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="10"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBox Grid.Column="0" Style="{StaticResource DarkTextBox}"
+                                                             Text="{Binding CreateTitle, UpdateSourceTrigger=PropertyChanged}"
+                                                             Tag="输入房间名，如：周五晚 Minecraft 开黑"/>
+                                                    <Button Grid.Column="2" Style="{StaticResource PrimaryButton}"
+                                                            Content="创建并开房" Command="{Binding CreateRoomCommand}"/>
+                                                </Grid>
+                                            </StackPanel>
+                                        </Border>
+
+                                        <!-- Join Room -->
+                                        <Border Style="{StaticResource Card}">
+                                            <StackPanel>
+                                                <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                                    <TextBlock Text="&#xE71B;" FontFamily="{StaticResource IconFont}"
+                                                               Foreground="{StaticResource SignalBlue}" FontSize="15" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                                    <TextBlock Text="加入好友房间" FontSize="15.5" FontWeight="Bold"/>
+                                                </StackPanel>
+                                                <TextBlock Text="支持直接粘贴整段微信/QQ 邀请文字（自动识别 NXM1- 邀请码），或输入「网络名/密码」。"
+                                                           FontSize="12.5" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap" Margin="0,0,0,12"/>
+                                                <TextBox Style="{StaticResource DarkTextBox}"
+                                                         Text="{Binding JoinCode, UpdateSourceTrigger=PropertyChanged}"
+                                                         Tag="在此粘贴邀请码（切回窗口时也会自动识别剪贴板）"
+                                                         AcceptsReturn="True" TextWrapping="Wrap" Height="74"
+                                                         VerticalContentAlignment="Top" Padding="12,10"
+                                                         FontFamily="{StaticResource MonoFont}" FontSize="12"/>
+                                                <DockPanel Margin="0,12,0,0" LastChildFill="False">
+                                                    <TextBlock DockPanel.Dock="Left" VerticalAlignment="Center" FontSize="11.5"
+                                                               Foreground="{StaticResource TextMuted}"
+                                                               Text="支持与标准 EasyTier 客户端互通"/>
+                                                    <Button DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}"
+                                                            Content="加入并连接" Command="{Binding JoinRoomCommand}"/>
+                                                </DockPanel>
+                                            </StackPanel>
+                                        </Border>
+                                    </StackPanel>
+
+                                    <!-- Right: Saved Rooms History -->
+                                    <Border Grid.Column="2" Style="{StaticResource Card}" VerticalAlignment="Stretch">
+                                        <Grid>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="Auto"/>
+                                                <RowDefinition Height="*"/>
+                                            </Grid.RowDefinitions>
+
+                                            <DockPanel Grid.Row="0" Margin="0,0,0,12">
+                                                <StackPanel Orientation="Horizontal">
+                                                    <TextBlock Text="&#xE81C;" FontFamily="{StaticResource IconFont}"
+                                                               Foreground="{StaticResource SignalAmber}" FontSize="14.5" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                                    <TextBlock Text="最近房间" FontSize="15.5" FontWeight="Bold"/>
+                                                </StackPanel>
+                                                <TextBlock DockPanel.Dock="Right" VerticalAlignment="Center" FontSize="12"
+                                                           Foreground="{StaticResource TextMuted}"
+                                                           Text="{Binding Rooms.Count, StringFormat={}{0} 个保存}"/>
+                                            </DockPanel>
+
+                                            <!-- Empty state -->
+                                            <StackPanel Grid.Row="1" VerticalAlignment="Center" HorizontalAlignment="Center"
+                                                        Margin="10,24"
+                                                        Visibility="{Binding Rooms.Count, Converter={StaticResource ZeroToVis}}">
+                                                <TextBlock Text="&#xE774;" FontFamily="{StaticResource IconFont}" FontSize="30"
+                                                           Foreground="{StaticResource TextMuted}" HorizontalAlignment="Center" Margin="0,0,0,8"/>
+                                                <TextBlock Text="还没有保存过联机房间" FontSize="13.5" Foreground="{StaticResource TextSecondary}"
+                                                           HorizontalAlignment="Center"/>
+                                                <TextBlock Text="创建或加入一次后会自动记录在这里，下次一键重连" FontSize="12"
+                                                           Foreground="{StaticResource TextMuted}" HorizontalAlignment="Center"
+                                                           TextAlignment="Center" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                            </StackPanel>
+
+                                            <!-- Saved rooms list -->
+                                            <ItemsControl Grid.Row="1" ItemsSource="{Binding Rooms}"
+                                                          Visibility="{Binding Rooms.Count, Converter={StaticResource NonZeroToVis}}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Border Background="{StaticResource BgElevated}"
+                                                                BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1"
+                                                                CornerRadius="11" Padding="12,10" Margin="0,0,0,8">
+                                                            <Grid>
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="Auto"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                    <ColumnDefinition Width="Auto"/>
+                                                                </Grid.ColumnDefinitions>
+                                                                <Border Grid.Column="0" Width="34" Height="34" CornerRadius="9"
+                                                                        Background="{StaticResource SignalBlueSoft}" Margin="0,0,10,0">
+                                                                    <TextBlock Text="{Binding Initial}" FontSize="14" FontWeight="Bold"
+                                                                               Foreground="{StaticResource SignalBlue}"
+                                                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                                </Border>
+                                                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,8,0">
+                                                                    <TextBlock Text="{Binding Title}" FontSize="13.5" FontWeight="SemiBold"
+                                                                               TextTrimming="CharacterEllipsis"/>
+                                                                    <TextBlock Text="{Binding Subtitle}" FontSize="11.5"
+                                                                               Foreground="{StaticResource TextMuted}" Margin="0,2,0,0"/>
+                                                                </StackPanel>
+                                                                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                                                    <Button Content="进入" Style="{StaticResource SecondaryButton}"
+                                                                            Padding="11,5" FontSize="12" Margin="0,0,5,0"
+                                                                            Command="{Binding DataContext.ConnectRoomCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                            CommandParameter="{Binding}"/>
+                                                                    <Button Content="&#xE8C8;" FontFamily="{StaticResource IconFont}"
+                                                                            Style="{StaticResource GhostButton}" Padding="8,6" Margin="0,0,4,0"
+                                                                            ToolTip="复制房间邀请码"
+                                                                            Command="{Binding DataContext.CopyRoomInviteCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                            CommandParameter="{Binding}"/>
+                                                                    <Button Content="&#xE74D;" FontFamily="{StaticResource IconFont}"
+                                                                            Style="{StaticResource GhostButton}" Padding="8,6"
+                                                                            ToolTip="移除房间记录"
+                                                                            Command="{Binding DataContext.DeleteRoomCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                            CommandParameter="{Binding}"/>
+                                                                </StackPanel>
+                                                            </Grid>
+                                                        </Border>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </Grid>
+                                    </Border>
+                                </Grid>
+                            </StackPanel>
+
+                            <!-- ══ ACTIVE SESSION COCKPIT (Starting / Connected) ══ -->
+                            <StackPanel Visibility="{Binding IsIdle, Converter={StaticResource InvBoolToVis}}">
+
+                                <!-- Active Room Hero Card -->
+                                <Border CornerRadius="16" Padding="20" Margin="0,0,0,16"
+                                        Background="{StaticResource HeroGlowBrush}"
+                                        BorderBrush="#4234E8C6" BorderThickness="1">
+                                    <StackPanel>
+                                        <Grid Margin="0,0,0,16">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0">
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding CurrentRoomTitle}" FontSize="20" FontWeight="Bold"/>
+                                                    <Border Margin="10,0,0,0" CornerRadius="99" Padding="10,3"
+                                                            Background="{StaticResource SignalCyanSoft}" VerticalAlignment="Center">
+                                                        <TextBlock Text="{Binding MemberSummary}" FontSize="12" FontWeight="SemiBold"
+                                                                   Foreground="{StaticResource SignalCyan}"/>
+                                                    </Border>
+                                                </StackPanel>
+                                                <TextBlock Text="{Binding StatusDetail}" FontSize="12.5"
+                                                           Foreground="{StaticResource TextSecondary}" Margin="0,4,0,0"/>
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Button Style="{StaticResource PrimaryButton}" Margin="0,0,8,0"
+                                                        Command="{Binding CopyInviteCommand}">
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <TextBlock Text="&#xE8C8;" FontFamily="{StaticResource IconFont}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                                        <TextBlock Text="复制邀请发给好友"/>
+                                                    </StackPanel>
+                                                </Button>
+                                                <Button Style="{StaticResource SecondaryButton}" Margin="0,0,8,0"
+                                                        Content="立即优化网络" Command="{Binding ApplyTuningCommand}"
+                                                        ToolTip="重设虚拟网卡优先级=1并放行防火墙入站"/>
+                                                <Button Style="{StaticResource DangerButton}"
+                                                        Content="断开房间" Command="{Binding DisconnectCommand}"/>
+                                            </StackPanel>
+                                        </Grid>
+
+                                        <!-- 3 Telemetry Metric Tiles -->
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="1.15*"/>
+                                                <ColumnDefinition Width="12"/>
+                                                <ColumnDefinition Width="0.95*"/>
+                                                <ColumnDefinition Width="12"/>
+                                                <ColumnDefinition Width="1.2*"/>
+                                            </Grid.ColumnDefinitions>
+
+                                            <!-- Virtual IP Tile (clickable to copy) -->
+                                            <Button Grid.Column="0" Command="{Binding CopyTextCommand}" CommandParameter="{Binding MyIp}"
+                                                    Cursor="Hand" Padding="0" Background="Transparent" BorderThickness="0"
+                                                    HorizontalContentAlignment="Stretch" ToolTip="点击复制本机虚拟局域网 IP">
+                                                <Border Style="{StaticResource InsetBox}" BorderBrush="#3834E8C6">
+                                                    <StackPanel>
+                                                        <DockPanel>
+                                                            <TextBlock Text="我的虚拟局域网 IP" FontSize="11.5" Foreground="{StaticResource TextSecondary}"/>
+                                                            <TextBlock DockPanel.Dock="Right" Text="点击复制 &#xE8C8;" FontFamily="{StaticResource UiFont}"
+                                                                       FontSize="11" Foreground="{StaticResource SignalCyan}"/>
+                                                        </DockPanel>
+                                                        <TextBlock Text="{Binding MyIp}" FontFamily="{StaticResource MonoFont}"
+                                                                   FontSize="22" FontWeight="Bold" Foreground="{StaticResource SignalCyan}" Margin="0,4,0,2"/>
+                                                        <TextBlock Text="游戏内直连 IP 或开放局域网时使用此地址" FontSize="11" Foreground="{StaticResource TextMuted}"/>
+                                                    </StackPanel>
+                                                </Border>
+                                            </Button>
+
+                                            <!-- NAT Tile -->
+                                            <Border Grid.Column="2" Style="{StaticResource InsetBox}">
+                                                <StackPanel>
+                                                    <TextBlock Text="本机 NAT 类型" FontSize="11.5" Foreground="{StaticResource TextSecondary}"/>
+                                                    <TextBlock Text="{Binding MyNat}" FontSize="15.5" FontWeight="SemiBold"
+                                                               Foreground="{StaticResource TextPrimary}" Margin="0,7,0,4" TextTrimming="CharacterEllipsis"/>
+                                                    <TextBlock Text="支持 UDP / TCP 打洞与 IPv6 直连" FontSize="11" Foreground="{StaticResource TextMuted}"/>
+                                                </StackPanel>
+                                            </Border>
+
+                                            <!-- Network Tuning Status Tile -->
+                                            <Border Grid.Column="4" Style="{StaticResource InsetBox}">
+                                                <StackPanel>
+                                                    <TextBlock Text="游戏联机优化状态" FontSize="11.5" Foreground="{StaticResource TextSecondary}"/>
+                                                    <TextBlock FontSize="12.5" Foreground="{StaticResource TextPrimary}"
+                                                               TextWrapping="Wrap" Margin="0,6,0,0">
+                                                        <TextBlock.Style>
+                                                            <Style TargetType="TextBlock">
+                                                                <Setter Property="Text" Value="{Binding TuningStatus}"/>
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding TuningStatus}" Value="">
+                                                                        <Setter Property="Text" Value="等待虚拟网卡就绪后自动优化跃点数与防火墙…"/>
+                                                                        <Setter Property="Foreground" Value="{StaticResource TextMuted}"/>
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </TextBlock.Style>
+                                                    </TextBlock>
+                                                </StackPanel>
+                                            </Border>
+                                        </Grid>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Route Hint Strip -->
+                                <Border Margin="0,0,0,14" Padding="14,9" CornerRadius="10"
+                                        Background="{StaticResource BgElevated}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1"
+                                        Visibility="{Binding RouteHint, Converter={StaticResource StrToVis}}">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="&#xE946;" FontFamily="{StaticResource IconFont}" FontSize="13.5"
+                                                   Foreground="{StaticResource SignalBlue}" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                                        <TextBlock Text="{Binding RouteHint}" FontSize="12.5" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Peer List Card -->
+                                <Border Style="{StaticResource Card}">
+                                    <StackPanel>
+                                        <DockPanel Margin="0,0,0,14">
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock Text="&#xE716;" FontFamily="{StaticResource IconFont}" FontSize="15"
+                                                           Foreground="{StaticResource SignalCyan}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                                <TextBlock Text="房间成员实时延迟" FontSize="15.5" FontWeight="Bold"/>
+                                            </StackPanel>
+                                            <TextBlock DockPanel.Dock="Right" VerticalAlignment="Center" FontSize="12"
+                                                       Foreground="{StaticResource TextMuted}"
+                                                       Text="每 2 秒刷新 · 点击 IP 直接复制"/>
+                                        </DockPanel>
+
+                                        <!-- Waiting placeholder -->
+                                        <Border Padding="24" CornerRadius="10" Background="{StaticResource BgInset}"
+                                                Visibility="{Binding Peers.Count, Converter={StaticResource ZeroToVis}}">
+                                            <StackPanel HorizontalAlignment="Center">
+                                                <TextBlock Text="正在建立虚拟网卡并连接中继节点…" FontSize="13.5"
+                                                           Foreground="{StaticResource TextSecondary}" HorizontalAlignment="Center"/>
+                                                <TextBlock Text="如超过 10 秒仍未获得虚拟 IP，请点左侧「体检与日志」查看原因" FontSize="12"
+                                                           Foreground="{StaticResource TextMuted}" Margin="0,4,0,0" HorizontalAlignment="Center"/>
+                                            </StackPanel>
+                                        </Border>
+
+                                        <!-- Peers List -->
+                                        <ItemsControl ItemsSource="{Binding Peers}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Border Background="{StaticResource BgElevated}"
+                                                            BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1"
+                                                            CornerRadius="12" Padding="14,12" Margin="0,0,0,8">
+                                                        <StackPanel>
+                                                            <Grid>
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="Auto"/>
+                                                                    <ColumnDefinition Width="1.2*"/>
+                                                                    <ColumnDefinition Width="135"/>
+                                                                    <ColumnDefinition Width="96"/>
+                                                                    <ColumnDefinition Width="82"/>
+                                                                    <ColumnDefinition Width="120"/>
+                                                                    <ColumnDefinition Width="Auto"/>
+                                                                </Grid.ColumnDefinitions>
+
+                                                                <!-- Avatar -->
+                                                                <Border Grid.Column="0" Width="36" Height="36" CornerRadius="10"
+                                                                        Background="{Binding Converter={StaticResource RouteBg}}" Margin="0,0,12,0">
+                                                                    <TextBlock Text="{Binding Initial}" FontSize="15" FontWeight="Bold"
+                                                                               Foreground="{Binding Converter={StaticResource RouteFg}}"
+                                                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                                </Border>
+
+                                                                <!-- Nickname + NAT -->
+                                                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,8,0">
+                                                                    <StackPanel Orientation="Horizontal">
+                                                                        <TextBlock Text="{Binding Hostname}" FontSize="14" FontWeight="SemiBold"
+                                                                                   TextTrimming="CharacterEllipsis"/>
+                                                                        <Border Margin="6,0,0,0" Padding="6,1" CornerRadius="4"
+                                                                                Background="{StaticResource SignalBlueSoft}"
+                                                                                Visibility="{Binding IsSelf, Converter={StaticResource BoolToVis}}">
+                                                                            <TextBlock Text="我" FontSize="10.5" FontWeight="Bold" Foreground="{StaticResource SignalBlue}"/>
+                                                                        </Border>
+                                                                    </StackPanel>
+                                                                    <TextBlock Text="{Binding Nat}" FontSize="11.5" Foreground="{StaticResource TextMuted}" Margin="0,2,0,0"/>
+                                                                </StackPanel>
+
+                                                                <!-- Clickable Virtual IP -->
+                                                                <Button Grid.Column="2" Style="{StaticResource GhostButton}"
+                                                                        HorizontalAlignment="Left" VerticalAlignment="Center"
+                                                                        Padding="8,5" ToolTip="点击复制该成员虚拟 IP"
+                                                                        Command="{Binding DataContext.CopyTextCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                        CommandParameter="{Binding Ipv4}">
+                                                                    <TextBlock Text="{Binding DisplayIp}" FontFamily="{StaticResource MonoFont}"
+                                                                               FontSize="12.5" Foreground="{StaticResource TextPrimary}"/>
+                                                                </Button>
+
+                                                                <!-- Route Badge -->
+                                                                <Border Grid.Column="3" CornerRadius="7" Padding="8,4"
+                                                                        HorizontalAlignment="Left" VerticalAlignment="Center"
+                                                                        Background="{Binding Converter={StaticResource RouteBg}}">
+                                                                    <TextBlock Text="{Binding Route}" FontSize="11.5" FontWeight="SemiBold"
+                                                                               Foreground="{Binding Converter={StaticResource RouteFg}}"/>
+                                                                </Border>
+
+                                                                <!-- Latency -->
+                                                                <StackPanel Grid.Column="4" VerticalAlignment="Center">
+                                                                    <TextBlock Text="{Binding LatencyText}" FontFamily="{StaticResource MonoFont}"
+                                                                               FontSize="14" FontWeight="Bold"
+                                                                               Foreground="{Binding LatencyLevel, Converter={StaticResource LatencyBrush}}"/>
+                                                                    <TextBlock Text="{Binding Loss, StringFormat=丢包 {0}}" FontSize="11"
+                                                                               Foreground="{StaticResource TextMuted}"/>
+                                                                </StackPanel>
+
+                                                                <!-- Tunnel + Traffic -->
+                                                                <StackPanel Grid.Column="5" VerticalAlignment="Center">
+                                                                    <TextBlock Text="{Binding Tunnel}" FontFamily="{StaticResource MonoFont}"
+                                                                               FontSize="12" Foreground="{StaticResource TextSecondary}"/>
+                                                                    <TextBlock Text="{Binding Traffic}" FontFamily="{StaticResource MonoFont}"
+                                                                               FontSize="10.5" Foreground="{StaticResource TextMuted}"/>
+                                                                </StackPanel>
+
+                                                                <!-- Ping action -->
+                                                                <Button Grid.Column="6" Style="{StaticResource GhostButton}" Content="Ping 测速"
+                                                                        VerticalAlignment="Center"
+                                                                        Visibility="{Binding IsSelf, Converter={StaticResource InvBoolToVis}}"
+                                                                        Command="{Binding DataContext.PingPeerCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                        CommandParameter="{Binding}"/>
+                                                            </Grid>
+
+                                                            <!-- Inline Ping Result -->
+                                                            <Border Margin="48,8,0,0" Padding="10,5" CornerRadius="7"
+                                                                    Background="{StaticResource BgInset}"
+                                                                    Visibility="{Binding PingResult, Converter={StaticResource StrToVis}}">
+                                                                <TextBlock Text="{Binding PingResult}" FontFamily="{StaticResource MonoFont}"
+                                                                           FontSize="11.5" Foreground="{StaticResource SignalCyan}"/>
+                                                            </Border>
+                                                        </StackPanel>
+                                                    </Border>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </StackPanel>
+                    </ScrollViewer>
+
+                    <!-- ─── PAGE 2: TUNING & NETWORK ─── -->
+                    <ScrollViewer Visibility="{Binding IsTuningPage, Converter={StaticResource BoolToVis}}"
+                                  VerticalScrollBarVisibility="Auto" Padding="24,20,24,28">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="1.05*"/>
+                                <ColumnDefinition Width="18"/>
+                                <ColumnDefinition Width="0.95*"/>
+                            </Grid.ColumnDefinitions>
+
+                            <!-- Left: Gaming Switches -->
+                            <Border Grid.Column="0" Style="{StaticResource Card}" VerticalAlignment="Top">
+                                <StackPanel>
+                                    <TextBlock Text="游戏联机专项优化" FontSize="16" FontWeight="Bold" Margin="0,0,0,4"/>
+                                    <TextBlock Text="针对局域网联机痛点预设，改动实时保存（部分引擎参数重新进房后生效）。"
+                                               FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,16"/>
+
+                                    <!-- Toggle helper rows -->
+                                    <DockPanel Margin="0,0,0,14">
+                                        <CheckBox DockPanel.Dock="Right" Style="{StaticResource ToggleSwitch}" IsChecked="{Binding BroadcastRelay}"/>
+                                        <StackPanel Margin="0,0,14,0">
+                                            <TextBlock Text="局域网广播转发 (WinDivert)" FontSize="13.5" FontWeight="SemiBold"/>
+                                            <TextBlock Text="转发 255.255.255.255 广播包，让 Minecraft / 饥荒 / 魔兽 / 帝国时代自动搜到房" FontSize="11.5" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </DockPanel>
+
+                                    <DockPanel Margin="0,0,0,14">
+                                        <CheckBox DockPanel.Dock="Right" Style="{StaticResource ToggleSwitch}" IsChecked="{Binding LatencyFirst}"/>
+                                        <StackPanel Margin="0,0,14,0">
+                                            <TextBlock Text="延迟优先路由 (Latency First)" FontSize="13.5" FontWeight="SemiBold"/>
+                                            <TextBlock Text="自动选择往返耗时最低的路径而非最少跳数，降低跨网抖动" FontSize="11.5" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </DockPanel>
+
+                                    <DockPanel Margin="0,0,0,14">
+                                        <CheckBox DockPanel.Dock="Right" Style="{StaticResource ToggleSwitch}" IsChecked="{Binding KcpProxy}"/>
+                                        <StackPanel Margin="0,0,14,0">
+                                            <TextBlock Text="KCP 抗丢包代理" FontSize="13.5" FontWeight="SemiBold"/>
+                                            <TextBlock Text="跨运营商或晚高峰丢包时，用 KCP 加速 TCP 联机流，减少卡顿掉线" FontSize="11.5" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </DockPanel>
+
+                                    <DockPanel Margin="0,0,0,14">
+                                        <CheckBox DockPanel.Dock="Right" Style="{StaticResource ToggleSwitch}" IsChecked="{Binding MultiThread}"/>
+                                        <StackPanel Margin="0,0,14,0">
+                                            <TextBlock Text="多线程转发引擎" FontSize="13.5" FontWeight="SemiBold"/>
+                                            <TextBlock Text="启用多核处理高吞吐联机与串流流量" FontSize="11.5" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </DockPanel>
+
+                                    <Border Height="1" Background="{StaticResource BorderSubtle}" Margin="0,2,0,14"/>
+
+                                    <DockPanel Margin="0,0,0,14">
+                                        <CheckBox DockPanel.Dock="Right" Style="{StaticResource ToggleSwitch}" IsChecked="{Binding TuneInterfaceMetric}"/>
+                                        <StackPanel Margin="0,0,14,0">
+                                            <TextBlock Text="自动拉高虚拟网卡优先级 (跃点 = 1)" FontSize="13.5" FontWeight="SemiBold"/>
+                                            <TextBlock Text="确保游戏优先从 NexDeskMesh 虚拟网卡发包，不被物理网卡/其他 VPN 抢走" FontSize="11.5" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </DockPanel>
+
+                                    <DockPanel Margin="0,0,0,14">
+                                        <CheckBox DockPanel.Dock="Right" Style="{StaticResource ToggleSwitch}" IsChecked="{Binding FirewallAllow}"/>
+                                        <StackPanel Margin="0,0,14,0">
+                                            <TextBlock Text="自动放行虚拟局域网防火墙" FontSize="13.5" FontWeight="SemiBold"/>
+                                            <TextBlock Text="仅放行 NexDeskMesh 虚拟网卡与 EasyTier 直连端口，不影响公网安全" FontSize="11.5" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </DockPanel>
+
+                                    <DockPanel Margin="0,0,0,14">
+                                        <CheckBox DockPanel.Dock="Right" Style="{StaticResource ToggleSwitch}" IsChecked="{Binding ShareDirectAddresses}"/>
+                                        <StackPanel Margin="0,0,14,0">
+                                            <TextBlock Text="邀请码附带本机公网 IPv6 直连地址" FontSize="13.5" FontWeight="SemiBold"/>
+                                            <TextBlock Text="双方均有公网 IPv6 时直接握手直连，绕过公共中继节点" FontSize="11.5" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </DockPanel>
+
+                                    <DockPanel>
+                                        <CheckBox DockPanel.Dock="Right" Style="{StaticResource ToggleSwitch}" IsChecked="{Binding MagicDns}"/>
+                                        <StackPanel Margin="0,0,14,0">
+                                            <TextBlock Text="启用 MagicDNS (&lt;昵称&gt;.et.net)" FontSize="13.5" FontWeight="SemiBold"/>
+                                            <TextBlock Text="可选：通过主机名访问队友（会调整虚拟网卡 DNS）" FontSize="11.5" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </DockPanel>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Right: Identity + Relays + App Behavior -->
+                            <StackPanel Grid.Column="2">
+                                <Border Style="{StaticResource Card}" Margin="0,0,0,16">
+                                    <StackPanel>
+                                        <TextBlock Text="节点身份与地址" FontSize="15.5" FontWeight="Bold" Margin="0,0,0,12"/>
+                                        <Grid Margin="0,0,0,10">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="10"/>
+                                                <ColumnDefinition Width="110"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0">
+                                                <TextBlock Text="房间昵称" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,4"/>
+                                                <TextBox Style="{StaticResource DarkTextBox}" Text="{Binding Nickname, UpdateSourceTrigger=LostFocus}"/>
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="2">
+                                                <TextBlock Text="监听端口" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,4"/>
+                                                <TextBox Style="{StaticResource DarkTextBox}" FontFamily="{StaticResource MonoFont}"
+                                                         Text="{Binding ListenPort, UpdateSourceTrigger=LostFocus}"/>
+                                            </StackPanel>
+                                        </Grid>
+
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="10"/>
+                                                <ColumnDefinition Width="*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0">
+                                                <TextBlock Text="虚拟网段 (DHCP)" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,4"/>
+                                                <TextBox Style="{StaticResource DarkTextBox}" FontFamily="{StaticResource MonoFont}"
+                                                         Text="{Binding Subnet, UpdateSourceTrigger=LostFocus}"/>
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="2">
+                                                <TextBlock Text="固定虚拟 IP (留空自动)" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,4"/>
+                                                <TextBox Style="{StaticResource DarkTextBox}" FontFamily="{StaticResource MonoFont}"
+                                                         Text="{Binding FixedIpv4, UpdateSourceTrigger=LostFocus}" Tag="例如 10.144.144.1"/>
+                                            </StackPanel>
+                                        </Grid>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Relay Servers -->
+                                <Border Style="{StaticResource Card}" Margin="0,0,0,16">
+                                    <StackPanel>
+                                        <TextBlock Text="中继 / 发现服务器" FontSize="15.5" FontWeight="Bold" Margin="0,0,0,4"/>
+                                        <TextBlock Text="用于双方打洞握手及对称 NAT 兜底中继，一行一个地址（支持 tcp:// udp:// wss://）。"
+                                                   FontSize="11.5" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap" Margin="0,0,0,10"/>
+                                        <WrapPanel Margin="0,0,0,10">
+                                            <Button Content="官方默认" Style="{StaticResource GhostButton}" Margin="0,0,6,6"
+                                                    Command="{Binding ApplyRelayPresetCommand}" CommandParameter="official"/>
+                                            <Button Content="社区公共备用" Style="{StaticResource GhostButton}" Margin="0,0,6,6"
+                                                    Command="{Binding ApplyRelayPresetCommand}" CommandParameter="community"/>
+                                            <Button Content="纯直连 (清空)" Style="{StaticResource GhostButton}" Margin="0,0,6,6"
+                                                    Command="{Binding ApplyRelayPresetCommand}" CommandParameter="direct"/>
+                                        </WrapPanel>
+                                        <TextBox Style="{StaticResource DarkTextBox}"
+                                                 Text="{Binding RelayText, UpdateSourceTrigger=PropertyChanged}"
+                                                 Tag="tcp://public.easytier.cn:11010"
+                                                 AcceptsReturn="True" Height="82" VerticalContentAlignment="Top"
+                                                 FontFamily="{StaticResource MonoFont}" FontSize="12" Padding="10,8"/>
+                                        <DockPanel Margin="0,10,0,0" LastChildFill="False">
+                                            <TextBlock DockPanel.Dock="Left" VerticalAlignment="Center" FontSize="11"
+                                                       Foreground="{StaticResource TextMuted}"
+                                                       Text="有自有云服务器可跑 easytier-core 作专属低延迟中继"/>
+                                            <Button DockPanel.Dock="Right" Style="{StaticResource SecondaryButton}" Content="保存中继"
+                                                    Padding="12,6" Command="{Binding SaveRelaysCommand}"/>
+                                        </DockPanel>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Client Behavior -->
+                                <Border Style="{StaticResource Card}">
+                                    <StackPanel>
+                                        <TextBlock Text="客户端行为" FontSize="15.5" FontWeight="Bold" Margin="0,0,0,12"/>
+                                        <DockPanel Margin="0,0,0,10">
+                                            <CheckBox DockPanel.Dock="Right" Style="{StaticResource ToggleSwitch}" IsChecked="{Binding MinimizeToTray}"/>
+                                            <TextBlock Text="点击关闭按钮时最小化到系统托盘" VerticalAlignment="Center" FontSize="13"/>
+                                        </DockPanel>
+                                        <DockPanel Margin="0,0,0,12">
+                                            <CheckBox DockPanel.Dock="Right" Style="{StaticResource ToggleSwitch}" IsChecked="{Binding AutoReconnect}"/>
+                                            <TextBlock Text="引擎意外退出时自动重连" VerticalAlignment="Center" FontSize="13"/>
+                                        </DockPanel>
+                                        <Button Content="清理 NexDesk 联机防火墙规则" Style="{StaticResource GhostButton}"
+                                                HorizontalAlignment="Left" Command="{Binding RemoveFirewallCommand}"/>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </Grid>
+                    </ScrollViewer>
+
+                    <!-- ─── PAGE 3: GAME GUIDES ─── -->
+                    <ScrollViewer Visibility="{Binding IsGamesPage, Converter={StaticResource BoolToVis}}"
+                                  VerticalScrollBarVisibility="Auto" Padding="24,20,24,28">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="260"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="热门局域网游戏联机指南" FontSize="19" FontWeight="Bold"/>
+                                    <TextBlock Text="双方加入同一个 NexDesk 联机房间后，按下方对应游戏的房主/队友步骤开黑。"
+                                               FontSize="12.5" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,0"/>
+                                </StackPanel>
+                                <TextBox Grid.Column="1" Style="{StaticResource DarkTextBox}" VerticalAlignment="Center"
+                                         Text="{Binding GameQuery, UpdateSourceTrigger=PropertyChanged}"
+                                         Tag="搜索游戏名或端口，如 Minecraft / 7777"/>
+                            </Grid>
+
+                            <ItemsControl ItemsSource="{Binding Games}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Style="{StaticResource Card}" Padding="16" Margin="0,0,0,10">
+                                            <StackPanel>
+                                                <DockPanel Margin="0,0,0,10">
+                                                    <TextBlock Text="{Binding Name}" FontSize="15" FontWeight="Bold" VerticalAlignment="Center"/>
+                                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                                        <Border CornerRadius="6" Padding="8,3" Margin="0,0,6,0" Background="{StaticResource SignalCyanSoft}">
+                                                            <TextBlock Text="{Binding Mode}" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource SignalCyan}"/>
+                                                        </Border>
+                                                        <Border CornerRadius="6" Padding="8,3" Background="{StaticResource BgInset}"
+                                                                BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1">
+                                                            <TextBlock Text="{Binding Ports}" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="{StaticResource TextSecondary}"/>
+                                                        </Border>
+                                                    </StackPanel>
+                                                </DockPanel>
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="12"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <Border Grid.Column="0" Style="{StaticResource InsetBox}">
+                                                        <StackPanel>
+                                                            <TextBlock Text="房主开房" FontSize="11.5" FontWeight="Bold" Foreground="{StaticResource SignalBlue}" Margin="0,0,0,3"/>
+                                                            <TextBlock Text="{Binding Host}" FontSize="12.5" Foreground="{StaticResource TextPrimary}" TextWrapping="Wrap"/>
+                                                        </StackPanel>
+                                                    </Border>
+                                                    <Border Grid.Column="2" Style="{StaticResource InsetBox}">
+                                                        <StackPanel>
+                                                            <TextBlock Text="队友加入" FontSize="11.5" FontWeight="Bold" Foreground="{StaticResource SignalCyan}" Margin="0,0,0,3"/>
+                                                            <TextBlock Text="{Binding Join}" FontSize="12.5" Foreground="{StaticResource TextPrimary}" TextWrapping="Wrap"/>
+                                                        </StackPanel>
+                                                    </Border>
+                                                </Grid>
+                                            </StackPanel>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </ScrollViewer>
+
+                    <!-- ─── PAGE 4: DIAGNOSTICS & LOGS ─── -->
+                    <Grid Visibility="{Binding IsDiagPage, Converter={StaticResource BoolToVis}}" Margin="24,20,24,20">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="1.05*"/>
+                            <RowDefinition Height="14"/>
+                            <RowDefinition Height="0.95*"/>
+                        </Grid.RowDefinitions>
+
+                        <!-- Action Toolbar -->
+                        <DockPanel Grid.Row="0" Margin="0,0,0,14" LastChildFill="False">
+                            <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+                                <Button Style="{StaticResource PrimaryButton}" Content="开始一键体检" Margin="0,0,8,0"
+                                        Command="{Binding RunDiagnosticsCommand}"/>
+                                <Button Style="{StaticResource SecondaryButton}" Content="下载 / 修复 EasyTier 引擎" Margin="0,0,8,0"
+                                        Command="{Binding DownloadEngineCommand}"/>
+                            </StackPanel>
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                <Button Style="{StaticResource GhostButton}" Content="打开日志目录" Margin="0,0,6,0"
+                                        Command="{Binding OpenLogDirCommand}"/>
+                                <Button Style="{StaticResource GhostButton}" Content="清空日志"
+                                        Command="{Binding ClearLogCommand}"/>
+                            </StackPanel>
+                        </DockPanel>
+
+                        <!-- Diagnostics Cards -->
+                        <Border Grid.Row="1" Style="{StaticResource Card}" Padding="14">
+                            <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                <StackPanel>
+                                    <TextBlock Text="正在检查管理员权限、WinTun、WinDivert、虚拟网卡跃点、代理 TUN/Fake-IP 冲突与中继连通性…"
+                                               FontSize="12.5" Foreground="{StaticResource SignalCyan}" Margin="4,4,4,10"
+                                               Visibility="{Binding IsDiagnosing, Converter={StaticResource BoolToVis}}"/>
+
+                                    <ItemsControl ItemsSource="{Binding Checks}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Border Background="{StaticResource BgElevated}"
+                                                        BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1"
+                                                        CornerRadius="10" Padding="12,9" Margin="0,0,0,7">
+                                                    <Grid>
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="26"/>
+                                                            <ColumnDefinition Width="136"/>
+                                                            <ColumnDefinition Width="*"/>
+                                                        </Grid.ColumnDefinitions>
+                                                        <TextBlock Grid.Column="0" Text="{Binding Glyph}" FontFamily="{StaticResource IconFont}"
+                                                                   FontSize="13.5" VerticalAlignment="Center"
+                                                                   Foreground="{Binding Level, Converter={StaticResource CheckBrush}}"/>
+                                                        <TextBlock Grid.Column="1" Text="{Binding Title}" FontSize="13" FontWeight="SemiBold"
+                                                                   VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                                        <TextBlock Grid.Column="2" Text="{Binding Detail}" FontSize="12.5"
+                                                                   Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                                    </Grid>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+                            </ScrollViewer>
+                        </Border>
+
+                        <!-- Live Engine Logs -->
+                        <Border Grid.Row="3" Style="{StaticResource Card}" Padding="14">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="*"/>
+                                </Grid.RowDefinitions>
+                                <TextBlock Grid.Row="0" Text="EasyTier 实时运行日志" FontSize="13.5" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                                <TextBox x:Name="LogBox" Grid.Row="1"
+                                         Text="{Binding LogText, Mode=OneWay}"
+                                         IsReadOnly="True"
+                                         Background="{StaticResource BgInset}"
+                                         Foreground="{StaticResource TextSecondary}"
+                                         BorderBrush="{StaticResource BorderSubtle}"
+                                         BorderThickness="1"
+                                         FontFamily="{StaticResource MonoFont}"
+                                         FontSize="11.5"
+                                         Padding="10,8"
+                                         TextWrapping="Wrap"
+                                         VerticalScrollBarVisibility="Auto"
+                                         HorizontalScrollBarVisibility="Disabled"/>
+                            </Grid>
+                        </Border>
+                    </Grid>
+
+                    <!-- Floating Toast Banner -->
+                    <Border HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,18"
+                            Padding="16,9" CornerRadius="99"
+                            Background="#EE162232" BorderBrush="#6634E8C6" BorderThickness="1"
+                            IsHitTestVisible="False"
+                            Visibility="{Binding Toast, Converter={StaticResource StrToVis}}">
+                        <StackPanel Orientation="Horizontal">
+                            <Ellipse Width="7" Height="7" Fill="{StaticResource SignalCyan}" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                            <TextBlock Text="{Binding Toast}" FontSize="12.5" FontWeight="Medium" Foreground="{StaticResource TextPrimary}"/>
+                        </StackPanel>
+                    </Border>
+                </Grid>
+            </Grid>
+        </Grid>
+    </Border>
+</Window>

@@ -338,6 +338,13 @@ test('fs.upload_chunk / fs.download_chunk 支持分片、续传与完整性校�
   );
 });
 
+test('net.probe 将 NexDeskMesh 虚拟网卡识别为 EasyTier', () => {
+  const result = probeNetworkEndpoints(18_791, 47_989, { NexDeskMesh: [v4('10.126.126.2')] });
+  assert.equal(result.hasEasyTier, true);
+  assert.equal(result.endpoints[0]?.kind, 'easytier');
+  assert.equal(result.apolloEndpoints[0]?.kind, 'easytier');
+});
+
 test('net.probe 按 IPv6 > LAN > EasyTier > Tailscale 优先级排序', async () => {
   const interfaces: NetworkInterfaceMap = {
     'Wi-Fi': [v6('2408:8207:aaaa:bbbb::1')],

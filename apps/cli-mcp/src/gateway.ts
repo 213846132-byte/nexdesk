@@ -26,6 +26,7 @@ import {
   coercePermissionScopes,
   type ActiveSession,
 } from './client.js';
+import { getMeshStatus, launchMeshUi } from './mesh.js';
 
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
 const DEFAULT_AUDIT_LIMIT = 200;
@@ -581,6 +582,18 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
 
       case 'GET /api/status': {
         sendJson(res, 200, buildStatus());
+        return;
+      }
+
+      case 'GET /api/mesh/status': {
+        sendJson(res, 200, await getMeshStatus());
+        return;
+      }
+
+      case 'POST /api/mesh/launch': {
+        const result = await launchMeshUi();
+        const status = result.ok ? 200 : result.executablePath ? 500 : 404;
+        sendJson(res, status, result);
         return;
       }
 

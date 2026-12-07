@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 import {
@@ -94,11 +95,15 @@ export function findMoonlightExecutable(): string | undefined {
 
 export function findEasyTierExecutable(): string | undefined {
   const core = process.platform === 'win32' ? 'easytier-core.exe' : 'easytier-core';
+  const vendorCore = 'vendor/easytier/easytier-windows-x86_64/easytier-core.exe';
   return existingFile([
     process.env['NEXDESK_EASYTIER_PATH'],
+    localAppData('NexDesk', 'easytier', 'easytier-core.exe'),
     programFiles('EasyTier', core),
     programFilesX86('EasyTier', core),
     localAppData('Programs', 'EasyTier', core),
+    fileURLToPath(new URL(`../../../${vendorCore}`, import.meta.url)),
+    path.resolve(process.cwd(), vendorCore),
     ...(process.env['PATH'] ?? '').split(path.delimiter)
       .filter(Boolean)
       .map((directory) => path.join(directory.replace(/^"|"$/g, ''), core)),

@@ -615,6 +615,98 @@ body,
   font-size: 12.5px;
 }
 
+.mesh-hero-panel {
+  background: linear-gradient(135deg, rgba(52, 232, 198, 0.1) 0%, rgba(78, 161, 255, 0.08) 52%, rgba(14, 19, 28, 0.96) 100%);
+  border-color: rgba(52, 232, 198, 0.28);
+}
+
+.mesh-hero-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 20px;
+  flex-wrap: wrap;
+}
+
+.mesh-hero-kicker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.mesh-hero-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.mesh-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.mesh-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 18px;
+}
+
+.mesh-stat-card {
+  background: rgba(8, 11, 16, 0.72);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+}
+
+.mesh-stat-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-bottom: 5px;
+}
+
+.mesh-stat-value {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.mesh-steps-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.mesh-step-card {
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+}
+
+.mesh-step-num {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--signal-cyan);
+  margin-bottom: 6px;
+}
+
+.mesh-step-title {
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.mesh-step-card p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
 .mobile-dock {
   display: none;
 }
@@ -632,7 +724,9 @@ body,
   .assist-connect-bar,
   .config-bar,
   .preset-grid,
-  .status-grid {
+  .status-grid,
+  .mesh-stat-grid,
+  .mesh-steps-grid {
     grid-template-columns: 1fr;
   }
   .mobile-dock {
@@ -645,7 +739,7 @@ body,
     border-top: 1px solid var(--border-strong);
     backdrop-filter: blur(12px);
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: repeat(6, 1fr);
     z-index: 40;
   }
   .mobile-dock button {

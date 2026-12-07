@@ -58,6 +58,44 @@ export interface MobileConnectInfo {
   [key: string]: unknown;
 }
 
+export interface MeshPeerInfo {
+  id: string;
+  ipv4: string;
+  hostname: string;
+  cost: string;
+  isLocal: boolean;
+  isP2P: boolean;
+  latencyMs: number | null;
+  lossRate: string;
+  rxBytes: string;
+  txBytes: string;
+  tunnel: string;
+  natType: string;
+}
+
+export interface MeshLocalStatus {
+  running: boolean;
+  roomTitle?: string;
+  networkName?: string;
+  deviceName?: string;
+  virtualIpv4?: string;
+  natType?: string;
+  rpcPortal?: string;
+  startedAt?: string;
+  pid?: number;
+  peers: MeshPeerInfo[];
+  executablePath?: string;
+  easyTierPath?: string;
+  error?: string;
+}
+
+export interface MeshLaunchResult {
+  ok: boolean;
+  launched: boolean;
+  executablePath?: string;
+  message: string;
+}
+
 export interface LocalAgentStatus {
   online: boolean;
   mode: 'owned' | 'assist';
@@ -231,6 +269,17 @@ export class GatewayApi {
 
   getMcpConfig(): Promise<{ mcpServers: Record<string, unknown>; cliHint: string }> {
     return requestJson(`${this.baseUrl}/api/mcp-config`);
+  }
+
+  getMeshStatus(): Promise<MeshLocalStatus> {
+    return requestJson(`${this.baseUrl}/api/mesh/status`);
+  }
+
+  launchMeshUi(): Promise<MeshLaunchResult> {
+    return requestJson(`${this.baseUrl}/api/mesh/launch`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
   }
 }
 

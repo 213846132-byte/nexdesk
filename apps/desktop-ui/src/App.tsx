@@ -6,10 +6,13 @@ import {
   Check,
   Copy,
   Cpu,
+  ExternalLink,
   EyeOff,
   FolderOpen,
+  Gamepad2,
   Globe,
   MonitorPlay,
+  Network,
   Package,
   Power,
   Radio,
@@ -30,10 +33,11 @@ import {
   type ActiveSessionView,
   type GatewayStatus,
   type LocalAgentStatus,
+  type MeshLocalStatus,
   type MobileConnectInfo,
 } from './api';
 
-type NavView = 'console' | 'assist-host' | 'ai-mcp' | 'mobile-deploy' | 'telemetry';
+type NavView = 'console' | 'mesh' | 'assist-host' | 'ai-mcp' | 'mobile-deploy' | 'telemetry';
 type SessionTab = 'stream' | 'terminal' | 'screen' | 'files';
 
 interface StreamPreset {
@@ -116,6 +120,8 @@ export function App() {
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [localAgent, setLocalAgent] = useState<LocalAgentStatus | null>(null);
+  const [meshStatus, setMeshStatus] = useState<MeshLocalStatus | null>(null);
+  const [launchingMesh, setLaunchingMesh] = useState(false);
   const [mcpConfigJson, setMcpConfigJson] = useState<string>('');
   const [mobileInfo, setMobileInfo] = useState<MobileConnectInfo | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -163,15 +169,17 @@ export function App() {
 
   async function refreshAll() {
     try {
-      const [status, devRes, audRes] = await Promise.all([
+      const [status, devRes, audRes, meshRes] = await Promise.all([
         gatewayApi.getStatus(),
         gatewayApi.listDevices().catch(() => ({ devices: [] })),
         gatewayApi.getAudit().catch(() => ({ events: [] })),
+        gatewayApi.getMeshStatus().catch(() => null),
       ]);
       setGatewayStatus(status);
       if (!serverUrlDraft && status.serverUrl) setServerUrlDraft(status.serverUrl);
       setDevices(devRes.devices);
       setAuditEvents(audRes.events);
+      if (meshRes) setMeshStatus(meshRes);
       setGatewayError(null);
       if (!selectedSessionId && status.activeSessions.length > 0) {
         setSelectedSessionId(status.activeSessions[0].sessionId);
@@ -427,8 +435,23 @@ export function App() {
     }
   }
 
+  async function handleLaunchMeshUi() {
+    setLaunchingMesh(true);
+    setNotice(null);
+    try {
+      const res = await gatewayApi.launchMeshUi();
+      setNotice(res.message);
+      window.setTimeout(() => void refreshAll(), 1500);
+    } catch (err) {
+      setNotice(`启动 NexDesk 联机桌面客户端失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setLaunchingMesh(false);
+    }
+  }
+
   const navItems: Array<{ id: NavView; label: string; short: string; icon: React.ReactNode }> = [
     { id: 'console', label: '远程控制台', short: '远控', icon: <MonitorPlay size={16} /> },
+    { id: 'mesh', label: '异地联机 / 组网', short: '联机', icon: <Gamepad2 size={16} /> },
     { id: 'assist-host', label: '本机被控 / 协助码', short: '协助', icon: <ShieldCheck size={16} /> },
     { id: 'ai-mcp', label: 'AI / MCP 接入', short: 'AI', icon: <Bot size={16} /> },
     { id: 'mobile-deploy', label: '移动联动 / 分发', short: '分发', icon: <Smartphone size={16} /> },
@@ -476,6 +499,13 @@ export function App() {
             </span>
             <span className="mono">{localAgent ? localAgent.mode.toUpperCase() : 'STOPPED'}</span>
           </div>
+          <div className="health-row">
+            <span>
+              <span className={`dot ${meshStatus?.running ? 'ok' : 'off'}`} />
+              异地联机
+            </span>
+            <span className="mono">{meshStatus?.running ? meshStatus.virtualIpv4 || 'MESH' : 'IDLE'}</span>
+          </div>
           <button className="btn" onClick={() => void refreshAll()}>
             <RefreshCw size={13} />
             刷新遥测
@@ -488,6 +518,7 @@ export function App() {
           <div className="topbar-left">
             <span className="topbar-title">
               {view === 'console' && '远程控制与双平面作业台'}
+              {view === 'mesh' && '异地游戏联机与虚拟局域网 (EasyTier)'}
               {view === 'assist-host' && '本机被控状态与临时协助授权'}
               {view === 'ai-mcp' && '本机 AI 命令行与 MCP 桥接'}
               {view === 'mobile-deploy' && 'Android 联动 · 绿色协助包 · 自有域名部署'}
@@ -910,6 +941,202 @@ export function App() {
             </>
           )}
 
+          {view === 'mesh' && (
+            <>
+              <section className="panel mesh-hero-panel">
+                <div className="mesh-hero-top">
+                  <div>
+                    <div className="mesh-hero-kicker">
+                      <span className={`pill ${meshStatus?.running ? 'cyan' : ''}`}>
+                        {meshStatus?.running ? '虚拟局域网在线' : '待命 · 未加入房间'}
+                      </span>
+                      {meshStatus?.roomTitle && (
+                        <span className="pill blue">房间：{meshStatus.roomTitle}</span>
+                      )}
+                      {meshStatus?.natType && (
+                        <span className="pill mono">NAT: {meshStatus.natType}</span>
+                      )}
+                    </div>
+                    <h2 className="mesh-hero-title">
+                      {meshStatus?.running
+                        ? `本机虚拟 IP：${meshStatus.virtualIpv4 || '分配中...'}`
+                        : 'NexDesk 联机 — 专为异地游戏打造的低延迟虚拟局域网'}
+                    </h2>
+                    <p className="muted" style={{ margin: '6px 0 0', lineHeight: 1.6 }}>
+                      {meshStatus?.running
+                        ? `虚拟网卡 ${meshStatus.deviceName ?? 'NexDeskMesh'} 已就绪；NexDesk 串流与局域网游戏（Minecraft / 泰拉瑞亚 / 饥荒 / 魔兽 / 帕鲁）均可直接通过虚拟 IP 互通。`
+                        : '底层集成 EasyTier + WinDivert 局域网广播转发 + KCP 抗丢包 + 自动网卡跃点/防火墙放行；支持一键生成 NXM1- 邀请码，好友粘贴即可直连开黑。'}
+                    </p>
+                  </div>
+                  <div className="mesh-hero-actions">
+                    <button
+                      className="btn primary"
+                      disabled={launchingMesh}
+                      onClick={() => void handleLaunchMeshUi()}
+                    >
+                      <ExternalLink size={15} />
+                      {launchingMesh ? '正在拉起桌面端...' : '打开桌面联机客户端 (NexDesk.Mesh)'}
+                    </button>
+                    {meshStatus?.running && meshStatus.virtualIpv4 && (
+                      <button
+                        className="btn"
+                        onClick={() => copyText('mesh-ip', meshStatus.virtualIpv4!)}
+                      >
+                        {copiedKey === 'mesh-ip' ? <Check size={14} /> : <Copy size={14} />}
+                        {copiedKey === 'mesh-ip' ? '已复制虚拟 IP' : `复制 ${meshStatus.virtualIpv4}`}
+                      </button>
+                    )}
+                    <button className="btn" onClick={() => void refreshAll()}>
+                      <RefreshCw size={14} />
+                      刷新状态
+                    </button>
+                  </div>
+                </div>
+
+                <div className="mesh-stat-grid">
+                  <div className="mesh-stat-card">
+                    <div className="mesh-stat-label">桌面客户端 (NexDesk.Mesh)</div>
+                    <div className="mesh-stat-value mono">
+                      {meshStatus?.executablePath ? '已构建就绪' : '待构建 (pnpm build:mesh)'}
+                    </div>
+                  </div>
+                  <div className="mesh-stat-card">
+                    <div className="mesh-stat-label">EasyTier 核心引擎</div>
+                    <div className="mesh-stat-value mono">
+                      {meshStatus?.easyTierPath ? '已就绪' : '客户端首次启动自动下载'}
+                    </div>
+                  </div>
+                  <div className="mesh-stat-card">
+                    <div className="mesh-stat-label">当前房间成员</div>
+                    <div className="mesh-stat-value mono">
+                      {meshStatus?.running
+                        ? `${meshStatus.peers.length} 人（${meshStatus.peers.filter((p) => !p.isLocal && p.isP2P).length} 直连）`
+                        : '未连接'}
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              {meshStatus?.running ? (
+                <section className="panel">
+                  <div className="panel-head">
+                    <div className="panel-title">
+                      <Network size={16} color="#34e8c6" />
+                      房间成员实时路由与延迟
+                    </div>
+                    <span className="muted mono">
+                      网络 {meshStatus.networkName} · RPC {meshStatus.rpcPortal}
+                    </span>
+                  </div>
+                  <table className="audit-table">
+                    <thead>
+                      <tr>
+                        <th>玩家 / 设备</th>
+                        <th>虚拟局域网 IP</th>
+                        <th>连接方式</th>
+                        <th>延迟</th>
+                        <th>丢包</th>
+                        <th>协议</th>
+                        <th>流量</th>
+                      </tr>
+                    </thead>
+                    <tbody className="mono">
+                      {meshStatus.peers.map((peer) => {
+                        const latClass =
+                          peer.latencyMs == null
+                            ? ''
+                            : peer.latencyMs < 40
+                              ? 'cyan'
+                              : peer.latencyMs < 90
+                                ? 'amber'
+                                : 'danger';
+                        return (
+                          <tr key={peer.id || `${peer.hostname}-${peer.ipv4}`}>
+                            <td>
+                              <strong>{peer.hostname}</strong>{' '}
+                              {peer.isLocal && <span className="pill blue">本机</span>}
+                            </td>
+                            <td>
+                              {peer.ipv4 ? (
+                                <button
+                                  className="pill clickable mono"
+                                  onClick={() => copyText(`peer-${peer.id}`, peer.ipv4)}
+                                  title="点击复制该成员虚拟 IP"
+                                >
+                                  {peer.ipv4}
+                                  {copiedKey === `peer-${peer.id}` ? <Check size={11} /> : <Copy size={11} />}
+                                </button>
+                              ) : (
+                                <span className="muted">分配中...</span>
+                              )}
+                            </td>
+                            <td>
+                              <span className={`pill ${peer.isLocal ? 'blue' : peer.isP2P ? 'cyan' : 'amber'}`}>
+                                {peer.isLocal ? '本机' : peer.isP2P ? 'P2P 直连' : peer.cost || '中继'}
+                              </span>
+                            </td>
+                            <td>
+                              <span className={`pill ${latClass}`}>
+                                {peer.latencyMs == null ? (peer.isLocal ? '—' : '-') : `${peer.latencyMs.toFixed(1)} ms`}
+                              </span>
+                            </td>
+                            <td>{peer.lossRate}</td>
+                            <td>{peer.tunnel.toUpperCase()}</td>
+                            <td className="muted">
+                              {peer.rxBytes === '-' ? '-' : `↓ ${peer.rxBytes} / ↑ ${peer.txBytes}`}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </section>
+              ) : (
+                <section className="panel">
+                  <div className="panel-head">
+                    <div className="panel-title">
+                      <Gamepad2 size={16} color="#4ea1ff" />
+                      3 步开始异地局域网游戏开黑
+                    </div>
+                  </div>
+                  <div className="mesh-steps-grid">
+                    <div className="mesh-step-card">
+                      <div className="mesh-step-num mono">01</div>
+                      <div className="mesh-step-title">启动 NexDesk 联机桌面端</div>
+                      <p className="muted">
+                        点击上方「打开桌面联机客户端」（需管理员权限创建 WinTun 虚拟网卡与 WinDivert 局域网广播转发）。
+                      </p>
+                    </div>
+                    <div className="mesh-step-card">
+                      <div className="mesh-step-num mono">02</div>
+                      <div className="mesh-step-title">开房并把 NXM1 邀请码发好友</div>
+                      <p className="muted">
+                        房主一键创建房间并复制邀请文字，好友打开便携联机包粘贴整段即可自动加入并尝试 P2P 直连。
+                      </p>
+                    </div>
+                    <div className="mesh-step-card">
+                      <div className="mesh-step-num mono">03</div>
+                      <div className="mesh-step-title">游戏内搜房或直连虚拟 IP</div>
+                      <p className="muted">
+                        客户端会自动拉高虚拟网卡优先级并放行防火墙，局域网广播自动透传；也可直接输入房主 10.144.x.x 地址连接。
+                      </p>
+                    </div>
+                  </div>
+                  <pre className="code-block mono" style={{ marginTop: 14 }}>
+{`# 本机直接启动图形桌面端
+powershell -ExecutionPolicy Bypass -File scripts/start-mesh.ps1
+
+# 打包发给好友解压即用的独立游戏联机包（含 EasyTier 引擎 + WinTun + WinDivert）
+powershell -ExecutionPolicy Bypass -File scripts/package-mesh.ps1 -SelfContained
+
+# 命令行查询当前虚拟局域网与成员延迟
+pnpm --filter @nexdesk/cli-mcp cli -- mesh status`}
+                  </pre>
+                </section>
+              )}
+            </>
+          )}
+
           {view === 'assist-host' && (
             <section className="panel">
               <div className="panel-head">
@@ -1004,7 +1231,7 @@ export function App() {
               <div className="panel-head">
                 <div className="panel-title">
                   <Bot size={16} color="#34e8c6" />
-                  让本机 AI 直接操控另一台电脑（24 个 MCP 工具 + CLI）
+                  让本机 AI 直接操控另一台电脑（25 个 MCP 工具 + CLI）
                 </div>
                 {mcpConfigJson && (
                   <button className="btn primary" onClick={() => copyText('mcp', mcpConfigJson)}>
