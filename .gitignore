@@ -10,6 +10,7 @@ build/
 .env.local
 native/NexDesk.WinBridge/bin/
 native/NexDesk.WinBridge/obj/
+native/NexDesk.WinBridge/publish-sc/
 apps/desktop-ui/dist/
 .nexdesk/
 release/

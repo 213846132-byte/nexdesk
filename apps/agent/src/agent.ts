@@ -720,7 +720,15 @@ export class NexDeskAgent {
     this.assistCode = invite.assistCode;
     this.assistPin = invite.pin;
     this.assistExpiresAt = invite.expiresAt;
-    console.log(`[agent] 协助码已更新: ${invite.assistCode}`);
+    console.log('');
+    console.log('==============================================================');
+    console.log('  ✅ 已连接信令中心，请将以下信息发给协助方：');
+    console.log(`  临时协助码 : ${invite.assistCode}`);
+    console.log(`  6 位 PIN   : ${invite.pin}`);
+    console.log(`  有效期至   : ${new Date(invite.expiresAt).toLocaleString()}`);
+    console.log('  提示：对方连接时你屏幕会弹出授权勾选窗口，点同意才会接通。');
+    console.log('==============================================================');
+    console.log('');
   }
 
   private applyDirectGrant(frame: DirectGrant): void {

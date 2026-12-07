@@ -213,14 +213,7 @@ async function main(): Promise<void> {
   console.log(`[agent] 本地状态页: http://127.0.0.1:${status.localApiPort}/api/agent/status`);
 
   if (status.mode === 'assist') {
-    console.log('');
-    console.log('  临时协助码: ' + (status.assistCode ?? '生成中…'));
-    console.log('  PIN        : ' + (status.pin ?? '生成中…'));
-    console.log(
-      '  有效期至   : ' +
-        (status.expiresAt ? new Date(status.expiresAt).toLocaleString() : '未知'),
-    );
-    console.log('  将协助码与 PIN 发给对方；对方发起请求后本机会弹窗确认权限。');
+    console.log('[agent] 正在连接信令服获取正式临时协助码与 PIN，请稍候…');
   } else {
     console.log('[agent] 自有设备模式已启动，等待已授权主控连接。');
   }
