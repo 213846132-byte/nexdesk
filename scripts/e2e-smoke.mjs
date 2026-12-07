@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -169,9 +170,28 @@ async function main() {
     });
     assert(!streamRes.isError, `stream_prepare failed: ${JSON.stringify(streamRes)}`);
     const streamText = streamRes.content.find((c) => c.type === 'text')?.text ?? '';
-    assert(streamText.includes('ipv6'), `Expected IPv6 endpoint in stream prepare: ${streamText}`);
+    const streamPayload = JSON.parse(streamText);
+    assert(streamPayload.recommendedEndpoint?.host, `Expected recommendedEndpoint in stream prepare: ${streamText}`);
+    assert(
+      Array.isArray(streamPayload.candidates) && streamPayload.candidates.length > 0,
+      `Expected at least one endpoint candidate in stream prepare: ${streamText}`,
+    );
+    const hasRoutableIpv6 = Object.values(os.networkInterfaces())
+      .flat()
+      .some(
+        (iface) =>
+          iface &&
+          !iface.internal &&
+          iface.family === 'IPv6' &&
+          !iface.address.toLowerCase().startsWith('fe80:'),
+      );
+    if (hasRoutableIpv6) {
+      assert(streamText.includes('ipv6'), `Expected IPv6 endpoint in stream prepare: ${streamText}`);
+    }
     assert(streamText.includes('artemis://connect'), `Expected Artemis profile in stream prepare: ${streamText}`);
-    console.log('[E2E] MCP 串流体检 + IPv6 首选路由 + Android Artemis 配置生成通过');
+    console.log(
+      `[E2E] MCP 串流体检 + ${hasRoutableIpv6 ? 'IPv6 首选' : 'IPv4 LAN 回退'}路由 (${streamPayload.recommendedEndpoint.kind}) + Android Artemis 配置生成通过`,
+    );
 
     console.log('[E2E] 4/6 验证临时协助码接入 + AI 执行 + 本机 API 一键急停撤销...');
     const assistStatus = assistAgent.getStatus();
