@@ -16,11 +16,11 @@ namespace NexDesk.App.Services;
 
 internal sealed class LocalServicesManager
 {
-    internal const int GatewayPort = 18792;
+    internal const int DefaultGatewayPort = 18792;
     private const int SignalingPort = 18790;
-    private const int AgentPort = 18794;
-    internal static readonly Uri GatewayUrl = new($"http://127.0.0.1:{GatewayPort}/");
-    private static readonly Uri AgentUrl = new($"http://127.0.0.1:{AgentPort}/api/agent/");
+    private const int DefaultAgentPort = 18794;
+    internal Uri GatewayUrl { get; private set; } = new($"http://127.0.0.1:{DefaultGatewayPort}/");
+    private Uri _agentUrl = new($"http://127.0.0.1:{DefaultAgentPort}/api/agent/");
     private static readonly HttpClient Http = new(new SocketsHttpHandler { UseProxy = false })
     {
         Timeout = TimeSpan.FromMilliseconds(700),
@@ -29,6 +29,25 @@ internal sealed class LocalServicesManager
     private readonly List<(string Name, Process Process)> _children = new();
     private readonly Queue<string> _errors = new();
     private ChildProcessJob? _job;
+
+    private static int PickPort(int preferred)
+    {
+        try
+        {
+            var probe = new TcpListener(IPAddress.Loopback, preferred);
+            probe.Start();
+            probe.Stop();
+            return preferred;
+        }
+        catch (SocketException)
+        {
+            var ephemeral = new TcpListener(IPAddress.Loopback, 0);
+            ephemeral.Start();
+            int port = ((IPEndPoint)ephemeral.LocalEndpoint).Port;
+            ephemeral.Stop();
+            return port;
+        }
+    }
 
     public async Task StartAsync(int meshPort, CancellationToken cancellationToken)
     {
@@ -42,10 +61,16 @@ internal sealed class LocalServicesManager
             var server = new Uri(serverUrl);
             bool localServer = server.Port == SignalingPort &&
                 (server.Host == "127.0.0.1" || server.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase));
+
+            int gatewayPort = PickPort(DefaultGatewayPort);
+            int agentPort = await IsListeningAsync(DefaultAgentPort, cancellationToken) ? DefaultAgentPort : PickPort(DefaultAgentPort);
+            GatewayUrl = new Uri($"http://127.0.0.1:{gatewayPort}/");
+            _agentUrl = new Uri($"http://127.0.0.1:{agentPort}/api/agent/");
+
             var common = new Dictionary<string, string>
             {
                 ["NEXDESK_MESH_API_PORT"] = meshPort.ToString(),
-                ["NEXDESK_AGENT_API_PORT"] = AgentPort.ToString(),
+                ["NEXDESK_AGENT_API_PORT"] = agentPort.ToString(),
                 ["NEXDESK_WINBRIDGE_PATH"] = runtime.Bridge,
             };
 
@@ -60,11 +85,11 @@ internal sealed class LocalServicesManager
                 StartChild("信令服务", runtime, runtime.Signaling, signalingEnvironment);
             }
 
-            if (!await IsListeningAsync(GatewayPort, cancellationToken))
-                StartChild("控制网关", runtime, runtime.Gateway, common,
-                    "gateway", "--port", GatewayPort.ToString(), "--host", "127.0.0.1");
+            // Always start our own version-matched Gateway so WebView2 never attaches to a stale legacy listener.
+            StartChild("控制网关", runtime, runtime.Gateway, common,
+                "gateway", "--port", gatewayPort.ToString(), "--host", "127.0.0.1");
 
-            if (!await IsListeningAsync(AgentPort, cancellationToken))
+            if (!await IsListeningAsync(agentPort, cancellationToken))
             {
                 var agentEnvironment = new Dictionary<string, string>(common)
                 {
@@ -74,7 +99,7 @@ internal sealed class LocalServicesManager
                     agentEnvironment["NEXDESK_EASYTIER_PATH"] = easyTier.CorePath;
 
                 StartChild("本机 Agent", runtime, runtime.Agent, agentEnvironment,
-                    "--mode", "assist", "--server", serverUrl, "--local-api-port", AgentPort.ToString());
+                    "--mode", "assist", "--server", serverUrl, "--local-api-port", agentPort.ToString());
             }
 
             await WaitUntilReadyAsync(localServer, cancellationToken);
@@ -217,7 +242,7 @@ internal sealed class LocalServicesManager
         var pending = new List<(string Name, Uri Url)>
         {
             ("控制网关", new Uri(GatewayUrl, "api/status")),
-            ("本机 Agent", new Uri(AgentUrl, "status")),
+            ("本机 Agent", new Uri(_agentUrl, "status")),
         };
         if (localServer) pending.Add(("信令服务", new Uri($"http://127.0.0.1:{SignalingPort}/health")));
 
@@ -270,7 +295,7 @@ internal sealed class LocalServicesManager
         {
             try
             {
-                using var response = await Http.PostAsync(new Uri(AgentUrl, "revoke"), null);
+                using var response = await Http.PostAsync(new Uri(_agentUrl, "revoke"), null);
             }
             catch (HttpRequestException) { }
             catch (OperationCanceledException) { }

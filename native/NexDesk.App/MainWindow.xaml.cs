@@ -17,9 +17,9 @@ namespace NexDesk.App;
 [SupportedOSPlatform("windows10.0.17763")]
 public partial class MainWindow : Window
 {
-    private static readonly Uri GatewayPage = new(LocalServicesManager.GatewayUrl, "?desktopApp=1");
     private readonly CancellationTokenSource _shutdown = new();
     private readonly LocalServicesManager _services = new();
+    private Uri _gatewayPage = new($"http://127.0.0.1:{LocalServicesManager.DefaultGatewayPort}/?desktopApp=1");
     private readonly Forms.NotifyIcon _tray;
     private readonly Icon _trayIcon;
     private MeshApiServer? _mesh;
@@ -77,6 +77,7 @@ public partial class MainWindow : Window
                 _mesh = mesh;
             }
             await _services.StartAsync(_mesh.Port, cancellationToken);
+            _gatewayPage = new Uri(_services.GatewayUrl, "?desktopApp=1");
             cancellationToken.ThrowIfCancellationRequested();
 
             StartupText.Text = "正在加载界面…";
@@ -89,7 +90,7 @@ public partial class MainWindow : Window
                 core.NavigationStarting += (_, e) =>
                 {
                     e.Cancel = !Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri) ||
-                        uri.GetLeftPart(UriPartial.Authority) != GatewayPage.GetLeftPart(UriPartial.Authority);
+                        uri.GetLeftPart(UriPartial.Authority) != _gatewayPage.GetLeftPart(UriPartial.Authority);
                 };
                 core.NewWindowRequested += (_, e) => e.Handled = true;
             }
@@ -134,7 +135,7 @@ public partial class MainWindow : Window
         try
         {
             var core = Browser.CoreWebView2 ?? throw new InvalidOperationException("WebView2 控制台尚未初始化。");
-            core.Navigate(GatewayPage.AbsoluteUri);
+            core.Navigate(_gatewayPage.AbsoluteUri);
             await completion.Task.WaitAsync(TimeSpan.FromSeconds(15), cancellationToken);
         }
         finally { Browser.NavigationCompleted -= OnCompleted; }

@@ -233,10 +233,16 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     throw new Error(`Invalid JSON (${res.status}): ${text.slice(0, 160)}`);
   }
   if (!res.ok) {
-    const errMsg =
+    const rawErr =
       typeof data === 'object' && data && 'error' in data
-        ? String((data as { error: unknown }).error)
-        : `HTTP ${res.status}`;
+        ? (data as { error: unknown }).error
+        : undefined;
+    const errMsg =
+      typeof rawErr === 'string'
+        ? rawErr
+        : rawErr && typeof rawErr === 'object' && 'message' in rawErr
+          ? String((rawErr as { message: unknown }).message)
+          : `HTTP ${res.status}`;
     throw new Error(errMsg);
   }
   return data as T;

@@ -53,12 +53,16 @@ body,
 }
 
 .rail {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
   border-right: 1px solid var(--border-subtle);
   background: rgba(11, 15, 22, 0.92);
-  padding: 20px 14px;
+  padding: 16px 14px;
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 16px;
 }
 
 .brand {
@@ -427,37 +431,60 @@ body,
   gap: 6px;
 }
 
-.workspace-tabs {
+.workspace-tabs,
+.tabs {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  align-items: center;
+}
+
+.workspace-tabs {
   border-bottom: 1px solid var(--border-subtle);
   padding-bottom: 10px;
   margin-bottom: 14px;
 }
 
-.tab-btn {
+.tab-btn,
+.tab {
   appearance: none;
-  border: 1px solid transparent;
-  background: transparent;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
   color: var(--text-secondary);
-  padding: 7px 12px;
+  padding: 7px 13px;
   border-radius: var(--radius-sm);
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
+  font-family: var(--font-sans);
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  transition: 140ms ease;
 }
 
-.tab-btn.active {
-  background: var(--bg-inset);
+.tab-btn:hover:not(:disabled),
+.tab:hover:not(:disabled) {
+  background: var(--bg-elevated);
   border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.tab-btn.active,
+.tab.active {
+  background: var(--signal-cyan-soft);
+  border-color: rgba(52, 232, 198, 0.42);
   color: var(--signal-cyan);
 }
 
-.terminal-box {
+.tab-btn:disabled,
+.tab:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.terminal-box,
+.terminal-output {
   background: #06090e;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
