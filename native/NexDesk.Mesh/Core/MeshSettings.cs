@@ -52,11 +52,7 @@ namespace NexDesk.Mesh.Core
         public const string DefaultSubnet = "10.144.144.0/24";
 
         public string Nickname { get; set; } = Environment.MachineName;
-        public List<string> RelayPeers { get; set; } = new()
-        {
-            "tcp://public.easytier.cn:11010",
-            "tcp://public.easytier.top:11010",
-        };
+        public List<string> RelayPeers { get; set; } = new();
         public string Subnet { get; set; } = DefaultSubnet;
         public string FixedIpv4 { get; set; } = string.Empty;
         public int ListenPort { get; set; } = 11010;

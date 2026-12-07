@@ -241,9 +241,34 @@ export function MeshWorkspace({ api, status, copiedKey, onCopy, onRefresh, onNot
       const res = await api.runMeshDiagnostics();
       setChecks(res.checks ?? []);
     } catch (err) {
-      onNotice(`网络体检失败：${err instanceof Error ? err.message : String(err)}`);
+      onNotice(`体检失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setDiagnosing(false);
+    }
+  }
+
+  async function handleRunFix(fixId: string, payload = '') {
+    if (fixId === 'copy_clash_rules') {
+      onCopy('clash-rules', payload || 'PROCESS-NAME,easytier-core.exe,DIRECT\nIP-CIDR,10.144.144.0/24,DIRECT,no-resolve', '已复制 Clash 直连规则');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await api.runMeshDiagnosticFix(fixId, payload);
+      onNotice(res.message);
+      if (res.settings) {
+        setRelayDraft((res.settings.relayPeers ?? []).join('\n'));
+      }
+      if (res.checks) {
+        setChecks(res.checks);
+      } else {
+        await handleRunDiagnostics();
+      }
+      await onRefresh();
+    } catch (err) {
+      onNotice(`修复失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -828,23 +853,34 @@ export function MeshWorkspace({ api, status, copiedKey, onCopy, onRefresh, onNot
       {subTab === 'diag' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <section className="panel">
-            <div className="panel-head">
+            <div className="panel-head" style={{ flexWrap: 'wrap', gap: 10 }}>
               <div className="panel-title">
                 <Activity size={16} color="#34e8c6" />
-                游戏联机网络一键体检
+                网络体检
               </div>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <button className="btn primary" disabled={diagnosing} onClick={() => void handleRunDiagnostics()}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  className="btn primary"
+                  disabled={busy || diagnosing}
+                  onClick={() => void handleRunFix('fix_all')}
+                >
+                  <Wrench size={13} />
+                  一键修复
+                </button>
+                <button className="btn" disabled={diagnosing} onClick={() => void handleRunDiagnostics()}>
                   <RefreshCw size={13} className={diagnosing ? 'spin' : ''} />
                   {diagnosing ? '体检中…' : '重新体检'}
+                </button>
+                <button className="btn" disabled={busy} onClick={() => void handleRunFix('open_ncpa')}>
+                  网络连接
                 </button>
                 <button
                   className="btn"
                   disabled={busy || status?.isDownloading}
-                  onClick={() => void runAction(() => api.downloadMeshEngine(), '已开始下载/修复 EasyTier 引擎')}
+                  onClick={() => void runAction(() => api.downloadMeshEngine(), '已开始下载 EasyTier 引擎')}
                 >
                   <Download size={13} />
-                  下载/修复引擎
+                  修复引擎
                 </button>
               </div>
             </div>
@@ -855,34 +891,60 @@ export function MeshWorkspace({ api, status, copiedKey, onCopy, onRefresh, onNot
                 const tone = lv === 'ok' ? 'cyan' : lv === 'warn' ? 'amber' : lv === 'fail' ? 'danger' : 'blue';
                 return (
                   <div key={`${c.title}-${idx}`} className="check-row">
-                    <span className={`pill ${tone}`} style={{ minWidth: 64, justifyContent: 'center' }}>
+                    <span className={`pill ${tone}`} style={{ minWidth: 58, justifyContent: 'center', flexShrink: 0 }}>
                       {lv.toUpperCase()}
                     </span>
-                    <strong style={{ minWidth: 130 }}>{c.title}</strong>
-                    <span className="muted" style={{ flex: 1 }}>{c.detail}</span>
+                    <div className="check-body">
+                      <div className="check-head">
+                        <strong>{c.title}</strong>
+                        <span className="muted">{c.detail}</span>
+                      </div>
+                      {c.guide && <div className="check-guide">{c.guide}</div>}
+                    </div>
+                    {c.fixId && c.fixLabel && (
+                      <div className="check-actions">
+                        <button
+                          className={`btn ${lv === 'fail' ? 'primary' : ''}`}
+                          style={{ padding: '5px 10px', fontSize: 12 }}
+                          disabled={busy || diagnosing}
+                          onClick={() => void handleRunFix(c.fixId!, c.fixPayload ?? '')}
+                        >
+                          {c.fixLabel}
+                        </button>
+                        {c.fixId === 'patch_clash_verge' && c.fixPayload && (
+                          <button
+                            className="btn"
+                            style={{ padding: '5px 9px', fontSize: 12 }}
+                            onClick={() => void handleRunFix('copy_clash_rules', c.fixPayload!)}
+                          >
+                            复制规则
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })}
               {checks.length === 0 && !diagnosing && (
-                <div className="muted" style={{ padding: 12 }}>点击右上角「重新体检」检查网卡、防火墙、代理冲突与中继节点。</div>
+                <div className="muted" style={{ padding: 12 }}>点击「重新体检」开始检查</div>
               )}
             </div>
           </section>
 
           <section className="panel">
             <div className="panel-head">
-              <div className="panel-title">EasyTier 实时引擎日志</div>
+              <div className="panel-title">引擎日志</div>
               <button
                 className="btn"
                 onClick={() =>
                   void api.clearMeshLogs().then(() => setLogLines([])).catch(() => {})
                 }
               >
-                清空日志
+                清空
               </button>
             </div>
-            <pre className="terminal-output mono" style={{ height: 240 }}>
-              {logLines.length > 0 ? logLines.join('\n') : '暂无引擎日志。创建或加入联机房间后将实时输出。'}
+            <pre className="terminal-output mono" style={{ height: 220 }}>
+              {logLines.length > 0 ? logLines.join('\n') : '暂无日志'}
             </pre>
           </section>
         </div>

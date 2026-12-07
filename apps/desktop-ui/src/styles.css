@@ -963,12 +963,41 @@ body,
 .check-row {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 9px 12px;
+  gap: 12px;
+  padding: 10px 12px;
   border-radius: var(--radius-sm);
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   font-size: 12.5px;
+  flex-wrap: wrap;
+}
+
+.check-body {
+  flex: 1;
+  min-width: 200px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.check-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 12px;
+  word-break: break-word;
+}
+
+.check-guide {
+  font-size: 11.5px;
+  color: var(--signal-cyan);
+}
+
+.check-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-left: auto;
 }
 
 .mesh-hero-panel {

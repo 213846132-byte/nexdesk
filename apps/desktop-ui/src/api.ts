@@ -183,6 +183,17 @@ export interface MeshCheckResult {
   title: string;
   detail: string;
   level: 'Ok' | 'Info' | 'Warn' | 'Fail' | 'ok' | 'info' | 'warn' | 'fail';
+  fixId?: string | null;
+  fixLabel?: string | null;
+  fixPayload?: string | null;
+  guide?: string | null;
+}
+
+export interface MeshFixResult {
+  ok: boolean;
+  message: string;
+  checks?: MeshCheckResult[];
+  settings?: MeshSettingsDto;
 }
 
 export interface LocalAgentStatus {
@@ -507,6 +518,13 @@ export class GatewayApi {
 
   runMeshDiagnostics(): Promise<{ checks: MeshCheckResult[] }> {
     return requestJson(`${this.baseUrl}/api/mesh/diagnostics`, { method: 'POST', body: '{}' });
+  }
+
+  runMeshDiagnosticFix(fixId: string, payload = ''): Promise<MeshFixResult> {
+    return requestJson(`${this.baseUrl}/api/mesh/diagnostics/fix`, {
+      method: 'POST',
+      body: JSON.stringify({ fixId, payload }),
+    });
   }
 
   getMeshLogs(): Promise<{ lines: string[] }> {

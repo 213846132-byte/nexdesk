@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Security.Principal;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -18,11 +20,17 @@ namespace NexDesk.Mesh.Core
         Fail,
     }
 
-    public sealed record CheckResult(string Title, string Detail, CheckLevel Level);
+    public sealed record CheckResult(
+        string Title,
+        string Detail,
+        CheckLevel Level,
+        string? FixId = null,
+        string? FixLabel = null,
+        string? FixPayload = null,
+        string? Guide = null);
 
     public static class NatTypes
     {
-        /// <summary>EasyTier NatType enum (proto common.NatType) to a gamer-friendly label.</summary>
         public static string Describe(int value) => value switch
         {
             1 => "公网直连 (Open)",
@@ -34,7 +42,7 @@ namespace NexDesk.Mesh.Core
             7 => "对称 UDP 防火墙",
             8 => "对称型·易穿透(递增)",
             9 => "对称型·易穿透(递减)",
-            _ => "检测中 / 未知",
+            _ => "检测中",
         };
 
         public static string Describe(string name) => name switch
@@ -55,20 +63,23 @@ namespace NexDesk.Mesh.Core
         public static bool IsHard(int value) => value is 6 or 7;
     }
 
-    /// <summary>One-click network health checks focused on LAN-gaming pitfalls.</summary>
+    /// <summary>Network health checks and one-click fixes for LAN gaming.</summary>
     public static class NetDiagnostics
     {
+        public const string ClashRulesSnippet =
+            "PROCESS-NAME,easytier-core.exe,DIRECT\r\nIP-CIDR,10.144.144.0/24,DIRECT,no-resolve";
+
         private static readonly (string Needle, string Label)[] ConflictingAdapters =
         {
             ("radmin", "Radmin VPN"),
             ("zerotier", "ZeroTier"),
-            ("hamachi", "LogMeIn Hamachi"),
+            ("hamachi", "Hamachi"),
             ("tailscale", "Tailscale"),
             ("openvpn", "OpenVPN"),
             ("tap-windows", "TAP 虚拟网卡"),
             ("wireguard", "WireGuard"),
-            ("meta", "Clash Meta / mihomo TUN"),
-            ("mihomo", "Clash Meta / mihomo TUN"),
+            ("meta", "Clash Meta TUN"),
+            ("mihomo", "mihomo TUN"),
             ("clash", "Clash TUN"),
             ("sing-box", "sing-box TUN"),
             ("singbox", "sing-box TUN"),
@@ -82,42 +93,131 @@ namespace NexDesk.Mesh.Core
 
         public static bool IsFakeIp(IPAddress address)
         {
-            if (address.AddressFamily != AddressFamily.InterNetwork)
-            {
-                return false;
-            }
+            if (address.AddressFamily != AddressFamily.InterNetwork) return false;
             byte[] bytes = address.GetAddressBytes();
             return bytes[0] == 198 && (bytes[1] == 18 || bytes[1] == 19);
         }
 
-        public static async Task<List<CheckResult>> RunAsync(MeshSettings settings, EasyTierBinaries? binaries, NodeSnapshot? node, CancellationToken cancellationToken)
+        public static string? FindClashVergeScript()
+        {
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string[] candidates =
+            {
+                Path.Combine(appData, "io.github.clash-verge-rev.clash-verge-rev", "profiles", "Script.js"),
+                Path.Combine(appData, "clash-verge", "profiles", "Script.js"),
+            };
+            return candidates.FirstOrDefault(File.Exists);
+        }
+
+        public static bool IsClashVergeEasyTierDirect(string? scriptPath)
+        {
+            if (string.IsNullOrEmpty(scriptPath) || !File.Exists(scriptPath)) return false;
+            try
+            {
+                string content = File.ReadAllText(scriptPath, Encoding.UTF8);
+                return content.Contains("easytier-core.exe", StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static (bool Ok, string Message) PatchClashVergeScript()
+        {
+            string? scriptPath = FindClashVergeScript();
+            if (scriptPath == null)
+            {
+                return (false, "未找到 Clash Verge 扩展脚本，请点击「复制规则」手动添加到代理规则顶部");
+            }
+            string content = File.ReadAllText(scriptPath, Encoding.UTF8);
+            if (content.Contains("easytier-core.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                return (true, "Clash Verge 脚本已包含 easytier-core.exe 直连规则");
+            }
+
+            string backup = $"{scriptPath}.bak-nexdesk-{DateTime.Now:yyyyMMddHHmmss}";
+            File.Copy(scriptPath, backup, overwrite: false);
+
+            const string injection = "  rules.push('PROCESS-NAME,easytier-core.exe,DIRECT');\r\n" +
+                                     "  rules.push('IP-CIDR,10.144.144.0/24,DIRECT,no-resolve');\r\n";
+
+            string updated;
+            int anchor = content.IndexOf("rules.push('GEOSITE,cn,DIRECT');", StringComparison.Ordinal);
+            if (anchor < 0) anchor = content.IndexOf("rules.push('NETWORK,UDP,REJECT');", StringComparison.Ordinal);
+            if (anchor < 0) anchor = content.IndexOf("config.rules = rules;", StringComparison.Ordinal);
+            if (anchor >= 0)
+            {
+                updated = content.Insert(anchor, injection);
+            }
+            else
+            {
+                return (false, "未识别到规则写入位置，请复制规则手动添加");
+            }
+
+            File.WriteAllText(scriptPath, updated, new UTF8Encoding(false));
+            return (true, $"已写入 Clash Verge 脚本并备份，请在 Clash Verge 中重新加载配置生效");
+        }
+
+        public static bool IsKnownConflictingVpnAdapter(string adapterName)
+        {
+            if (string.IsNullOrWhiteSpace(adapterName)) return false;
+            if (string.Equals(adapterName, EasyTierEngine.DeviceName, StringComparison.OrdinalIgnoreCase)) return false;
+            string lower = adapterName.ToLowerInvariant();
+            return ConflictingAdapters.Any(item => !item.Label.Contains("TUN") && lower.Contains(item.Needle));
+        }
+
+        public static Task<(bool Ok, string Message)> SetAdapterEnabledAsync(string adapterName, bool enabled)
+        {
+            return Task.Run(() =>
+            {
+                if (!IsKnownConflictingVpnAdapter(adapterName))
+                {
+                    return (false, $"仅允许切换已知虚拟局域网网卡，已拒绝操作：{adapterName}");
+                }
+                string escaped = adapterName.Replace("'", "''");
+                string cmd = enabled ? "Enable-NetAdapter" : "Disable-NetAdapter";
+                string output = GameNetTuner.RunPowerShell(
+                    $"$ErrorActionPreference='Stop'; {cmd} -Name '{escaped}' -Confirm:$false; 'OK'",
+                    15000);
+                return output.Contains("OK")
+                    ? (true, enabled ? $"已重新启用网卡 {adapterName}" : $"已禁用冲突网卡 {adapterName}")
+                    : (false, $"切换网卡失败：{output.Trim()}");
+            });
+        }
+
+        public static async Task<List<CheckResult>> RunAsync(
+            MeshSettings settings,
+            EasyTierBinaries? binaries,
+            NodeSnapshot? node,
+            CancellationToken cancellationToken)
         {
             var results = new List<CheckResult>();
 
             results.Add(IsAdministrator()
-                ? new CheckResult("管理员权限", "已提升，可创建虚拟网卡与转发局域网广播", CheckLevel.Ok)
-                : new CheckResult("管理员权限", "未以管理员运行：无法创建虚拟网卡，请右键「以管理员身份运行」", CheckLevel.Fail));
+                ? new CheckResult("管理员权限", "已就绪", CheckLevel.Ok)
+                : new CheckResult("管理员权限", "请以管理员身份启动", CheckLevel.Fail));
 
             if (binaries == null)
             {
-                results.Add(new CheckResult("EasyTier 引擎", "未找到，点击「下载/修复引擎」自动获取", CheckLevel.Fail));
+                results.Add(new CheckResult("EasyTier 引擎", "未安装", CheckLevel.Fail, "download_engine", "下载引擎"));
             }
             else
             {
                 string version = await EasyTierLocator.ReadVersionAsync(binaries).ConfigureAwait(false);
                 results.Add(new CheckResult("EasyTier 引擎", $"{version} · {binaries.Directory}", CheckLevel.Ok));
                 results.Add(binaries.HasWintun
-                    ? new CheckResult("WinTun 驱动", "wintun.dll 就绪", CheckLevel.Ok)
-                    : new CheckResult("WinTun 驱动", "缺少 wintun.dll，虚拟网卡无法创建，请修复引擎", CheckLevel.Fail));
+                    ? new CheckResult("WinTun 驱动", "已就绪", CheckLevel.Ok)
+                    : new CheckResult("WinTun 驱动", "缺少 wintun.dll", CheckLevel.Fail, "download_engine", "修复引擎"));
                 results.Add(binaries.HasWinDivert
-                    ? new CheckResult("广播转发组件", "WinDivert 就绪，可转发游戏局域网房间广播", CheckLevel.Ok)
-                    : new CheckResult("广播转发组件", "缺少 WinDivert64.sys，局域网房间可能搜不到", CheckLevel.Warn));
+                    ? new CheckResult("广播转发组件", "WinDivert 已就绪", CheckLevel.Ok)
+                    : new CheckResult("广播转发组件", "缺少 WinDivert64.sys", CheckLevel.Warn, "download_engine", "修复引擎"));
             }
 
             var nic = GameNetTuner.FindAdapter();
             if (nic == null)
             {
-                results.Add(new CheckResult("虚拟网卡", "未创建（加入房间后自动创建 NexDeskMesh 网卡）", CheckLevel.Info));
+                results.Add(new CheckResult("虚拟网卡", "未建房（入房时自动创建）", CheckLevel.Info));
             }
             else
             {
@@ -129,24 +229,23 @@ namespace NexDesk.Mesh.Core
                     nic.OperationalStatus == OperationalStatus.Up ? CheckLevel.Ok : CheckLevel.Warn));
                 if (metric is > 5)
                 {
-                    results.Add(new CheckResult("网卡优先级", "虚拟网卡跃点数偏高，游戏广播可能从物理网卡发出，建议点击「立即优化网络」", CheckLevel.Warn));
+                    results.Add(new CheckResult("网卡优先级", $"当前跃点 {metric}，建议设为 1", CheckLevel.Warn, "tune_network", "一键优化"));
                 }
                 bool ruleExists = await Task.Run(GameNetTuner.FirewallRuleExists, cancellationToken).ConfigureAwait(false);
                 results.Add(ruleExists
-                    ? new CheckResult("防火墙", "已放行虚拟局域网入站（游戏/Ping/文件共享）", CheckLevel.Ok)
-                    : new CheckResult("防火墙", "未添加放行规则，对方可能无法加入你开的房间", CheckLevel.Warn));
+                    ? new CheckResult("防火墙", "已放行 NexDeskMesh 入站", CheckLevel.Ok)
+                    : new CheckResult("防火墙", "未添加入站放行规则", CheckLevel.Warn, "tune_network", "一键放行"));
             }
 
+            var ipv6 = GlobalIpv6Addresses();
             if (node != null)
             {
-                results.Add(new CheckResult("本机 NAT 类型", NatTypes.Describe(node.UdpNatType) +
-                    (NatTypes.IsHard(node.UdpNatType) ? " · 打洞困难，可能走中继，建议开启 IPv6 或路由器 UPnP" : string.Empty),
+                results.Add(new CheckResult("本机 NAT", NatTypes.Describe(node.UdpNatType),
                     NatTypes.IsHard(node.UdpNatType) ? CheckLevel.Warn : CheckLevel.Ok));
-                if (node.PublicIps.Count > 0)
-                {
-                    bool hasV6 = node.PublicIps.Any(ip => ip.Contains(':'));
-                    results.Add(new CheckResult("公网地址", string.Join("  ", node.PublicIps) + (hasV6 ? " · 有公网 IPv6，直连成功率高" : string.Empty), CheckLevel.Info));
-                }
+            }
+            if (ipv6.Count > 0)
+            {
+                results.Add(new CheckResult("公网 IPv6", $"{ipv6[0]}（支持免中继直连）", CheckLevel.Ok));
             }
 
             foreach (var item in DetectConflicts())
@@ -160,7 +259,9 @@ namespace NexDesk.Mesh.Core
             }
             if (settings.RelayPeers.Count == 0)
             {
-                results.Add(new CheckResult("中继服务器", "未配置任何中继：双方需能直连，或在「加速设置」中添加自建中继", CheckLevel.Warn));
+                results.Add(ipv6.Count > 0
+                    ? new CheckResult("中继服务器", "纯直连模式（已检测到公网 IPv6，邀请码自动携带直连地址）", CheckLevel.Ok)
+                    : new CheckResult("中继服务器", "未配置中继；如双方均无公网 IPv6，可在「加速与中继」填入自建中继", CheckLevel.Info));
             }
             return results;
         }
@@ -177,6 +278,9 @@ namespace NexDesk.Mesh.Core
                 yield break;
             }
             var seen = new HashSet<string>();
+            string? clashScript = FindClashVergeScript();
+            bool clashPatched = IsClashVergeEasyTierDirect(clashScript);
+
             foreach (var nic in nics.Where(item => item.OperationalStatus == OperationalStatus.Up))
             {
                 if (string.Equals(nic.Name, EasyTierEngine.DeviceName, StringComparison.OrdinalIgnoreCase))
@@ -189,12 +293,47 @@ namespace NexDesk.Mesh.Core
                     if (haystack.Contains(needle) && seen.Add(label))
                     {
                         bool proxy = label.Contains("TUN");
-                        yield return new CheckResult(
-                            proxy ? "代理 TUN 冲突" : "其他虚拟局域网",
-                            proxy
-                                ? $"检测到 {label}（{nic.Name}）。请在代理规则中加入 PROCESS-NAME,easytier-core.exe,DIRECT 并让 10.144.144.0/24 直连，否则会绕代理、延迟暴涨"
-                                : $"检测到 {label}（{nic.Name}）。多张虚拟网卡会抢游戏广播，NexDesk 会把自身网卡优先级设为最高；联机不顺时可暂时禁用它",
-                            CheckLevel.Warn);
+                        if (proxy)
+                        {
+                            if (clashPatched)
+                            {
+                                yield return new CheckResult(
+                                    "代理 TUN",
+                                    $"{label} 已配置 easytier-core.exe 直连",
+                                    CheckLevel.Ok);
+                            }
+                            else if (clashScript != null)
+                            {
+                                yield return new CheckResult(
+                                    "代理 TUN",
+                                    $"检测到 {label}（{nic.Name}），未放行 easytier-core.exe 进程",
+                                    CheckLevel.Warn,
+                                    FixId: "patch_clash_verge",
+                                    FixLabel: "写入 Clash 直连规则",
+                                    FixPayload: ClashRulesSnippet,
+                                    Guide: "写入后在 Clash Verge 点击刷新/重载配置生效");
+                            }
+                            else
+                            {
+                                yield return new CheckResult(
+                                    "代理 TUN",
+                                    $"检测到 {label}（{nic.Name}），建议直连 easytier-core.exe 与 10.144.144.0/24",
+                                    CheckLevel.Warn,
+                                    FixId: "copy_clash_rules",
+                                    FixLabel: "复制直连规则",
+                                    FixPayload: ClashRulesSnippet);
+                            }
+                        }
+                        else
+                        {
+                            yield return new CheckResult(
+                                "其他虚拟网卡",
+                                $"{label}（{nic.Name}）处于启用状态；仅当游戏搜不到房间时需禁用",
+                                CheckLevel.Info,
+                                FixId: IsKnownConflictingVpnAdapter(nic.Name) ? "disable_adapter" : "open_ncpa",
+                                FixLabel: IsKnownConflictingVpnAdapter(nic.Name) ? "暂时禁用" : "打开网络面板",
+                                FixPayload: nic.Name);
+                        }
                         break;
                     }
                 }
@@ -205,7 +344,7 @@ namespace NexDesk.Mesh.Core
         {
             if (!Uri.TryCreate(relay, UriKind.Absolute, out var uri) || string.IsNullOrEmpty(uri.Host))
             {
-                return new CheckResult("中继 " + relay, "地址格式无效，应形如 tcp://example.com:11010", CheckLevel.Fail);
+                return new CheckResult("中继 " + relay, "地址格式无效", CheckLevel.Fail, "clean_dead_relays", "移除失效中继", relay);
             }
             string title = "中继 " + uri.Host + ":" + uri.Port;
             IPAddress[] addresses;
@@ -217,23 +356,23 @@ namespace NexDesk.Mesh.Core
                     ? new[] { literal }
                     : await Dns.GetHostAddressesAsync(uri.Host, dnsCts.Token).ConfigureAwait(false);
             }
-            catch (Exception error)
+            catch
             {
-                return new CheckResult(title, "域名解析失败：" + error.Message, CheckLevel.Fail);
+                return new CheckResult(title, "域名已失效或无法解析", CheckLevel.Fail, "clean_dead_relays", "移除失效中继", relay);
             }
             if (addresses.Length == 0)
             {
-                return new CheckResult(title, "域名无解析结果", CheckLevel.Fail);
+                return new CheckResult(title, "域名无解析记录", CheckLevel.Fail, "clean_dead_relays", "移除失效中继", relay);
             }
             if (addresses.All(IsFakeIp))
             {
-                return new CheckResult(title, $"解析到 {addresses[0]}（代理 Fake-IP），流量会被代理接管，请为 easytier-core.exe 配置直连规则", CheckLevel.Warn);
+                return new CheckResult(title, $"解析到代理 Fake-IP ({addresses[0]})", CheckLevel.Warn, "copy_clash_rules", "复制直连规则", ClashRulesSnippet);
             }
             if (!string.Equals(uri.Scheme, "tcp", StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(uri.Scheme, "ws", StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(uri.Scheme, "wss", StringComparison.OrdinalIgnoreCase))
             {
-                return new CheckResult(title, $"已解析 {addresses[0]}（{uri.Scheme.ToUpperInvariant()} 协议不做连通测试）", CheckLevel.Info);
+                return new CheckResult(title, $"已解析 {addresses[0]}", CheckLevel.Info);
             }
             var watch = System.Diagnostics.Stopwatch.StartNew();
             try
@@ -242,15 +381,14 @@ namespace NexDesk.Mesh.Core
                 using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 connectCts.CancelAfter(TimeSpan.FromSeconds(4));
                 await client.ConnectAsync(addresses[0], uri.Port, connectCts.Token).ConfigureAwait(false);
-                return new CheckResult(title, $"可达 · {addresses[0]} · 握手 {watch.ElapsedMilliseconds} ms", CheckLevel.Ok);
+                return new CheckResult(title, $"可达 · {addresses[0]} · {watch.ElapsedMilliseconds} ms", CheckLevel.Ok);
             }
-            catch (Exception error)
+            catch
             {
-                return new CheckResult(title, $"无法连接 {addresses[0]}:{uri.Port}（{error.Message}）", CheckLevel.Fail);
+                return new CheckResult(title, $"连接超时或拒绝 ({addresses[0]}:{uri.Port})", CheckLevel.Fail, "clean_dead_relays", "移除失效中继", relay);
             }
         }
 
-        /// <summary>Global IPv6 addresses of this machine (for embedding direct peers into invites).</summary>
         public static List<IPAddress> GlobalIpv6Addresses()
         {
             var list = new List<(IPAddress Address, int Rank)>();
@@ -278,14 +416,8 @@ namespace NexDesk.Mesh.Core
                             continue;
                         }
                         byte first = address.GetAddressBytes()[0];
-                        if ((first & 0xE0) != 0x20)
-                        {
-                            continue; // Only 2000::/3 global unicast.
-                        }
-                        if (unicast.DuplicateAddressDetectionState != DuplicateAddressDetectionState.Preferred)
-                        {
-                            continue;
-                        }
+                        if ((first & 0xE0) != 0x20) continue;
+                        if (unicast.DuplicateAddressDetectionState != DuplicateAddressDetectionState.Preferred) continue;
                         list.Add((address, unicast.SuffixOrigin == SuffixOrigin.Random ? 1 : 0));
                     }
                 }
@@ -294,7 +426,6 @@ namespace NexDesk.Mesh.Core
             {
                 // Ignore enumeration failures.
             }
-            // Prefer stable (non-temporary) addresses: temporary privacy addresses rotate daily.
             return list.OrderBy(item => item.Rank).Select(item => item.Address).Distinct().Take(2).ToList();
         }
     }

@@ -194,6 +194,9 @@ internal sealed class MeshApiServer : IAsyncDisposable
                     checks = await NetDiagnostics.RunAsync(_settings, EasyTierLocator.Find(), _snapshot.Node, cancellationToken)
                         .ConfigureAwait(false),
                 };
+            case "POST /diagnostics/fix":
+                return await RunDiagnosticFixAsync(ReadString(body, "fixId"), ReadString(body, "payload"), cancellationToken)
+                    .ConfigureAwait(false);
             case "POST /tune":
                 return new { ok = true, message = await TuneAsync(true, true, _binaries?.CorePath, cancellationToken).ConfigureAwait(false) };
             case "POST /firewall/remove":
@@ -265,6 +268,117 @@ internal sealed class MeshApiServer : IAsyncDisposable
                 default:
                     throw new ApiError(404, "未找到联机接口。");
             }
+        }
+        finally { _stateGate.Release(); }
+    }
+
+    private async Task<object> RunDiagnosticFixAsync(string fixId, string payload, CancellationToken cancellationToken)
+    {
+        switch (fixId)
+        {
+            case "clean_dead_relays":
+            {
+                string message = await CleanDeadRelaysAsync(payload, cancellationToken).ConfigureAwait(false);
+                return new { ok = true, message, settings = PublicSettings(_settings) };
+            }
+            case "patch_clash_verge":
+            {
+                var (ok, message) = NetDiagnostics.PatchClashVergeScript();
+                return new { ok, message };
+            }
+            case "disable_adapter":
+            {
+                var (ok, message) = await NetDiagnostics.SetAdapterEnabledAsync(payload, false).ConfigureAwait(false);
+                return new { ok, message };
+            }
+            case "enable_adapter":
+            {
+                var (ok, message) = await NetDiagnostics.SetAdapterEnabledAsync(payload, true).ConfigureAwait(false);
+                return new { ok, message };
+            }
+            case "open_ncpa":
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ncpa.cpl") { UseShellExecute = true });
+                return new { ok = true, message = "已打开网络连接面板" };
+            }
+            case "tune_network":
+            {
+                string message = await TuneAsync(true, true, _binaries?.CorePath, cancellationToken).ConfigureAwait(false);
+                return new { ok = true, message };
+            }
+            case "download_engine":
+            {
+                await _stateGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    if (State is EngineState.Starting or EngineState.Running)
+                        return new { ok = false, message = "请先断开当前房间再修复引擎" };
+                    if (_download is not { IsCompleted: false })
+                    {
+                        _downloadProgress = "正在下载 EasyTier…";
+                        _download = Task.Run(() => DownloadAsync(cancellationToken));
+                    }
+                    return new { ok = true, message = "已开始下载 EasyTier 引擎" };
+                }
+                finally { _stateGate.Release(); }
+            }
+            case "fix_all":
+            {
+                var actions = new List<string>();
+                string relayMsg = await CleanDeadRelaysAsync("", cancellationToken).ConfigureAwait(false);
+                if (!relayMsg.Contains("无需")) actions.Add(relayMsg);
+
+                if (NetDiagnostics.FindClashVergeScript() is string script && !NetDiagnostics.IsClashVergeEasyTierDirect(script))
+                {
+                    var (ok, msg) = NetDiagnostics.PatchClashVergeScript();
+                    actions.Add(ok ? "已写入 Clash Verge 直连规则（请重载 Clash 配置）" : msg);
+                }
+
+                if (GameNetTuner.FindAdapter() != null)
+                {
+                    string tuneMsg = await TuneAsync(true, true, _binaries?.CorePath, cancellationToken).ConfigureAwait(false);
+                    actions.Add(tuneMsg);
+                }
+
+                var checks = await NetDiagnostics.RunAsync(_settings, EasyTierLocator.Find(), _snapshot.Node, cancellationToken)
+                    .ConfigureAwait(false);
+                string summary = actions.Count > 0 ? string.Join("；", actions) : "所有可自动修复项均已就绪";
+                return new { ok = true, message = summary, checks, settings = PublicSettings(_settings) };
+            }
+            default:
+                throw new ApiError(400, $"未知修复操作：{fixId}");
+        }
+    }
+
+    private async Task<string> CleanDeadRelaysAsync(string targetRelay, CancellationToken cancellationToken)
+    {
+        await _stateGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var next = CopySettings();
+            if (next.RelayPeers.Count == 0) return "当前无中继配置，无需清理";
+
+            var removed = new List<string>();
+            if (!string.IsNullOrWhiteSpace(targetRelay))
+            {
+                if (next.RelayPeers.RemoveAll(r => string.Equals(r, targetRelay, StringComparison.OrdinalIgnoreCase)) > 0)
+                    removed.Add(targetRelay);
+            }
+            else
+            {
+                var kept = new List<string>();
+                foreach (string relay in next.RelayPeers)
+                {
+                    var probe = await NetDiagnostics.ProbeRelayAsync(relay, cancellationToken).ConfigureAwait(false);
+                    if (probe.Level == CheckLevel.Fail) removed.Add(relay);
+                    else kept.Add(relay);
+                }
+                next.RelayPeers = kept;
+            }
+
+            if (removed.Count == 0) return "未发现失效中继，无需清理";
+            SaveSettings(next);
+            return $"已移除 {removed.Count} 个失效中继";
         }
         finally { _stateGate.Release(); }
     }
