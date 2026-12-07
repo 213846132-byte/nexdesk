@@ -1,20 +1,33 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
+import { promisify } from 'node:util';
 
 import {
   formatHostForUrl,
+  type ArtemisConnectProfile,
   type DisplayInfo,
   type NetworkEndpoint,
+  type StreamBootstrapAction,
+  type StreamBootstrapParams,
+  type StreamBootstrapResult,
   type StreamCapabilities,
   type StreamPrepareParams,
   type StreamPrepareResult,
+  type StreamStatusReport,
 } from '@nexdesk/protocol';
+
+import { probeNetworkEndpoints } from './network.js';
 
 export const APOLLO_STREAM_PORT = 47989;
 export const APOLLO_WEB_PORT = 47990;
 const APOLLO_WEB_URL = `https://127.0.0.1:${APOLLO_WEB_PORT}`;
+const SETUP_SCRIPT = 'scripts/setup-streaming.ps1';
+const SETUP_CHECK = `powershell -NoProfile -File "${SETUP_SCRIPT}" -CheckOnly`;
+const SETUP_FIREWALL = `powershell -NoProfile -File "${SETUP_SCRIPT}" -ConfigureFirewall`;
+const execFileAsync = promisify(execFile);
 
 function existingFile(paths: Array<string | undefined>): string | undefined {
   for (const candidate of paths) {
@@ -79,6 +92,37 @@ export function findMoonlightExecutable(): string | undefined {
   ]);
 }
 
+export function findEasyTierExecutable(): string | undefined {
+  const core = process.platform === 'win32' ? 'easytier-core.exe' : 'easytier-core';
+  return existingFile([
+    process.env['NEXDESK_EASYTIER_PATH'],
+    programFiles('EasyTier', core),
+    programFilesX86('EasyTier', core),
+    localAppData('Programs', 'EasyTier', core),
+    ...(process.env['PATH'] ?? '').split(path.delimiter)
+      .filter(Boolean)
+      .map((directory) => path.join(directory.replace(/^"|"$/g, ''), core)),
+  ]);
+}
+
+async function isEasyTierRunning(): Promise<boolean> {
+  if (probeNetworkEndpoints(-1, APOLLO_STREAM_PORT).hasEasyTier) {
+    return true;
+  }
+  if (process.platform !== 'win32') {
+    return false;
+  }
+  try {
+    const { stdout } = await execFileAsync(
+      'tasklist.exe', ['/FI', 'IMAGENAME eq easytier-core.exe', '/FO', 'CSV', '/NH'],
+      { windowsHide: true, timeout: 1_500 },
+    );
+    return /^"easytier-core\.exe",/im.test(stdout);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Probe a local TCP listener. Apollo may bind IPv4, IPv6, or both, so both
  * loopback families are checked in parallel.
@@ -125,9 +169,10 @@ export async function detectStreamingCapabilities(
   const sunshinePath = findSunshineExecutable();
   const moonlightPath = findMoonlightExecutable();
 
-  const [streamPortOpen, webPortOpen] = await Promise.all([
+  const [streamPortOpen, webPortOpen, easyTierRunning] = await Promise.all([
     isAnyLoopbackOpen(APOLLO_STREAM_PORT, timeoutMs),
     isAnyLoopbackOpen(APOLLO_WEB_PORT, timeoutMs),
+    isEasyTierRunning(),
   ]);
 
   const running = streamPortOpen || webPortOpen;
@@ -150,6 +195,9 @@ export async function detectStreamingCapabilities(
     maxFps: apolloInstalled ? 144 : sunshineInstalled ? 120 : 60,
     supports444: apolloInstalled,
     supportsHdr: anyHost,
+    easyTierInstalled: easyTierRunning || Boolean(findEasyTierExecutable()),
+    easyTierRunning,
+    privacyScreenActive: false,
     ...(moonlightPath ? { moonlightPath } : {}),
     ...(anyHost ? { apolloWebUrl: APOLLO_WEB_URL } : {}),
   };
@@ -180,17 +228,12 @@ function pickDisplay(displays: DisplayInfo[], preferVirtual: boolean): DisplayIn
   return displays.find((display) => display.primary) ?? displays[0];
 }
 
-function buildMoonlightArgs(
+function buildArtemisProfile(
   params: StreamPrepareParams,
   stream: StreamCapabilities,
-  endpoint: NetworkEndpoint | undefined,
+  endpoint: NetworkEndpoint,
   displays: DisplayInfo[],
-  warnings: string[],
-): string[] {
-  if (!endpoint) {
-    return [];
-  }
-
+): ArtemisConnectProfile {
   const display = pickDisplay(displays, params.useVirtualDisplay === true);
   const baseWidth = display?.width ?? 1920;
   const baseHeight = display?.height ?? 1080;
@@ -208,19 +251,55 @@ function buildMoonlightArgs(
 
   const maxFps = stream.maxFps > 0 ? stream.maxFps : 60;
   const fps = Math.round(clamp(params.fps ?? 60, 1, maxFps));
-  const bitrate = Math.round(clamp(params.bitrateKbps ?? 20_000, 500, 500_000));
+  const bitrateKbps = Math.round(clamp(params.bitrateKbps ?? 20_000, 500, 500_000));
+  const profile = {
+    host: endpoint.host,
+    port: endpoint.port,
+    endpointKind: endpoint.kind,
+    width,
+    height,
+    fps,
+    bitrateKbps,
+    chroma444: params.chroma444 === true && stream.supports444,
+    hdr: params.hdr === true,
+    useVirtualDisplay: params.useVirtualDisplay === true &&
+      (stream.virtualDisplayAvailable || displays.some((item) => item.isVirtual)),
+    appName: 'Desktop',
+  };
+  const query = new URLSearchParams({
+    host: profile.host,
+    port: String(profile.port),
+    width: String(width),
+    height: String(height),
+    fps: String(fps),
+    bitrateKbps: String(bitrateKbps),
+    chroma444: String(profile.chroma444),
+    hdr: String(profile.hdr),
+    useVirtualDisplay: String(profile.useVirtualDisplay),
+    appName: profile.appName,
+  });
+  return { ...profile, deepLink: `artemis://connect?${query}` };
+}
+
+function buildMoonlightArgs(
+  params: StreamPrepareParams,
+  stream: StreamCapabilities,
+  profile: ArtemisConnectProfile,
+  displays: DisplayInfo[],
+  warnings: string[],
+): string[] {
   const codec = stream.codecs.includes('hevc') ? 'hevc' : (stream.codecs[0] ?? 'h264');
 
   const args = [
     'stream',
-    endpoint.host,
-    'Desktop',
+    profile.host,
+    profile.appName,
     '--resolution',
-    `${width}x${height}`,
+    `${profile.width}x${profile.height}`,
     '--fps',
-    String(fps),
+    String(profile.fps),
     '--bitrate',
-    String(bitrate),
+    String(profile.bitrateKbps),
     '--codec',
     codec,
   ];
@@ -233,7 +312,7 @@ function buildMoonlightArgs(
   }
 
   if (params.chroma444) {
-    if (stream.supports444) {
+    if (profile.chroma444) {
       args.push('--chroma', '444');
     } else {
       warnings.push('当前串流宿主不支持 4:4:4 色度，已跳过 --chroma 444');
@@ -241,11 +320,11 @@ function buildMoonlightArgs(
   }
 
   if (params.useVirtualDisplay && !displays.some((item) => item.isVirtual)) {
-    warnings.push('未检测到虚拟屏，将回退到物理主屏');
+    warnings.push('当前未检测到活动虚拟屏，请检查 Apollo 的虚拟屏配置');
   }
 
   if (params.privacyScreen) {
-    warnings.push('隐私屏（物理屏黑屏）需在 Apollo 宿主设置中启用，Moonlight 参数无法直接控制');
+    warnings.push('准备串流不会改变屏幕状态，可通过 stream.privacy 单独发出熄屏请求');
   }
 
   return args;
@@ -275,8 +354,7 @@ export async function prepareStream(
 
   const recommended = candidates[0];
   const controlEndpoint = endpoints
-    .filter((endpoint) => Boolean(endpoint.host))
-    .slice()
+    .filter((endpoint) => Boolean(endpoint.host) && endpoint.port > 0)
     .sort((a, b) => b.priority - a.priority || a.host.localeCompare(b.host))[0];
 
   const warnings: string[] = [];
@@ -284,7 +362,10 @@ export async function prepareStream(
     warnings.push('未检测到 Moonlight-QT，可安装后使用以下参数直接拉起');
   }
 
-  const moonlightArgs = buildMoonlightArgs(params, stream, recommended, displays, warnings);
+  const artemisProfile = recommended && buildArtemisProfile(params, stream, recommended, displays);
+  const moonlightArgs = artemisProfile
+    ? buildMoonlightArgs(params, stream, artemisProfile, displays, warnings)
+    : [];
 
   let ready = stream.apolloRunning;
   if (!stream.apolloInstalled) {
@@ -309,6 +390,7 @@ export async function prepareStream(
     ...(recommended ? { recommendedEndpoint: recommended } : {}),
     candidates,
     moonlightArgs,
+    ...(artemisProfile ? { artemisProfile } : {}),
     ...(controlEndpoint
       ? {
           directControlUrl: `ws://${formatHostForUrl(controlEndpoint.host)}:${controlEndpoint.port}`,
@@ -316,6 +398,199 @@ export async function prepareStream(
       : {}),
   };
 }
+
+type StreamInventory = Pick<StreamStatusReport, 'stream' | 'endpoints' | 'displays'>;
+
+interface FirewallRule {
+  name: string;
+  protocol: 'TCP' | 'UDP';
+  ports: string;
+}
+
+export type StreamFirewallCheck = (directPort: number, configure: boolean) => Promise<boolean>;
+
+function firewallRules(directPort: number): FirewallRule[] {
+  const rules: FirewallRule[] = [
+    { name: 'NexDesk Apollo TCP 47984-47990', protocol: 'TCP', ports: '47984-47990' },
+    { name: 'NexDesk Apollo UDP 47998-48010', protocol: 'UDP', ports: '47998-48010' },
+  ];
+  if (Number.isInteger(directPort) && directPort > 0 && directPort <= 65_535) {
+    rules.push({ name: `NexDesk Agent TCP ${directPort}`, protocol: 'TCP', ports: String(directPort) });
+  }
+  return rules;
+}
+
+function runPowerShell(command: string): Promise<{ stdout: string; stderr: string }> {
+  return execFileAsync(
+    'powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
+    { windowsHide: true, timeout: 5_000 },
+  );
+}
+
+async function checkStreamingFirewall(directPort: number, configure: boolean): Promise<boolean> {
+  if (process.platform !== 'win32') {
+    throw new Error('自动检查和配置防火墙仅支持 Windows');
+  }
+  const rules = firewallRules(directPort)
+    .map(({ name, protocol, ports }) => `@{ Name = '${name}'; Protocol = '${protocol}'; Port = '${ports}' }`)
+    .join(', ');
+  const { stdout } = await runPowerShell(`
+    $ErrorActionPreference = 'Stop'
+    $configure = ${configure ? '$true' : '$false'}
+    if ($configure) {
+      $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+      if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        Write-Output 'ADMIN_REQUIRED'
+        exit
+      }
+    }
+    $ready = $true
+    $rules = @(${rules})
+    $active = Get-NetFirewallRule -PolicyStore ActiveStore
+    foreach ($spec in $rules) {
+      $named = @($active | Where-Object DisplayName -eq $spec.Name)
+      $matching = $named | Where-Object {
+        $rule = $_
+        $filter = $rule | Get-NetFirewallPortFilter
+        $rule.Enabled -eq 'True' -and $rule.Direction -eq 'Inbound' -and $rule.Action -eq 'Allow' -and
+          ($rule.Profile -eq 'Any' -or ($rule.Profile.ToString() -split ',\\s*') -contains 'Private') -and
+          $filter.Protocol -eq $spec.Protocol -and $filter.LocalPort -contains $spec.Port
+      }
+      if (-not $matching) {
+        if ($configure -and $named.Count -eq 0) {
+          New-NetFirewallRule -Name $spec.Name -DisplayName $spec.Name -Direction Inbound -Action Allow -Enabled True -Protocol $spec.Protocol -LocalPort $spec.Port -Profile Private | Out-Null
+        } else {
+          $ready = $false
+        }
+      }
+    }
+    Write-Output $ready
+  `);
+  if (stdout.trim() === 'ADMIN_REQUIRED') {
+    throw new Error('配置防火墙需要管理员权限，请用管理员身份运行 Agent 或配置脚本');
+  }
+  return stdout.trim() === 'True';
+}
+
+export async function getStreamStatus(
+  inventory: StreamInventory,
+  directPort: number,
+  firewall: StreamFirewallCheck = checkStreamingFirewall,
+): Promise<StreamStatusReport> {
+  const { stream, endpoints } = inventory;
+  const recommendations: string[] = [];
+  if (!stream.apolloRunning) {
+    recommendations.push(stream.apolloInstalled ? '启动 Apollo 串流宿主' : '安装并启动 Apollo 串流宿主');
+  }
+  if (!stream.virtualDisplayAvailable) {
+    recommendations.push('在 Apollo 中启用虚拟显示器');
+  }
+  if (!endpoints.length) {
+    recommendations.push('检查 IPv6、局域网或 EasyTier 网络连接');
+  }
+  const firewallReady = await firewall(directPort, false).catch(() => false);
+  if (!firewallReady) {
+    recommendations.push(`未确认 Windows 专用网络入站规则，可运行 ${SETUP_CHECK} 检查`);
+  }
+  return { ...inventory, firewallReady, recommendations };
+}
+
+export async function bootstrapStream(
+  params: StreamBootstrapParams,
+  inventory: StreamInventory,
+  directPort: number,
+  firewall: StreamFirewallCheck = checkStreamingFirewall,
+): Promise<StreamBootstrapResult> {
+  const { stream } = inventory;
+  const dryRun = params.dryRun !== false;
+  const configure = !dryRun && params.configureFirewall === true;
+  const actions: StreamBootstrapAction[] = [
+    {
+      id: 'apollo', title: 'Apollo',
+      status: stream.apolloRunning ? 'ok' : 'missing',
+      detail: stream.apolloRunning ? '串流端口已监听' : stream.apolloInstalled ? '已安装，等待启动' : '未检测到 Apollo',
+      commandHint: SETUP_CHECK,
+    },
+    {
+      id: 'moonlight', title: 'Moonlight-QT',
+      status: stream.moonlightPath ? 'ok' : 'missing',
+      detail: stream.moonlightPath ?? '未检测到 Moonlight-QT，可在主控端安装',
+      commandHint: SETUP_CHECK,
+    },
+    {
+      id: 'easytier', title: 'EasyTier',
+      status: stream.easyTierRunning ? 'ok' : 'missing',
+      detail: stream.easyTierRunning ? '已运行' : stream.easyTierInstalled ? '已安装，等待启动' : '未检测到 EasyTier',
+      commandHint: SETUP_CHECK,
+    },
+    {
+      id: 'virtual-display', title: 'Apollo 虚拟屏',
+      status: stream.virtualDisplayAvailable ? 'ok' : 'missing',
+      detail: inventory.displays.some((display) => display.isVirtual)
+        ? '已检测到活动虚拟屏'
+        : stream.virtualDisplayAvailable
+          ? 'Apollo 支持虚拟显示，可在串流时创建'
+          : params.ensureVirtualDisplay
+            ? '请在 Apollo 设置中启用虚拟屏，并在发起串流后重新检查'
+            : '未检测到虚拟显示能力',
+    },
+  ];
+  const firewallAction: StreamBootstrapAction = {
+    id: 'firewall',
+    title: 'Windows 专用网络防火墙',
+    status: 'missing',
+    detail: '未确认所需的入站规则',
+    commandHint: configure ? SETUP_FIREWALL : SETUP_CHECK,
+  };
+  try {
+    const ready = await firewall(directPort, false).catch((error: unknown) => {
+      if (configure) {
+        return false;
+      }
+      throw error;
+    });
+    if (ready) {
+      firewallAction.status = 'ok';
+      firewallAction.detail = '已检测到 NexDesk 和 Apollo 所需的入站规则';
+    } else if (configure) {
+      const applied = await firewall(directPort, true);
+      firewallAction.status = applied ? 'applied' : 'error';
+      firewallAction.detail = applied ? '所需入站规则已就绪' : '存在同名规则冲突，请检查 Windows 防火墙';
+    }
+  } catch (error) {
+    firewallAction.status = configure ? 'error' : 'skipped';
+    firewallAction.detail = error instanceof Error ? error.message : String(error);
+  }
+  actions.push(firewallAction);
+  return { dryRun, actions, setupCommand: configure ? SETUP_FIREWALL : SETUP_CHECK };
+}
+
+export type PrivacyScreenControl = (enabled: boolean) => Promise<{ method: string; message: string }>;
+
+export const setWindowsPrivacyScreen: PrivacyScreenControl = async (enabled) => {
+  if (process.platform !== 'win32') {
+    throw new Error('显示器电源控制仅支持交互式 Windows 桌面');
+  }
+  await runPowerShell(`
+    $ErrorActionPreference = 'Stop'
+    if ([System.Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) {
+      throw 'Display power control requires an interactive Windows session'
+    }
+    Add-Type -Name DisplayPower -Namespace NexDesk -MemberDefinition @'
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+    public static extern bool PostMessage(System.IntPtr hWnd, uint msg, System.IntPtr wParam, System.IntPtr lParam);
+'@
+    if (-not [NexDesk.DisplayPower]::PostMessage([IntPtr]0xffff, 0x0112, [IntPtr]0xf170, [IntPtr](${enabled ? '2' : '-1'}))) {
+      throw (New-Object System.ComponentModel.Win32Exception)
+    }
+  `);
+  return {
+    method: 'windows-monitor-power',
+    message: enabled
+      ? '已请求显示器进入待机。键鼠输入可能唤醒屏幕'
+      : '已请求唤醒显示器',
+  };
+};
 
 export interface PairPinResult {
   paired: boolean;

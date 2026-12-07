@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -39,6 +40,12 @@ export interface LocalGatewayOptions {
   port?: number;
   /** 是否在启动时自动连接信令服，默认 true。 */
   autoConnect?: boolean;
+  /** 允许手机等非 loopback 客户端访问。 */
+  mobileAccess?: boolean;
+  /** 非 loopback 访问口令。 */
+  accessPin?: string;
+  /** 静态前端目录；默认尝试同仓库 apps/desktop-ui/dist。 */
+  frontendDist?: string;
   /** 断线重连间隔，默认 5000ms。 */
   reconnectDelayMs?: number;
   /** 内存中保留的最近审计条数，默认 200。 */
@@ -172,7 +179,7 @@ function parseServerUrl(value: unknown): string | undefined {
 function setCors(res: ServerResponse): void {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Requested-With');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Requested-With,X-NexDesk-Pin');
   res.setHeader('Access-Control-Max-Age', '86400');
 }
 
@@ -389,7 +396,10 @@ async function launchMoonlight(prepared: StreamPrepareResult): Promise<Moonlight
  */
 export async function createLocalGateway(options: LocalGatewayOptions = {}): Promise<LocalGateway> {
   let config = loadConfig(options.config);
-  const host = options.host?.trim() || '127.0.0.1';
+  const mobileAccess = options.mobileAccess === true;
+  const host = options.host?.trim() || (mobileAccess ? '0.0.0.0' : '127.0.0.1');
+  const accessPin = options.accessPin?.trim();
+  const frontendDist = path.resolve(options.frontendDist ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../desktop-ui/dist'));
   const requestedPort = options.port ?? DEFAULT_GATEWAY_PORT;
   const reconnectDelayMs = options.reconnectDelayMs ?? 5_000;
   const maxAuditEvents = options.maxAuditEvents ?? DEFAULT_AUDIT_LIMIT;
@@ -428,6 +438,9 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
     grantedScopes: session.grantedScopes,
     connectedAt: session.connectedAt,
     ...(session.directControlUrl ? { directControlUrl: session.directControlUrl } : {}),
+    transport: session.transport,
+    ...(session.directEndpoint ? { directEndpoint: session.directEndpoint } : {}),
+    ...(session.directRttMs !== undefined ? { directRttMs: session.directRttMs } : {}),
   });
 
   let client: NexDeskClient;
@@ -460,6 +473,11 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
     instance.on('sessionClosed', (info) => {
       activeSessions.delete(info.sessionId);
       broadcast({ type: 'session.closed', sessionId: info.sessionId, reason: info.reason });
+      broadcastStatus();
+    });
+    instance.on('transportChanged', (info) => {
+      const session = activeSessions.get(info.sessionId);
+      if (session) broadcast({ type: 'transport', sessionId: info.sessionId, transport: info.transport, ...(info.directEndpoint ? { directEndpoint: info.directEndpoint } : {}), ...(info.directRttMs !== undefined ? { directRttMs: info.directRttMs } : {}) });
       broadcastStatus();
     });
     instance.on('connected', () => {
@@ -548,6 +566,12 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
 
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? `${host}:${requestedPort}`}`);
     const route = `${req.method ?? 'GET'} ${url.pathname}`;
+    const remoteAddress = req.socket.remoteAddress?.replace(/^::ffff:/, '') ?? '';
+    const isLoopback = remoteAddress === '127.0.0.1' || remoteAddress === '::1' || remoteAddress === '';
+    if (!isLoopback && accessPin) {
+      const suppliedPin = req.headers['x-nexdesk-pin'] ?? url.searchParams.get('accessPin');
+      if (suppliedPin !== accessPin) throw new HttpError(401, '手机访问 PIN 不正确', 'ACCESS_DENIED');
+    }
 
     switch (route) {
       case 'GET /health': {
@@ -573,6 +597,32 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
         await ensureConnected();
         const devices = await client.listDevices();
         sendJson(res, 200, { devices });
+        return;
+      }
+
+      case 'GET /api/mobile/connect-info': {
+        const interfaces = os.networkInterfaces();
+        const addresses = Object.values(interfaces).flatMap((items) => items ?? []).filter((item) => !item.internal);
+        const ipv6Hosts = addresses.filter((item) => item.family === 'IPv6' && !item.address.toLowerCase().startsWith('fe80:') && !item.address.toLowerCase().startsWith('fc') && !item.address.toLowerCase().startsWith('fd')).map((item) => item.address);
+        const lanHosts = addresses.filter((item) => item.family === 'IPv4').map((item) => item.address);
+        const gatewayHosts = new Set<string>();
+        for (const address of lanHosts) gatewayHosts.add(address);
+        for (const address of ipv6Hosts) gatewayHosts.add(`[${address}]`);
+        if (host !== '0.0.0.0' && host !== '::') gatewayHosts.add(host.includes(':') && !host.startsWith('[') ? `[${host}]` : host);
+        const gatewayUrls = [...gatewayHosts].map((address) => `http://${address}:${port}`);
+        let devices: Array<{deviceId: string; name: string; online: boolean; ipv6?: string; apolloPort?: number}> = [];
+        if (client.connected) {
+          try { devices = (await client.listDevices()).map((device) => ({ deviceId: device.deviceId, name: device.name, online: device.online, ...(device.endpoints.find((endpoint) => endpoint.kind === 'ipv6')?.host ? { ipv6: device.endpoints.find((endpoint) => endpoint.kind === 'ipv6')?.host } : {}), ...(device.stream.apolloPort ? { apolloPort: device.stream.apolloPort } : {}) })); } catch { /* status snapshot remains useful when discovery is offline */ }
+        }
+        sendJson(res, 200, {
+          serverUrl: config.serverUrl,
+          gatewayUrls,
+          ipv6Hosts,
+          lanHosts,
+          artemisHint: '使用 Artemis/Moonlight 串流；先在 NexDesk 控制台为在线设备运行串流体检或引导。',
+          devices,
+          ...(url.searchParams.get('includeToken') === '1' ? { ownerToken: config.ownerToken } : {}),
+        });
         return;
       }
 
@@ -694,6 +744,43 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
         return;
       }
 
+      case 'POST /api/stream/status':
+      case 'POST /api/stream/bootstrap':
+      case 'POST /api/stream/privacy':
+      case 'POST /api/wol': {
+        await ensureConnected();
+        const body = await readJsonBody(req);
+        const sessionId = requiredString(body.sessionId, 'sessionId');
+        if (route === 'POST /api/stream/status') {
+          const result = await client.rpc(sessionId, 'stream.status', {}, defaultActor);
+          sendJson(res, 200, result);
+          return;
+        }
+        if (route === 'POST /api/stream/bootstrap') {
+          const result = await client.rpc(sessionId, 'stream.bootstrap', {
+            dryRun: optionalBoolean(body.dryRun, 'dryRun'),
+            configureFirewall: optionalBoolean(body.configureFirewall, 'configureFirewall'),
+          }, defaultActor, 120_000);
+          sendJson(res, 200, result);
+          return;
+        }
+        if (route === 'POST /api/stream/privacy') {
+          const enabled = body.enabled;
+          if (typeof enabled !== 'boolean') throw new HttpError(400, '字段 enabled 必须是布尔值');
+          const result = await client.rpc(sessionId, 'stream.privacy', { enabled }, defaultActor);
+          sendJson(res, 200, result);
+          return;
+        }
+        const mac = requiredString(body.mac, 'mac');
+        const result = await client.rpc(sessionId, 'power.wol', {
+          mac,
+          ...(body.broadcast !== undefined ? { broadcast: requiredString(body.broadcast, 'broadcast') } : {}),
+          ...(body.port !== undefined ? { port: optionalNumber(body.port, 'port', { min: 1, max: 65_535, integer: true }) } : {}),
+        }, defaultActor);
+        sendJson(res, 200, result);
+        return;
+      }
+
       case 'GET /api/mcp-config': {
         const mcpScript = fileURLToPath(new URL('./mcp.js', import.meta.url));
         sendJson(res, 200, {
@@ -737,6 +824,28 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
       }
 
       default: {
+        if (req.method === 'GET' && !url.pathname.startsWith('/api/')) {
+          if (!fs.existsSync(frontendDist)) {
+            sendJson(res, 404, { error: { code: 'FRONTEND_NOT_BUILT', message: 'desktop-ui/dist 不存在，请先构建前端。' } });
+            return;
+          }
+          const relative = decodeURIComponent(url.pathname).replace(/^\/+/, '');
+          const candidate = path.resolve(frontendDist, relative || 'index.html');
+          if (candidate !== frontendDist && !candidate.startsWith(`${frontendDist}${path.sep}`)) throw new HttpError(403, '非法静态路径', 'FORBIDDEN');
+          let filePath = candidate;
+          if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) filePath = path.join(frontendDist, 'index.html');
+          if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+            sendJson(res, 404, { error: { code: 'FRONTEND_NOT_BUILT', message: 'desktop-ui/dist 不存在，请先构建前端。' } });
+            return;
+          }
+          const extension = path.extname(filePath).toLowerCase();
+          const contentTypes: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.ico': 'image/x-icon', '.json': 'application/json; charset=utf-8', '.woff': 'font/woff', '.woff2': 'font/woff2' };
+          res.statusCode = 200;
+          res.setHeader('Content-Type', contentTypes[extension] ?? 'application/octet-stream');
+          res.setHeader('Cache-Control', extension === '.html' ? 'no-cache' : 'public, max-age=3600');
+          fs.createReadStream(filePath).pipe(res);
+          return;
+        }
         sendJson(res, 404, {
           error: { code: 'NOT_FOUND', message: `未知接口: ${route}` },
         });

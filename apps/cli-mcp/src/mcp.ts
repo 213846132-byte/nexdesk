@@ -712,6 +712,60 @@ function registerTools(server: McpServer): void {
       return textResult(result);
     }),
   );
+
+  server.registerTool(
+    'nexdesk_stream_status',
+    {
+      title: '查询串流状态',
+      description: '读取远端 Apollo、显示器、网络端点与防火墙状态。',
+      inputSchema: { sessionId: sessionIdSchema },
+    },
+    withToolErrors(async ({ sessionId }) => {
+      const instance = await getClient();
+      return textResult(await instance.rpc(resolveSessionId(sessionId), 'stream.status', {}, AI_ACTOR));
+    }),
+  );
+
+  server.registerTool(
+    'nexdesk_stream_privacy',
+    {
+      title: '设置串流隐私屏幕',
+      description: '开启或关闭远端隐私屏幕。',
+      inputSchema: { enabled: z.boolean(), sessionId: sessionIdSchema },
+    },
+    withToolErrors(async ({ enabled, sessionId }) => {
+      const instance = await getClient();
+      return textResult(await instance.rpc(resolveSessionId(sessionId), 'stream.privacy', { enabled }, AI_ACTOR));
+    }),
+  );
+
+  server.registerTool(
+    'nexdesk_wol',
+    {
+      title: '发送 Wake-on-LAN 魔术包',
+      description: '让会话所在设备向指定 MAC 地址发送 Wake-on-LAN 魔术包。',
+      inputSchema: { mac: z.string().min(1), broadcast: z.string().optional(), port: z.number().int().min(1).max(65535).optional(), sessionId: sessionIdSchema },
+    },
+    withToolErrors(async ({ mac, broadcast, port, sessionId }) => {
+      const instance = await getClient();
+      return textResult(await instance.rpc(resolveSessionId(sessionId), 'power.wol', { mac, ...(broadcast ? { broadcast } : {}), ...(port ? { port } : {}) }, AI_ACTOR));
+    }),
+  );
+
+  server.registerTool(
+    'nexdesk_transport_info',
+    {
+      title: '查询会话传输路径',
+      description: '查看会话当前使用中继、IPv6、局域网或 mesh 直连，以及直连端点和往返延迟。',
+      inputSchema: { sessionId: sessionIdSchema },
+    },
+    withToolErrors(async ({ sessionId }) => {
+      const resolved = resolveSessionId(sessionId);
+      const session = sessions.get(resolved) ?? client?.getSession(resolved);
+      if (!session) throw new Error(`会话不存在或已关闭: ${resolved}`);
+      return textResult({ sessionId: session.sessionId, transport: session.transport, ...(session.directEndpoint ? { directEndpoint: session.directEndpoint } : {}), ...(session.directRttMs !== undefined ? { directRttMs: session.directRttMs } : {}) });
+    }),
+  );
 }
 
 async function shutdown(server: McpServer, signal: string): Promise<void> {

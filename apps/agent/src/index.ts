@@ -43,10 +43,10 @@ interface CliOptions {
   help: boolean;
 }
 
-function parsePort(value: string, flag: string): number {
+function parsePort(value: string, flag: string, min = 0): number {
   const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65_535) {
-    throw new Error(`${flag} 必须是 1-65535 之间的整数，收到: ${value}`);
+  if (!value.trim() || !Number.isInteger(parsed) || parsed < min || parsed > 65_535) {
+    throw new Error(`${flag} 必须是 ${min} 到 65535 之间的整数，收到: ${value}`);
   }
   return parsed;
 }
@@ -72,7 +72,7 @@ function parseArgs(argv: string[]): CliOptions {
     ownerToken: process.env['NEXDESK_OWNER_TOKEN'],
     deviceName: process.env['NEXDESK_NAME'] ?? os.hostname(),
     directPort: process.env['NEXDESK_DIRECT_PORT']
-      ? parsePort(process.env['NEXDESK_DIRECT_PORT'] as string, 'NEXDESK_DIRECT_PORT')
+      ? parsePort(process.env['NEXDESK_DIRECT_PORT'] as string, 'NEXDESK_DIRECT_PORT', -1)
       : 18_791,
     localApiPort: process.env['NEXDESK_LOCAL_API_PORT']
       ? parsePort(process.env['NEXDESK_LOCAL_API_PORT'] as string, 'NEXDESK_LOCAL_API_PORT')
@@ -117,7 +117,7 @@ function parseArgs(argv: string[]): CliOptions {
         options.deviceName = readValue();
         break;
       case '--direct-port':
-        options.directPort = parsePort(readValue(), '--direct-port');
+        options.directPort = parsePort(readValue(), '--direct-port', -1);
         break;
       case '--local-api-port':
         options.localApiPort = parsePort(readValue(), '--local-api-port');
@@ -155,7 +155,7 @@ function printHelp(): void {
   --server <ws-url>       信令服地址（默认 ws://127.0.0.1:18790/ws）
   --owner-token <token>   自有设备模式下的设备令牌
   --name <name>           设备显示名称（默认主机名）
-  --direct-port <port>    直连控路端口（默认 18791）
+    --direct-port <port>    直连控路端口（18791 默认，0 随机，-1 禁用）
   --local-api-port <port> 本地管理接口端口（默认 18794）
   --auto-approve          自动同意协助请求（仅自动化测试使用）
   --help, -h              显示帮助

@@ -1,0 +1,64 @@
+name: CI and portable release
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*.*.*", "v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-ci:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.7.0
+          run_install: false
+
+      - name: Setup .NET 6 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 6.0.x
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build workspace
+        run: pnpm build
+
+      - name: Run unit tests
+        run: pnpm test
+
+      - name: Build WinBridge
+        run: pnpm build:winbridge
+
+      - name: Run end-to-end smoke test
+        run: pnpm test:e2e
+
+      - name: Build portable assist package
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: ./scripts/package-portable.ps1 -BundleNode
+
+      - name: Publish GitHub Release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/NexDesk-Assist-win-x64.zip
+            release/NexDesk-Assist-win-x64/SHA256SUMS.txt
+          generate_release_notes: true

@@ -6,18 +6,23 @@ import {
   Check,
   Copy,
   Cpu,
+  EyeOff,
   FolderOpen,
   Globe,
   MonitorPlay,
+  Package,
   Power,
   Radio,
   RefreshCw,
+  Settings,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
   Terminal,
+  Wifi,
   Zap,
 } from 'lucide-react';
-import type { AuditEvent, DeviceInfo, FsEntry } from '@nexdesk/protocol';
+import type { AuditEvent, DeviceInfo, FsEntry, StreamStatusReport } from '@nexdesk/protocol';
 import {
   DEFAULT_GATEWAY_URL,
   GatewayApi,
@@ -25,9 +30,10 @@ import {
   type ActiveSessionView,
   type GatewayStatus,
   type LocalAgentStatus,
+  type MobileConnectInfo,
 } from './api';
 
-type NavView = 'console' | 'assist-host' | 'ai-mcp' | 'telemetry';
+type NavView = 'console' | 'assist-host' | 'ai-mcp' | 'mobile-deploy' | 'telemetry';
 type SessionTab = 'stream' | 'terminal' | 'screen' | 'files';
 
 interface StreamPreset {
@@ -89,6 +95,20 @@ const STREAM_PRESETS: StreamPreset[] = [
 const gatewayApi = new GatewayApi();
 const localAgentApi = new LocalAgentApi();
 
+function formatTransportBadge(session: ActiveSessionView): { label: string; tone: 'cyan' | 'blue' | 'amber' } {
+  const rtt = typeof session.directRttMs === 'number' ? ` · ${session.directRttMs}ms` : '';
+  switch (session.transport) {
+    case 'direct-ipv6':
+      return { label: `IPv6 点对点直连${rtt}`, tone: 'cyan' };
+    case 'direct-lan':
+      return { label: `局域网直连${rtt}`, tone: 'cyan' };
+    case 'direct-mesh':
+      return { label: `组网直连${rtt}`, tone: 'blue' };
+    default:
+      return { label: '信令控路中继', tone: 'amber' };
+  }
+}
+
 export function App() {
   const [view, setView] = useState<NavView>('console');
   const [gatewayStatus, setGatewayStatus] = useState<GatewayStatus | null>(null);
@@ -97,7 +117,13 @@ export function App() {
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [localAgent, setLocalAgent] = useState<LocalAgentStatus | null>(null);
   const [mcpConfigJson, setMcpConfigJson] = useState<string>('');
+  const [mobileInfo, setMobileInfo] = useState<MobileConnectInfo | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // Signaling config editor
+  const [showServerConfig, setShowServerConfig] = useState(false);
+  const [serverUrlDraft, setServerUrlDraft] = useState('');
+  const [ownerTokenDraft, setOwnerTokenDraft] = useState('');
 
   // Assist connect form
   const [assistCodeInput, setAssistCodeInput] = useState('');
@@ -110,6 +136,8 @@ export function App() {
   const [sessionTab, setSessionTab] = useState<SessionTab>('stream');
   const [selectedPreset, setSelectedPreset] = useState<string>('code-444');
   const [streamInfo, setStreamInfo] = useState<string>('');
+  const [streamReport, setStreamReport] = useState<StreamStatusReport | null>(null);
+  const [privacyEnabled, setPrivacyEnabled] = useState(false);
 
   // Terminal state
   const [shellKind, setShellKind] = useState<'pwsh' | 'powershell' | 'cmd'>('pwsh');
@@ -141,6 +169,7 @@ export function App() {
         gatewayApi.getAudit().catch(() => ({ events: [] })),
       ]);
       setGatewayStatus(status);
+      if (!serverUrlDraft && status.serverUrl) setServerUrlDraft(status.serverUrl);
       setDevices(devRes.devices);
       setAuditEvents(audRes.events);
       setGatewayError(null);
@@ -165,6 +194,10 @@ export function App() {
       .getMcpConfig()
       .then((res) => setMcpConfigJson(JSON.stringify(res, null, 2)))
       .catch(() => {});
+    void gatewayApi
+      .getMobileConnectInfo()
+      .then((res) => setMobileInfo(res))
+      .catch(() => {});
 
     const timer = window.setInterval(() => {
       void refreshAll();
@@ -178,7 +211,11 @@ export function App() {
           const payload = JSON.parse(ev.data) as { type?: string; event?: AuditEvent };
           if (payload.type === 'audit' && payload.event) {
             setAuditEvents((prev) => [payload.event!, ...prev].slice(0, 200));
-          } else if (payload.type === 'session.closed') {
+          } else if (
+            payload.type === 'session.closed' ||
+            payload.type === 'transport' ||
+            payload.type === 'transport.changed'
+          ) {
             void refreshAll();
           }
         } catch {
@@ -201,6 +238,19 @@ export function App() {
     window.setTimeout(() => setCopiedKey(null), 1600);
   }
 
+  async function handleSaveServerConfig(e: React.FormEvent) {
+    e.preventDefault();
+    if (!serverUrlDraft.trim()) return;
+    try {
+      await gatewayApi.updateConfig(serverUrlDraft.trim(), ownerTokenDraft.trim());
+      setShowServerConfig(false);
+      setNotice(`信令中心已切换至 ${serverUrlDraft.trim()}`);
+      await refreshAll();
+    } catch (err) {
+      setNotice(`切换信令中心失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   async function handleConnectOwned(deviceId: string) {
     setConnecting(true);
     setNotice(null);
@@ -213,6 +263,25 @@ export function App() {
       setNotice(`连接失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setConnecting(false);
+    }
+  }
+
+  async function handleWakeOfflineDevice(dev: DeviceInfo) {
+    const mac = dev.macAddresses?.[0];
+    if (!mac) {
+      setNotice(`设备 ${dev.name} 尚未记录 MAC 地址，无法发送 WOL 魔术包。`);
+      return;
+    }
+    const relaySession = activeSessions.find((s) => s.device.online && s.device.deviceId !== dev.deviceId);
+    if (!relaySession) {
+      setNotice(`请先连接同局域网内的任意一台在线主机，再点击唤醒 ${dev.name} (${mac})。`);
+      return;
+    }
+    try {
+      const res = await gatewayApi.sendWol(relaySession.sessionId, mac);
+      setNotice(`已通过 ${relaySession.device.name} 向 ${dev.name} (${res.mac}) 发送 WOL 唤醒包 (${res.broadcast}:${res.port})`);
+    } catch (err) {
+      setNotice(`WOL 发送失败：${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -239,6 +308,7 @@ export function App() {
     try {
       await gatewayApi.disconnect(sessionId);
       if (selectedSessionId === sessionId) setSelectedSessionId(null);
+      setStreamReport(null);
       await refreshAll();
     } catch (err) {
       setNotice(`断开失败：${err instanceof Error ? err.message : String(err)}`);
@@ -260,17 +330,46 @@ export function App() {
         useVirtualDisplay: preset.useVirtualDisplay,
         privacyScreen: preset.privacyScreen,
       });
+      const artemisLine = res.prepare.artemisProfile
+        ? `Android Artemis DeepLink:\n${res.prepare.artemisProfile.deepLink}`
+        : '';
       setStreamInfo(
         [
           `状态: ${res.launched ? '已拉起本机 Moonlight-QT' : '已生成最优连接方案（本机未检测到 Moonlight-QT，可手动执行以下命令）'}`,
           `优选通道: ${res.prepare.recommendedEndpoint ? `${res.prepare.recommendedEndpoint.kind.toUpperCase()} -> ${res.prepare.recommendedEndpoint.host}:${res.prepare.recommendedEndpoint.port}` : '未发现直连端点（需 EasyTier/中继）'}`,
           `Apollo 服务: ${res.prepare.stream.apolloRunning ? '运行中' : res.prepare.stream.apolloInstalled ? '已安装未启动' : '未安装'}`,
-          `虚拟屏驱动: ${res.prepare.stream.virtualDisplayAvailable ? '就绪' : '待安装 SudoVDA / Apollo'}`,
-          `启动命令:\n${res.command}`,
-        ].join('\n'),
+          `虚拟屏驱动: ${res.prepare.stream.virtualDisplayAvailable ? '就绪' : '待安装 Apollo / SudoVDA'}`,
+          `Moonlight 启动命令:\n${res.command}`,
+          artemisLine,
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
       );
     } catch (err) {
       setStreamInfo(`串流准备失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function handleInspectStreamStatus() {
+    if (!activeSession) return;
+    try {
+      const report = await gatewayApi.getStreamStatus(activeSession.sessionId);
+      setStreamReport(report);
+      setPrivacyEnabled(Boolean(report.stream.privacyScreenActive));
+    } catch (err) {
+      setNotice(`串流体检失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function handleTogglePrivacy() {
+    if (!activeSession) return;
+    try {
+      const next = !privacyEnabled;
+      const res = await gatewayApi.setPrivacyScreen(activeSession.sessionId, next);
+      setPrivacyEnabled(res.enabled);
+      setNotice(`隐私屏状态已更新：${res.message}`);
+    } catch (err) {
+      setNotice(`切换隐私屏失败：${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -328,6 +427,14 @@ export function App() {
     }
   }
 
+  const navItems: Array<{ id: NavView; label: string; short: string; icon: React.ReactNode }> = [
+    { id: 'console', label: '远程控制台', short: '远控', icon: <MonitorPlay size={16} /> },
+    { id: 'assist-host', label: '本机被控 / 协助码', short: '协助', icon: <ShieldCheck size={16} /> },
+    { id: 'ai-mcp', label: 'AI / MCP 接入', short: 'AI', icon: <Bot size={16} /> },
+    { id: 'mobile-deploy', label: '移动联动 / 分发', short: '分发', icon: <Smartphone size={16} /> },
+    { id: 'telemetry', label: '操控审计流', short: '审计', icon: <Activity size={16} /> },
+  ];
+
   return (
     <div className="shell">
       <aside className="rail">
@@ -342,34 +449,16 @@ export function App() {
         </div>
 
         <nav className="nav">
-          <button
-            className={`nav-item ${view === 'console' ? 'active' : ''}`}
-            onClick={() => setView('console')}
-          >
-            <MonitorPlay size={16} />
-            远程控制台
-          </button>
-          <button
-            className={`nav-item ${view === 'assist-host' ? 'active' : ''}`}
-            onClick={() => setView('assist-host')}
-          >
-            <ShieldCheck size={16} />
-            本机被控 / 协助码
-          </button>
-          <button
-            className={`nav-item ${view === 'ai-mcp' ? 'active' : ''}`}
-            onClick={() => setView('ai-mcp')}
-          >
-            <Bot size={16} />
-            AI / MCP 接入
-          </button>
-          <button
-            className={`nav-item ${view === 'telemetry' ? 'active' : ''}`}
-            onClick={() => setView('telemetry')}
-          >
-            <Activity size={16} />
-            操控审计流
-          </button>
+          {navItems.map((item) => (
+            <button
+              key={item.id}
+              className={`nav-item ${view === item.id ? 'active' : ''}`}
+              onClick={() => setView(item.id)}
+            >
+              {item.icon}
+              {item.label}
+            </button>
+          ))}
         </nav>
 
         <div className="rail-footer">
@@ -401,22 +490,59 @@ export function App() {
               {view === 'console' && '远程控制与双平面作业台'}
               {view === 'assist-host' && '本机被控状态与临时协助授权'}
               {view === 'ai-mcp' && '本机 AI 命令行与 MCP 桥接'}
+              {view === 'mobile-deploy' && 'Android 联动 · 绿色协助包 · 自有域名部署'}
               {view === 'telemetry' && '实时操作审计与安全护栏日志'}
             </span>
-            {gatewayStatus?.serverUrl && (
-              <span className="pill mono">
-                <Globe size={12} />
-                {gatewayStatus.serverUrl}
-              </span>
-            )}
+            <button
+              className="pill mono clickable"
+              onClick={() => setShowServerConfig((v) => !v)}
+              title="点击切换自有域名信令中心地址与密钥"
+            >
+              <Globe size={12} />
+              {gatewayStatus?.serverUrl || '未配置信令中心'}
+              <Settings size={11} />
+            </button>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-            <span className="pill cyan mono">在线设备 {devices.filter((d) => d.online).length}</span>
-            <span className="pill blue mono">活跃会话 {activeSessions.length}</span>
+            <span className="pill cyan mono">在线 {devices.filter((d) => d.online).length}/{devices.length}</span>
+            <span className="pill blue mono">会话 {activeSessions.length}</span>
           </div>
         </header>
 
         <div className="content">
+          {showServerConfig && (
+            <section className="panel">
+              <div className="panel-head">
+                <div className="panel-title">
+                  <Settings size={15} color="#34e8c6" />
+                  切换自有域名信令中心
+                </div>
+                <span className="muted">支持 wss://ctrl.你的域名/ws（IPv6 优先）与本地 ws://127.0.0.1:18790/ws</span>
+              </div>
+              <form className="config-bar" onSubmit={handleSaveServerConfig}>
+                <input
+                  className="input mono"
+                  placeholder="wss://ctrl.your-domain.com/ws"
+                  value={serverUrlDraft}
+                  onChange={(e) => setServerUrlDraft(e.target.value)}
+                />
+                <input
+                  className="input mono"
+                  type="password"
+                  placeholder="Owner Token（留空保持当前）"
+                  value={ownerTokenDraft}
+                  onChange={(e) => setOwnerTokenDraft(e.target.value)}
+                />
+                <button className="btn primary" type="submit">
+                  应用并重连
+                </button>
+                <button className="btn" type="button" onClick={() => setShowServerConfig(false)}>
+                  取消
+                </button>
+              </form>
+            </section>
+          )}
+
           {gatewayError && (
             <div className="banner-error">
               未连接到本机控制网关（<span className="mono">{DEFAULT_GATEWAY_URL}</span>）：{gatewayError}。请先运行{' '}
@@ -433,7 +559,7 @@ export function App() {
                     <Radio size={15} color="#34e8c6" />
                     快速接入他人电脑（临时协助模式）
                   </div>
-                  <span className="muted">对方运行 NexDesk 协助端后，输入 9 位协助码与 6 位 PIN，经对方屏幕勾选同意后立即可控</span>
+                  <span className="muted">对方解压双击绿色协助包后，输入 9 位协助码与 6 位 PIN，经屏幕弹窗勾选同意即可人控 + AI 控</span>
                 </div>
                 <form className="assist-connect-bar" onSubmit={handleConnectAssist}>
                   <input
@@ -460,20 +586,21 @@ export function App() {
                   <div className="panel-head">
                     <div className="panel-title">
                       <Cpu size={15} color="#4ea1ff" />
-                      在线设备列表
+                      设备矩阵（在线 & 可 WOL 离线主机）
                     </div>
                     <span className="muted mono">{devices.length} 台</span>
                   </div>
                   <div className="device-list">
                     {devices.length === 0 && (
                       <div className="muted" style={{ padding: '20px 6px' }}>
-                        暂无已注册在线设备。可在本机运行{' '}
+                        暂无已注册设备。可在本机运行{' '}
                         <span className="mono">pnpm --filter @nexdesk/agent dev -- --mode owned</span> 测试直连。
                       </div>
                     )}
                     {devices.map((dev) => {
                       const ipv6 = dev.endpoints.find((e) => e.kind === 'ipv6');
                       const existingSession = activeSessions.find((s) => s.device.deviceId === dev.deviceId);
+                      const hasMac = Boolean(dev.macAddresses && dev.macAddresses.length > 0);
                       return (
                         <div
                           key={dev.deviceId}
@@ -495,9 +622,16 @@ export function App() {
                             {dev.stream.apolloRunning ? (
                               <span className="pill blue">Apollo 4K/144Hz</span>
                             ) : (
-                              <span className="pill">控路 Agent 就绪</span>
+                              <span className="pill">控路 Agent</span>
                             )}
                             {dev.stream.virtualDisplayAvailable && <span className="pill amber">虚拟屏</span>}
+                            {dev.stream.easyTierRunning && <span className="pill blue">EasyTier</span>}
+                            {existingSession && (
+                              <span className={`pill ${formatTransportBadge(existingSession).tone} mono`}>
+                                <Wifi size={11} />
+                                {formatTransportBadge(existingSession).label}
+                              </span>
+                            )}
                           </div>
                           <div style={{ display: 'flex', gap: 8 }}>
                             {existingSession ? (
@@ -517,6 +651,15 @@ export function App() {
                                   断开
                                 </button>
                               </>
+                            ) : !dev.online && dev.mode === 'owned' && hasMac ? (
+                              <button
+                                className="btn amber"
+                                style={{ flex: 1 }}
+                                onClick={() => void handleWakeOfflineDevice(dev)}
+                              >
+                                <Power size={14} />
+                                WOL 一键远程开机 ({dev.macAddresses?.[0]})
+                              </button>
                             ) : (
                               <button
                                 className="btn"
@@ -541,8 +684,12 @@ export function App() {
                       {activeSession ? `会话工作台 · ${activeSession.device.name}` : '会话工作台'}
                     </div>
                     {activeSession && (
-                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                        <span className="pill cyan mono">{activeSession.sessionId.slice(0, 8)}</span>
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                        <span className={`pill ${formatTransportBadge(activeSession).tone} mono`}>
+                          <Wifi size={11} />
+                          {formatTransportBadge(activeSession).label}
+                        </span>
+                        <span className="pill mono">{activeSession.sessionId.slice(0, 8)}</span>
                         <button
                           className="btn danger"
                           onClick={() => void handleDisconnect(activeSession.sessionId)}
@@ -556,7 +703,7 @@ export function App() {
 
                   {!activeSession ? (
                     <div className="muted" style={{ padding: '44px 12px', textAlign: 'center' }}>
-                      从左侧连接一台自有设备，或在上方输入对方 9 位临时协助码建立会话。建立后可在此一键拉起高刷虚拟屏画面、跑远端终端、截屏或交给本机 AI 接管。
+                      从左侧连接一台自有设备，或在上方输入对方 9 位临时协助码建立会话。建立后将自动尝试升级至 IPv6 点对点直连控路，并支持一键拉起 4K/144Hz/4:4:4 虚拟屏画面、远端终端与 AI 自动化接管。
                     </div>
                   ) : (
                     <>
@@ -618,10 +765,53 @@ export function App() {
                               </button>
                             ))}
                           </div>
-                          <button className="btn primary" onClick={() => void handleLaunchStream()}>
-                            <MonitorPlay size={15} />
-                            优选 IPv6 直连并拉起高刷画面
-                          </button>
+                          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                            <button className="btn primary" onClick={() => void handleLaunchStream()}>
+                              <MonitorPlay size={15} />
+                              优选 IPv6 直连并拉起高刷画面
+                            </button>
+                            <button className="btn" onClick={() => void handleInspectStreamStatus()}>
+                              <Activity size={14} />
+                              远端串流体检
+                            </button>
+                            <button
+                              className={`btn ${privacyEnabled ? 'amber' : ''}`}
+                              onClick={() => void handleTogglePrivacy()}
+                            >
+                              <EyeOff size={14} />
+                              {privacyEnabled ? '关闭隐私黑屏' : '开启隐私黑屏'}
+                            </button>
+                          </div>
+
+                          {streamReport && (
+                            <div className="status-grid">
+                              <div className="status-tile">
+                                <div className="code-label">串流底座与虚拟屏</div>
+                                <div className="badge-row" style={{ marginTop: 8 }}>
+                                  <span className={`pill ${streamReport.stream.apolloRunning ? 'cyan' : 'amber'}`}>
+                                    Apollo: {streamReport.stream.apolloRunning ? '运行中' : streamReport.stream.apolloInstalled ? '已装未启' : '未装'}
+                                  </span>
+                                  <span className={`pill ${streamReport.stream.virtualDisplayAvailable ? 'cyan' : 'amber'}`}>
+                                    虚拟屏: {streamReport.stream.virtualDisplayAvailable ? '就绪' : '待装'}
+                                  </span>
+                                  <span className={`pill ${streamReport.firewallReady ? 'cyan' : 'amber'}`}>
+                                    防火墙: {streamReport.firewallReady ? '已放行' : '待配置'}
+                                  </span>
+                                </div>
+                              </div>
+                              <div className="status-tile">
+                                <div className="code-label">建议操作</div>
+                                <ul style={{ margin: '8px 0 0 16px', padding: 0, fontSize: 12, color: '#cfe4ff' }}>
+                                  {streamReport.recommendations.length > 0 ? (
+                                    streamReport.recommendations.map((r, i) => <li key={i}>{r}</li>)
+                                  ) : (
+                                    <li>串流与直连环境全部就绪，可直接开 4K/144Hz！</li>
+                                  )}
+                                </ul>
+                              </div>
+                            </div>
+                          )}
+
                           {streamInfo && (
                             <pre className="code-block mono" style={{ marginTop: 14 }}>
                               {streamInfo}
@@ -755,6 +945,9 @@ export function App() {
                   <div className="badge-row">
                     <span className="pill cyan mono">MODE: {localAgent.mode.toUpperCase()}</span>
                     <span className="pill mono">ID: {localAgent.deviceId}</span>
+                    {localAgent.directPort && (
+                      <span className="pill blue mono">直连端口 :{localAgent.directPort}</span>
+                    )}
                     {localAgent.endpoints.some((e) => e.kind === 'ipv6') && (
                       <span className="pill cyan">公网 IPv6 已探测</span>
                     )}
@@ -811,7 +1004,7 @@ export function App() {
               <div className="panel-head">
                 <div className="panel-title">
                   <Bot size={16} color="#34e8c6" />
-                  让本机 AI 直接操控另一台电脑（MCP + CLI）
+                  让本机 AI 直接操控另一台电脑（24 个 MCP 工具 + CLI）
                 </div>
                 {mcpConfigJson && (
                   <button className="btn primary" onClick={() => copyText('mcp', mcpConfigJson)}>
@@ -823,28 +1016,84 @@ export function App() {
               <p className="muted" style={{ marginTop: 0, lineHeight: 1.65 }}>
                 将下方配置加入你的 T3 Code / Antigravity / Claude Code / Codex 的 MCP 设置后，你只需告诉 AI：
                 「用 nexdesk 连上协助码 482-910-374（PIN 123456），看一眼对方屏幕并用命令行帮他修好网络/装好环境」，AI
-                就会在对方点击屏幕弹窗同意后自动接管执行，并全程受高危命令护栏保护。
+                就会在对方点击屏幕弹窗同意后自动接管执行（并自动尝试升级至 IPv6 点对点直连），全程受高危命令护栏保护。
               </p>
               <pre className="code-block mono">
                 {mcpConfigJson || '启动本机控制网关 (nexdesk gateway) 后自动生成精确到当前本机路径的 MCP 配置。'}
               </pre>
               <div className="panel-title" style={{ marginTop: 18, marginBottom: 8 }}>
-                命令行直控速查
+                命令行直控与体检速查
               </div>
               <pre className="code-block mono">
-{`# 查看自有在线设备与 IPv6 / Apollo 状态
+{`# 一键体检本机 IPv6、信令服、Apollo/Moonlight/EasyTier 与 WinBridge
+pnpm --filter @nexdesk/cli-mcp cli -- doctor
+
+# 查看自有在线/离线设备、MAC 与 IPv6 状态
 pnpm --filter @nexdesk/cli-mcp cli -- devices
 
 # 用临时协助码执行远端 PowerShell 命令
 pnpm --filter @nexdesk/cli-mcp cli -- exec 482-910-374 "ipconfig /all" --pin 123456
 
-# 抓取对方高清屏幕并保存到本地
-pnpm --filter @nexdesk/cli-mcp cli -- screen 482-910-374 --pin 123456 --out remote.jpg
+# 通过同网在线节点唤醒关机主机 (WOL)
+pnpm --filter @nexdesk/cli-mcp cli -- wol AA:BB:CC:DD:EE:FF --via <onlineDeviceId>
 
-# 准备 4K/120Hz/4:4:4 虚拟屏串流参数
-pnpm --filter @nexdesk/cli-mcp cli -- stream prepare <deviceId> --fps 120 --444 --virtual`}
+# 准备 4K/120Hz/4:4:4 虚拟屏串流参数或开关隐私黑屏
+pnpm --filter @nexdesk/cli-mcp cli -- stream status <deviceId>
+pnpm --filter @nexdesk/cli-mcp cli -- stream privacy <deviceId> --on`}
               </pre>
             </section>
+          )}
+
+          {view === 'mobile-deploy' && (
+            <>
+              <section className="panel">
+                <div className="panel-head">
+                  <div className="panel-title">
+                    <Smartphone size={16} color="#34e8c6" />
+                    Android 主控端（Artemis 联动 + 手机浏览器直控）
+                  </div>
+                  <button
+                    className="btn"
+                    onClick={() =>
+                      void gatewayApi
+                        .getMobileConnectInfo()
+                        .then((res) => setMobileInfo(res))
+                        .catch((err) => setNotice(String(err)))
+                    }
+                  >
+                    <RefreshCw size={13} />
+                    刷新移动接入信息
+                  </button>
+                </div>
+                <p className="muted" style={{ marginTop: 0, lineHeight: 1.65 }}>
+                  支持两种 Android 使用方式：① 在手机安装配套工程 <span className="mono">apps/android-companion</span> +{' '}
+                  <strong>Artemis</strong>（一键 IPv6 直连 120Hz 虚拟屏串流 + WOL + 发 AI 指令）；② 运行{' '}
+                  <span className="mono">nexdesk gateway --host :: --mobile-access --access-pin 8899</span>，手机浏览器直接打开本控制台。
+                </p>
+                <pre className="code-block mono">
+                  {mobileInfo ? JSON.stringify(mobileInfo, null, 2) : '网关离线或尚未获取到移动端接入信息。'}
+                </pre>
+              </section>
+
+              <section className="panel">
+                <div className="panel-head">
+                  <div className="panel-title">
+                    <Package size={16} color="#4ea1ff" />
+                    发给别人用：绿色便携协助包 & 串流环境一键引导
+                  </div>
+                </div>
+                <pre className="code-block mono">
+{`# 1. 一键打包发给朋友的绿色免配置协助包 (附 SHA256SUMS.txt；加 -BundleNode 可实现目标机零 Node 依赖)
+powershell -ExecutionPolicy Bypass -File scripts/package-portable.ps1 -BundleNode
+
+# 2. 高刷串流环境体检（只读检查 GPU / IPv6 / Apollo / SudoVDA 虚拟屏 / Moonlight / EasyTier / 防火墙）
+powershell -ExecutionPolicy Bypass -File scripts/setup-streaming.ps1 -CheckOnly
+
+# 3. 挂载自有域名信令中心（详见 deploy/DEPLOY.md，支持 Lucky / Caddy / Docker / Windows WMI 常驻）
+powershell -ExecutionPolicy Bypass -File deploy/start-signaling-detached.ps1`}
+                </pre>
+              </section>
+            </>
           )}
 
           {view === 'telemetry' && (
@@ -905,6 +1154,19 @@ pnpm --filter @nexdesk/cli-mcp cli -- stream prepare <deviceId> --fps 120 --444 
           )}
         </div>
       </main>
+
+      <nav className="mobile-dock">
+        {navItems.map((item) => (
+          <button
+            key={item.id}
+            className={view === item.id ? 'active' : ''}
+            onClick={() => setView(item.id)}
+          >
+            {item.icon}
+            <span>{item.short}</span>
+          </button>
+        ))}
+      </nav>
     </div>
   );
 }

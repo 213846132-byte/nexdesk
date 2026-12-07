@@ -20,9 +20,10 @@ import {
   type WireMessage,
 } from '@nexdesk/protocol';
 
-import { probeNetworkEndpoints } from './network.js';
+import { DirectServer, type DirectGrant } from './direct-server.js';
+import { collectMacAddresses, probeNetworkEndpoints } from './network.js';
 import { RpcError, RpcExecutor } from './rpc.js';
-import { detectStreamingCapabilities } from './stream.js';
+import { detectStreamingCapabilities, type PrivacyScreenControl } from './stream.js';
 import {
   ProcessDesktopBridge,
   type DesktopBridge,
@@ -46,6 +47,7 @@ export interface NexDeskAgentConfig {
   localApiPort?: number;
   autoApprove?: boolean;
   bridge?: DesktopBridge;
+  privacyScreenControl?: PrivacyScreenControl;
   deviceId?: string;
   assistTtlMs?: number;
   heartbeatMs?: number;
@@ -167,7 +169,8 @@ export class NexDeskAgent {
   private readonly serverUrl: string;
   private readonly ownerToken?: string;
   private readonly deviceName: string;
-  private readonly directPort: number;
+  private readonly requestedDirectPort: number;
+  private directServer?: DirectServer;
   private localApiPort: number;
   private readonly autoApprove: boolean;
   private readonly bridge: DesktopBridge;
@@ -185,7 +188,7 @@ export class NexDeskAgent {
 
   private activeSession?: ActiveSessionState;
   private statusBar?: StatusBarHandle;
-  private assistRequestInFlight = false;
+  private pendingAssistRequest?: AssistRequestFrame;
 
   private ws?: WebSocket;
   private online = false;
@@ -193,9 +196,10 @@ export class NexDeskAgent {
   private reconnectTimer?: NodeJS.Timeout;
   private heartbeatTimer?: NodeJS.Timeout;
   private localServer?: http.Server;
-  private started = false;
-  private stopped = false;
-  private heartbeatBusy = false;
+  private startup?: Promise<void>;
+  private shutdown?: Promise<void>;
+  private stopped = true;
+  private heartbeatProbe?: Promise<void>;
   private lastConnectionError?: string;
 
   constructor(config: NexDeskAgentConfig = {}) {
@@ -207,7 +211,7 @@ export class NexDeskAgent {
     this.serverUrl = normalizeServerUrl(config.serverUrl ?? DEFAULT_SERVER_URL);
     this.ownerToken = config.ownerToken;
     this.deviceName = config.deviceName?.trim() || os.hostname();
-    this.directPort = config.directPort ?? DEFAULT_DIRECT_PORT;
+    this.requestedDirectPort = config.directPort ?? DEFAULT_DIRECT_PORT;
     this.localApiPort = config.localApiPort ?? DEFAULT_LOCAL_API_PORT;
     this.autoApprove = config.autoApprove === true;
     this.bridge = config.bridge ?? new ProcessDesktopBridge();
@@ -223,8 +227,9 @@ export class NexDeskAgent {
       deviceId: this.deviceId,
       mode: this.mode,
       bridge: this.bridge,
-      directPort: this.directPort,
+      directPort: () => this.directPort,
       apolloPort: this.apolloPort(),
+      privacyScreenControl: config.privacyScreenControl,
       getDevice: () => this.deviceInfo(),
       getEndpoints: () => this.endpoints,
       getStream: () => this.stream,
@@ -235,25 +240,37 @@ export class NexDeskAgent {
     });
   }
 
-  async start(): Promise<void> {
-    if (this.started) {
+  start(): Promise<void> {
+    if (this.shutdown) {
+      return this.shutdown.then(() => this.start());
+    }
+    this.stopped = false;
+    return this.startup ??= this.startServices();
+  }
+
+  private async startServices(): Promise<void> {
+    await Promise.all([this.startDirectServer(), this.refreshStream()]);
+    if (this.stopped) {
       return;
     }
-    this.started = true;
-    this.stopped = false;
-
-    await Promise.allSettled([this.refreshEndpoints(), this.refreshStream()]);
-    this.startLocalApi();
+    this.refreshEndpoints();
+    await this.startLocalApi();
+    if (this.stopped) {
+      return;
+    }
     this.startHeartbeat();
     this.connect();
   }
 
-  async stop(): Promise<void> {
-    if (this.stopped) {
-      return;
-    }
+  stop(): Promise<void> {
+    return this.shutdown ??= this.stopServices().finally(() => {
+      this.startup = undefined;
+      this.shutdown = undefined;
+    });
+  }
+
+  private async stopServices(): Promise<void> {
     this.stopped = true;
-    this.started = false;
 
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
@@ -264,33 +281,54 @@ export class NexDeskAgent {
       this.reconnectTimer = undefined;
     }
 
-    this.closeStatusBar();
-    this.activeSession = undefined;
+    this.pendingAssistRequest = undefined;
+    this.directServer?.revokeAll();
+    this.clearActiveSession();
 
     const socket = this.ws;
     this.ws = undefined;
     this.online = false;
-    if (socket) {
-      try {
-        socket.removeAllListeners();
-        socket.close();
-      } catch {
-        // Already closed.
+    const signalingClosed = new Promise<void>((resolve) => {
+      if (!socket || socket.readyState === WebSocket.CLOSED) {
+        resolve();
+        return;
       }
-    }
+      socket.once('close', resolve);
+      socket.terminate();
+    });
 
+    await this.startup?.catch(() => {});
+    const directServer = this.directServer;
+    this.directServer = undefined;
     const server = this.localServer;
     this.localServer = undefined;
-    if (server) {
-      await new Promise<void>((resolve) => {
-        try {
-          server.close(() => resolve());
-          server.closeAllConnections?.();
-        } catch {
-          resolve();
-        }
-      });
+    const localClosed = new Promise<void>((resolve) => {
+      if (!server) {
+        resolve();
+        return;
+      }
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+    await Promise.all([signalingClosed, localClosed, directServer?.stop(), this.heartbeatProbe]);
+    this.refreshEndpoints();
+  }
+
+  private async startDirectServer(): Promise<void> {
+    if (this.requestedDirectPort === -1) {
+      return;
     }
+    try {
+      this.directServer = await DirectServer.start(this.requestedDirectPort, (frame, grant) =>
+        this.executeRpcRequest(frame, grant.grantedScopes, grant.controllerId, grant.controllerLabel),
+      );
+    } catch (error) {
+      console.warn(`[agent] 无法监听直连端口 ${this.requestedDirectPort}，继续使用信令转发: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private get directPort(): number {
+    return this.directServer?.port ?? -1;
   }
 
   getStatus(): AgentStatusSnapshot {
@@ -309,7 +347,7 @@ export class NexDeskAgent {
       expiresAt: this.assistExpiresAt,
       activeController: this.activeControllerSummary(),
       endpoints: this.endpoints,
-      stream: this.stream,
+      stream: this.currentStream(),
       audit,
       recentAudit: audit,
     };
@@ -317,6 +355,10 @@ export class NexDeskAgent {
 
   private apolloPort(): number {
     return this.stream.apolloPort > 0 ? this.stream.apolloPort : 47_989;
+  }
+
+  private currentStream(): StreamCapabilities {
+    return { ...this.stream, privacyScreenActive: this.executor.privacyScreenActive };
   }
 
   private deviceInfo(): DeviceInfo {
@@ -332,7 +374,8 @@ export class NexDeskAgent {
       online: this.online,
       lastSeenAt: Date.now(),
       endpoints: this.endpoints,
-      stream: this.stream,
+      stream: this.currentStream(),
+      macAddresses: collectMacAddresses(),
       ...(this.assistCode ? { assistCode: this.assistCode } : {}),
       grantedScopes: active
         ? active.scopes
@@ -363,10 +406,12 @@ export class NexDeskAgent {
     this.assistExpiresAt = Date.now() + this.assistTtlMs;
   }
 
-  private async refreshEndpoints(): Promise<void> {
+  private refreshEndpoints(): void {
     try {
       const probe = probeNetworkEndpoints(this.directPort, this.apolloPort());
-      this.endpoints = probe.endpoints;
+      this.endpoints = this.directServer?.supportsIpv6 === false
+        ? probe.endpoints.map((endpoint) => endpoint.host.includes(':') ? { ...endpoint, port: -1 } : endpoint)
+        : probe.endpoints;
     } catch (error) {
       console.error(`[agent] 网络探测失败: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -380,11 +425,7 @@ export class NexDeskAgent {
     }
   }
 
-  private startLocalApi(): void {
-    if (this.localServer) {
-      return;
-    }
-
+  private startLocalApi(): Promise<void> {
     const server = http.createServer((request, response) => {
       void this.handleLocalRequest(request, response).catch((error: unknown) => {
         if (!response.headersSent) {
@@ -398,19 +439,21 @@ export class NexDeskAgent {
       });
     });
 
-    server.on('error', (error) => {
-      console.error(`[agent] 本地管理接口错误: ${error.message}`);
-    });
-
-    server.listen(this.localApiPort, '127.0.0.1', () => {
-      const bound = server.address();
-      if (bound && typeof bound === 'object') {
-        this.localApiPort = bound.port;
-      }
-      console.log(`[agent] 本地管理接口已监听 http://127.0.0.1:${this.localApiPort}`);
-    });
-
     this.localServer = server;
+    return new Promise((resolve) => {
+      server.on('error', (error) => {
+        console.error(`[agent] 本地管理接口错误: ${error.message}`);
+        resolve();
+      });
+      server.listen(this.localApiPort, '127.0.0.1', () => {
+        const bound = server.address();
+        if (bound && typeof bound === 'object') {
+          this.localApiPort = bound.port;
+        }
+        console.log(`[agent] 本地管理接口已监听 http://127.0.0.1:${this.localApiPort}`);
+        resolve();
+      });
+    });
   }
 
   private async handleLocalRequest(
@@ -476,26 +519,26 @@ export class NexDeskAgent {
       return;
     }
     this.heartbeatTimer = setInterval(() => {
-      void this.heartbeat();
+      this.heartbeatProbe ??= this.heartbeat().finally(() => {
+        this.heartbeatProbe = undefined;
+      });
     }, this.heartbeatMs);
     this.heartbeatTimer.unref?.();
   }
 
   private async heartbeat(): Promise<void> {
-    if (this.stopped || this.heartbeatBusy) {
+    if (this.stopped) {
       return;
     }
-    this.heartbeatBusy = true;
-    try {
-      await Promise.allSettled([this.refreshEndpoints(), this.refreshStream()]);
+    await this.refreshStream();
+    if (!this.stopped) {
+      this.refreshEndpoints();
       this.send({
         type: 'agent.heartbeat',
         deviceId: this.deviceId,
         endpoints: this.endpoints,
-        stream: this.stream,
+        stream: this.currentStream(),
       });
-    } finally {
-      this.heartbeatBusy = false;
     }
   }
 
@@ -519,6 +562,9 @@ export class NexDeskAgent {
     });
 
     socket.on('message', (data) => {
+      if (this.ws !== socket || this.stopped) {
+        return;
+      }
       const text = Buffer.isBuffer(data)
         ? data.toString('utf8')
         : Array.isArray(data)
@@ -535,6 +581,9 @@ export class NexDeskAgent {
       }
       this.ws = undefined;
       this.online = false;
+      this.pendingAssistRequest = undefined;
+      this.directServer?.revokeAll();
+      this.clearActiveSession();
       if (!this.stopped) {
         console.warn('[agent] 信令连接已断开，准备重连');
         this.scheduleReconnect();
@@ -542,6 +591,9 @@ export class NexDeskAgent {
     });
 
     socket.on('error', (error) => {
+      if (this.ws !== socket) {
+        return;
+      }
       if (this.lastConnectionError !== error.message) {
         this.lastConnectionError = error.message;
         console.error(`[agent] 信令连接错误: ${error.message}`);
@@ -562,8 +614,9 @@ export class NexDeskAgent {
       mode: this.mode,
       ...(this.ownerToken ? { ownerToken: this.ownerToken } : {}),
       endpoints: this.endpoints,
-      stream: this.stream,
-      directControlPort: this.directPort,
+      stream: device.stream,
+      macAddresses: device.macAddresses,
+      ...(this.directPort > 0 ? { directControlPort: this.directPort } : {}),
     });
   }
 
@@ -612,7 +665,7 @@ export class NexDeskAgent {
           type: 'agent.heartbeat',
           deviceId: this.deviceId,
           endpoints: this.endpoints,
-          stream: this.stream,
+          stream: this.currentStream(),
         });
         break;
       }
@@ -626,19 +679,24 @@ export class NexDeskAgent {
         await this.handleAssistRequest(frame);
         break;
       }
-      case 'assist.revoke': {
-        if (this.activeSession?.sessionId === frame.sessionId) {
-          this.revokeActive(frame.reason || '信令服已撤销协助会话', false);
-        }
+      case 'session.direct_grant': {
+        this.applyDirectGrant(frame);
         break;
       }
       case 'rpc.request': {
         await this.handleRpcRequest(frame);
         break;
       }
-      case 'session.close': {
+      case 'assist.revoke':
+      case 'session.close':
+      case 'session.closed': {
+        if (this.pendingAssistRequest?.sessionId === frame.sessionId) {
+          this.pendingAssistRequest = undefined;
+        }
         if (this.activeSession?.sessionId === frame.sessionId) {
           this.clearActiveSession();
+        } else {
+          this.directServer?.revoke(frame.sessionId);
         }
         break;
       }
@@ -665,13 +723,49 @@ export class NexDeskAgent {
     console.log(`[agent] 协助码已更新: ${invite.assistCode}`);
   }
 
+  private applyDirectGrant(frame: DirectGrant): void {
+    const active = this.activeSession;
+    if (
+      typeof frame.sessionId !== 'string' || !frame.sessionId ||
+      typeof frame.controllerId !== 'string' || !frame.controllerId ||
+      typeof frame.controllerLabel !== 'string' ||
+      typeof frame.directToken !== 'string' || !frame.directToken ||
+      !Number.isFinite(frame.expiresAt) || frame.expiresAt <= Date.now() ||
+      !Array.isArray(frame.grantedScopes)
+    ) {
+      return;
+    }
+    const grantedScopes = frame.grantedScopes.filter(isPermissionScope);
+    if (this.mode === 'assist') {
+      if (active?.sessionId !== frame.sessionId || active.controllerId !== frame.controllerId) {
+        return;
+      }
+      this.directServer?.grant({
+        ...frame,
+        grantedScopes: grantedScopes.filter((scope) => active.scopes.includes(scope)),
+      });
+      return;
+    }
+    if (active && active.sessionId !== frame.sessionId) {
+      this.clearActiveSession();
+    }
+    this.activeSession = {
+      sessionId: frame.sessionId,
+      controllerId: frame.controllerId,
+      label: frame.controllerLabel,
+      connectedAt: active?.sessionId === frame.sessionId ? active.connectedAt : Date.now(),
+      scopes: grantedScopes,
+    };
+    this.directServer?.grant({ ...frame, grantedScopes });
+  }
+
   private async handleAssistRequest(frame: AssistRequestFrame): Promise<void> {
     const requested = (frame.requestedScopes.length > 0
       ? frame.requestedScopes
       : [...DEFAULT_ASSIST_SCOPES]
     ).filter(isPermissionScope);
 
-    if (this.activeSession || this.assistRequestInFlight) {
+    if (this.activeSession || this.pendingAssistRequest) {
       this.send({
         type: 'assist.decision',
         requestId: frame.requestId,
@@ -683,7 +777,7 @@ export class NexDeskAgent {
       return;
     }
 
-    this.assistRequestInFlight = true;
+    this.pendingAssistRequest = frame;
     let approved = false;
     let grantedScopes: PermissionScope[] = [];
     let reason: string | undefined;
@@ -707,9 +801,12 @@ export class NexDeskAgent {
     } catch (error) {
       approved = false;
       reason = `授权弹窗失败：${error instanceof Error ? error.message : String(error)}`;
-    } finally {
-      this.assistRequestInFlight = false;
     }
+
+    if (this.pendingAssistRequest !== frame) {
+      return;
+    }
+    this.pendingAssistRequest = undefined;
 
     if (!approved) {
       this.send({
@@ -774,14 +871,16 @@ export class NexDeskAgent {
   }
 
   private clearActiveSession(): void {
+    if (this.activeSession) {
+      this.directServer?.revoke(this.activeSession.sessionId);
+    }
     this.activeSession = undefined;
     this.closeStatusBar();
   }
 
   private revokeActive(reason: string, notifyServer: boolean): void {
     const active = this.activeSession;
-    this.activeSession = undefined;
-    this.closeStatusBar();
+    this.clearActiveSession();
 
     if (!active) {
       return;
@@ -822,28 +921,38 @@ export class NexDeskAgent {
       grantedScopes = active.scopes;
     }
 
+    this.send(await this.executeRpcRequest(frame, grantedScopes));
+  }
+
+  private async executeRpcRequest(
+    frame: RpcRequestFrame,
+    grantedScopes: readonly PermissionScope[],
+    controllerId?: string,
+    controllerLabel?: string,
+  ): Promise<object> {
     const startedAt = Date.now();
     try {
       const result = await this.executor.executeRaw(frame.method, frame.params, {
         sessionId: frame.sessionId,
         actor: frame.actor,
         grantedScopes,
-        isAi: isAiActor(frame.actor),
+        isAi: [frame.actor, controllerId, controllerLabel].some((actor) => actor !== undefined && isAiActor(actor)),
+        allowConfirmBypass: controllerId === undefined,
       });
-      this.send({
+      return {
         type: 'rpc.response',
         requestId: frame.requestId,
         sessionId: frame.sessionId,
         ok: true,
         result,
         durationMs: Date.now() - startedAt,
-      });
+      };
     } catch (error) {
       const rpcError =
         error instanceof RpcError
           ? error
           : new RpcError('internal_error', error instanceof Error ? error.message : String(error));
-      this.send({
+      return {
         type: 'rpc.response',
         requestId: frame.requestId,
         sessionId: frame.sessionId,
@@ -854,7 +963,7 @@ export class NexDeskAgent {
           ...(rpcError.riskLevel ? { riskLevel: rpcError.riskLevel } : {}),
         },
         durationMs: Date.now() - startedAt,
-      });
+      };
     }
   }
 }

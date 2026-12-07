@@ -28,6 +28,8 @@ import type {
   StreamCapabilities,
   WireMessage,
 } from '@nexdesk/protocol';
+import { createStateStore } from './store.js';
+import type { PersistedDevice } from './store.js';
 
 export const SIGNALING_SERVER_VERSION = '0.1.0';
 
@@ -35,7 +37,9 @@ const DEFAULT_PORT = 18790;
 const DEFAULT_OWNER_TOKEN = 'nexdesk-dev-token';
 const DEFAULT_ASSIST_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_ASSIST_APPROVAL_TIMEOUT_MS = 60 * 1000;
-const DEFAULT_MAX_AUDIT_EVENTS = 200;
+const DEFAULT_MAX_AUDIT_EVENTS = 500;
+const DEFAULT_DIRECT_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
+const DEFAULT_MAX_PERSISTED_AUDIT_EVENTS = 500;
 const MAX_ASSIST_PIN_ATTEMPTS = 5;
 const MAX_WS_PAYLOAD_BYTES = 32 * 1024 * 1024;
 
@@ -61,8 +65,12 @@ export interface SignalingServerOptions {
   assistTtlMs?: number;
   /** How long an assist request waits for the host decision. Defaults to 60 seconds. */
   assistApprovalTimeoutMs?: number;
-  /** Number of audit events retained. Defaults to 200. */
+  /** Number of audit events retained. Defaults to 500. */
   maxAuditEvents?: number;
+  /** Optional directory for restoring/persisting owned device history and audit events. */
+  dataDir?: string;
+  /** Lifetime of a direct session ticket. Defaults to 12 hours. */
+  directTokenTtlMs?: number;
   /** Optional diagnostic logger. */
   logger?: (message: string) => void;
 }
@@ -112,6 +120,7 @@ interface AgentState {
   arch: string;
   osVersion: string;
   mode: AgentMode;
+  macAddresses?: string[];
   endpoints: NetworkEndpoint[];
   stream: StreamCapabilities;
   directControlPort?: number;
@@ -151,6 +160,8 @@ interface SessionState {
   grantedScopes: PermissionScope[];
   createdAt: number;
   assistCode?: string;
+  directToken?: string;
+  directTokenExpiresAt?: number;
   approvalTimer?: ReturnType<typeof setTimeout>;
 }
 
@@ -164,6 +175,9 @@ interface PendingRpc {
   riskLevel: RiskLevel;
   summary: string;
   startedAt: number;
+  internal?: boolean;
+  timeout?: ReturnType<typeof setTimeout>;
+  resolve?: (response: RpcResponseFrame) => void;
 }
 
 interface BindingInfo {
@@ -348,6 +362,9 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
   const assistTtlMs = options.assistTtlMs ?? DEFAULT_ASSIST_TTL_MS;
   const assistApprovalTimeoutMs = options.assistApprovalTimeoutMs ?? DEFAULT_ASSIST_APPROVAL_TIMEOUT_MS;
   const maxAuditEvents = options.maxAuditEvents ?? DEFAULT_MAX_AUDIT_EVENTS;
+  const directTokenTtlMs = options.directTokenTtlMs ?? DEFAULT_DIRECT_TOKEN_TTL_MS;
+  const dataDir = options.dataDir ?? process.env.NEXDESK_DATA_DIR;
+  const store = dataDir ? createStateStore(dataDir) : undefined;
   const logger = options.logger ?? ((message: string) => console.warn(message));
 
   const createdAt = Date.now();
@@ -363,7 +380,10 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
   const assistCodes = new Map<string, AssistRecord>();
   const pendingRpc = new Map<string, PendingRpc>();
   const auditEvents: AuditEvent[] = [];
+  const offlineDevices = new Map<string, PersistedDevice>();
   const remoteAddresses = new Map<WebSocket, string>();
+  let stateLoaded = false;
+  let persistenceTask: Promise<void> = Promise.resolve();
 
   const server = http.createServer((req, res) => {
     handleHttpRequest(req, res);
@@ -460,6 +480,15 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       return;
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/wol') {
+      if (!isHttpAuthorized(req, url)) {
+        writeJson(res, 401, { error: 'unauthorized' });
+        return;
+      }
+      void handleWolRequest(req, res);
+      return;
+    }
+
     if (req.method !== 'GET') {
       writeJson(res, 405, { error: 'method_not_allowed' });
       return;
@@ -530,6 +559,134 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       candidates.push(queryToken);
     }
     return candidates.some((candidate) => secureEqualString(candidate, ownerToken));
+  }
+
+  async function handleWolRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    let rawBody = '';
+    try {
+      for await (const chunk of req) {
+        rawBody += chunk.toString();
+        if (Buffer.byteLength(rawBody) > 64 * 1024) {
+          writeJson(res, 413, { error: 'payload_too_large' });
+          return;
+        }
+      }
+      const body: unknown = rawBody ? JSON.parse(rawBody) : {};
+      if (!isRecord(body)) {
+        writeJson(res, 400, { error: 'bad_request', message: 'Expected a JSON object' });
+        return;
+      }
+      const targetId = isNonEmptyString(body.deviceId) ? body.deviceId.trim() : undefined;
+      const target = targetId ? (agents.get(targetId)?.mode === 'owned'
+        ? toPersistedDevice(agents.get(targetId)!)
+        : offlineDevices.get(targetId)) : undefined;
+      const mac = isNonEmptyString(body.mac) ? body.mac.trim() : target?.macAddresses?.[0];
+      if (!mac || !isValidMac(mac)) {
+        writeJson(res, 400, { error: 'bad_request', message: 'A valid mac or known deviceId is required' });
+        return;
+      }
+      const relayId = isNonEmptyString(body.relayDeviceId) ? body.relayDeviceId.trim() : undefined;
+      const candidates = [...agents.values()].filter((candidate) =>
+        candidate.mode === 'owned' && candidate.deviceId !== targetId && isOpen(candidate.ws) &&
+        (!target || shareLocalNetwork(target.endpoints, candidate.endpoints)));
+      const relay = relayId ? candidates.find((candidate) => candidate.deviceId === relayId) : candidates[0];
+      if (!relay) {
+        writeJson(res, 404, { error: 'relay_unavailable' });
+        return;
+      }
+      const params = {
+        mac,
+        ...(isNonEmptyString(body.broadcast) ? { broadcast: body.broadcast.trim() } : {}),
+        ...(typeof body.port === 'number' && Number.isInteger(body.port) && body.port >= 1 && body.port <= 65535
+          ? { port: body.port }
+          : {}),
+      };
+      const rpcResponse = await sendInternalWol(relay, params);
+      if (rpcResponse.ok) {
+        writeJson(res, 200, { ok: true, relayDeviceId: relay.deviceId, result: rpcResponse.result ?? null });
+      } else {
+        writeJson(res, rpcResponse.error?.code === 'RPC_TIMEOUT' ? 504 : 502, {
+          ok: false,
+          relayDeviceId: relay.deviceId,
+          error: rpcResponse.error ?? { code: 'RPC_FAILED', message: 'WOL relay failed' },
+        });
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      writeJson(res, 400, { error: 'bad_request', message });
+    }
+  }
+
+  function sendInternalWol(
+    relay: AgentState,
+    params: { mac: string; broadcast?: string; port?: number },
+  ): Promise<RpcResponseFrame> {
+    const requestId = `wol_${crypto.randomUUID()}`;
+    const sessionId = `wol_${crypto.randomUUID()}`;
+    return new Promise((resolve) => {
+      const pending: PendingRpc = {
+        requestId,
+        sessionId,
+        deviceId: relay.deviceId,
+        controller: relay.ws,
+        actor: 'owner:wol-api',
+        method: 'power.wol',
+        riskLevel: 'safe',
+        summary: `power.wol ${params.mac}`,
+        startedAt: Date.now(),
+        internal: true,
+        resolve,
+      };
+      pending.timeout = setTimeout(() => {
+        if (pendingRpc.delete(requestId)) {
+          resolve({
+            type: 'rpc.response', requestId, sessionId, ok: false,
+            error: { code: 'RPC_TIMEOUT', message: 'WOL relay timed out after 10 seconds' },
+            durationMs: Date.now() - pending.startedAt,
+          });
+        }
+      }, 10_000);
+      pending.timeout.unref?.();
+      pendingRpc.set(requestId, pending);
+      const frame: RpcRequestFrame<'power.wol'> = {
+        type: 'rpc.request', requestId, sessionId, actor: 'owner:wol-api', method: 'power.wol', params,
+      };
+      if (!sendFrame(relay.ws, frame)) {
+        clearTimeout(pending.timeout);
+        pendingRpc.delete(requestId);
+        resolve({
+          type: 'rpc.response', requestId, sessionId, ok: false,
+          error: { code: 'DEVICE_OFFLINE', message: 'Relay device disconnected' }, durationMs: 0,
+        });
+      }
+    });
+  }
+
+  function isValidMac(value: string): boolean {
+    return /^(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}$/i.test(value);
+  }
+
+  function shareLocalNetwork(targetEndpoints: NetworkEndpoint[], relayEndpoints: NetworkEndpoint[]): boolean {
+    const ipv4 = (host: string): string | undefined => {
+      const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+      if (!match || match.slice(1).some((part) => Number(part) > 255)) return undefined;
+      return match.slice(1, 4).join('.');
+    };
+    const ipv6Prefix = (host: string): string | undefined => {
+      const normalized = host.toLowerCase().split('%')[0];
+      const parts = normalized.split(':');
+      if (parts.length < 3 || !normalized.includes(':')) return undefined;
+      return parts.slice(0, 4).join(':');
+    };
+    return targetEndpoints.some((targetEndpoint) => relayEndpoints.some((relayEndpoint) => {
+      if (targetEndpoint.kind !== 'ipv4_lan' || relayEndpoint.kind !== 'ipv4_lan') return false;
+      const targetPrefix = ipv4(targetEndpoint.host);
+      return targetPrefix !== undefined && targetPrefix === ipv4(relayEndpoint.host);
+    }) || targetEndpoint.kind === 'ipv6' && relayEndpoints.some((relayEndpoint) => {
+      if (relayEndpoint.kind !== 'ipv6') return false;
+      const targetPrefix = ipv6Prefix(targetEndpoint.host);
+      return targetPrefix !== undefined && targetPrefix === ipv6Prefix(relayEndpoint.host);
+    }));
   }
 
   // ============================================================
@@ -654,6 +811,9 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       arch: isNonEmptyString(frame.arch) ? frame.arch.trim() : 'unknown',
       osVersion: isNonEmptyString(frame.osVersion) ? frame.osVersion.trim() : 'unknown',
       mode,
+      ...(Array.isArray(frame.macAddresses)
+        ? { macAddresses: frame.macAddresses.filter((value): value is string => typeof value === 'string' && isValidMac(value)) }
+        : {}),
       endpoints: parseEndpoints(frame.endpoints),
       stream: parseStreamCapabilities(frame.stream),
       registeredAt: now,
@@ -674,6 +834,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
 
     agents.set(deviceId, agent);
     agentsBySocket.set(ws, agent);
+    if (mode === 'owned') offlineDevices.delete(deviceId);
 
     let assistInvite: AssistInvite | undefined;
     if (mode === 'assist') {
@@ -686,6 +847,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       ...(assistInvite ? { assistInvite } : {}),
       serverTime: Date.now(),
     });
+    persistState();
   }
 
   function handleAgentHeartbeat(
@@ -708,6 +870,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     if (frame.stream !== undefined) {
       agent.stream = parseStreamCapabilities(frame.stream);
     }
+    persistState();
   }
 
   function handleAssistRefresh(ws: WebSocket): void {
@@ -843,6 +1006,8 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     sessions.set(sessionId, session);
     agent.activeSessionId = sessionId;
 
+    const directGrant = issueDirectGrant(session, agent);
+    sendFrame(agent.ws, directGrant);
     const directControlUrl = buildDirectControlUrl(agent);
     sendFrame(ws, {
       type: 'session.ready',
@@ -851,6 +1016,8 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       device: buildDeviceInfo(agent),
       grantedScopes: [...requestedScopes],
       ...(directControlUrl ? { directControlUrl } : {}),
+      directEndpoints: agent.endpoints.map((endpoint) => ({ ...endpoint })),
+      directToken: session.directToken,
     });
   }
 
@@ -1037,6 +1204,8 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     session.status = 'active';
     agent.activeSessionId = session.sessionId;
 
+    const directGrant = issueDirectGrant(session, agent);
+    sendFrame(agent.ws, directGrant);
     const directControlUrl = buildDirectControlUrl(agent);
     sendFrame(session.controller, {
       type: 'session.ready',
@@ -1045,7 +1214,25 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       device: buildDeviceInfo(agent),
       grantedScopes: [...granted],
       ...(directControlUrl ? { directControlUrl } : {}),
+      directEndpoints: agent.endpoints.map((endpoint) => ({ ...endpoint })),
+      directToken: session.directToken,
     });
+  }
+
+  function issueDirectGrant(session: SessionState, agent: AgentState): Extract<WireMessage, { type: 'session.direct_grant' }> {
+    const expiresAt = Date.now() + directTokenTtlMs;
+    const directToken = crypto.randomBytes(24).toString('hex');
+    session.directToken = directToken;
+    session.directTokenExpiresAt = expiresAt;
+    return {
+      type: 'session.direct_grant',
+      sessionId: session.sessionId,
+      controllerId: session.controllerId,
+      controllerLabel: session.controllerLabel,
+      grantedScopes: [...session.grantedScopes],
+      directToken,
+      expiresAt,
+    };
   }
 
   function handleSessionTermination(
@@ -1086,6 +1273,8 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       return;
     }
     sessions.delete(session.sessionId);
+    delete session.directToken;
+    delete session.directTokenExpiresAt;
     clearSessionApprovalTimer(session);
 
     const agent = agents.get(session.deviceId);
@@ -1295,6 +1484,25 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       return;
     }
     pendingRpc.delete(frame.requestId);
+    if (pending.timeout) clearTimeout(pending.timeout);
+
+    if (pending.internal) {
+      pending.resolve?.(frame);
+      pushAudit({
+        id: crypto.randomUUID(),
+        timestamp: Date.now(),
+        deviceId: pending.deviceId,
+        sessionId: pending.sessionId,
+        actor: pending.actor,
+        method: pending.method,
+        summary: pending.summary,
+        riskLevel: pending.riskLevel,
+        status: frame.ok ? 'ok' : 'error',
+        durationMs: typeof frame.durationMs === 'number' ? frame.durationMs : Date.now() - pending.startedAt,
+        ...(!frame.ok && frame.error?.message ? { errorMessage: frame.error.message } : {}),
+      });
+      return;
+    }
 
     const session = sessions.get(pending.sessionId);
     if (session) {
@@ -1388,6 +1596,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     if (auditEvents.length > maxAuditEvents) {
       auditEvents.length = maxAuditEvents;
     }
+    persistState();
     const payload: WireMessage = { type: 'audit.push', event };
     for (const [ws, controller] of controllers) {
       if (controller.hasOwnerAccess && isOpen(ws)) {
@@ -1401,12 +1610,19 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
   // ============================================================
 
   function handleSocketClosed(ws: WebSocket): void {
+    const agent = agentsBySocket.get(ws);
     cleanupAgentConnection(ws, 'agent_disconnected');
     cleanupControllerConnection(ws, 'controller_disconnected');
     remoteAddresses.delete(ws);
     pendingRpc.forEach((pending, requestId) => {
-      if (pending.controller === ws) {
+      if (pending.controller === ws || pending.deviceId === agent?.deviceId) {
+        if (pending.timeout) clearTimeout(pending.timeout);
         pendingRpc.delete(requestId);
+        pending.resolve?.({
+          type: 'rpc.response', requestId, sessionId: pending.sessionId, ok: false,
+          error: { code: 'DEVICE_OFFLINE', message: 'RPC peer disconnected' },
+          durationMs: Date.now() - pending.startedAt,
+        });
       }
     });
   }
@@ -1420,6 +1636,11 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     if (agents.get(agent.deviceId) === agent) {
       agents.delete(agent.deviceId);
     }
+    if (agent.mode === 'owned') {
+      offlineDevices.set(agent.deviceId, toPersistedDevice(agent));
+    } else {
+      offlineDevices.delete(agent.deviceId);
+    }
     if (agent.assistCode) {
       const record = assistCodes.get(agent.assistCode);
       if (record?.deviceId === agent.deviceId) {
@@ -1432,6 +1653,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     for (const session of affectedSessions) {
       closeSession(session, reason, ws);
     }
+    persistState();
   }
 
   function cleanupControllerConnection(ws: WebSocket, reason: string): void {
@@ -1504,6 +1726,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       online: isOpen(agent.ws),
       lastSeenAt: agent.lastSeenAt,
       endpoints: agent.endpoints.map((endpoint) => ({ ...endpoint })),
+      ...(agent.macAddresses ? { macAddresses: [...agent.macAddresses] } : {}),
       stream: { ...agent.stream, codecs: [...agent.stream.codecs] },
       grantedScopes: isActive ? [...isActive.grantedScopes] : [],
     };
@@ -1544,15 +1767,56 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
   }
 
   function getDevices(): DeviceInfo[] {
-    return [...agents.values()]
-      .filter((agent) => isOpen(agent.ws))
-      .map(buildDeviceInfo)
+    const liveDevices = [...agents.values()].filter((agent) => isOpen(agent.ws)).map(buildDeviceInfo);
+    const liveIds = new Set(liveDevices.map((device) => device.deviceId));
+    const historyDevices: DeviceInfo[] = [...offlineDevices.values()]
+      .filter((device) => !liveIds.has(device.deviceId))
+      .map((device) => ({
+        ...device,
+        mode: 'owned',
+        online: false,
+        grantedScopes: [],
+        ...(device.macAddresses ? { macAddresses: [...device.macAddresses] } : {}),
+        endpoints: device.endpoints.map((endpoint) => ({ ...endpoint })),
+        stream: { ...device.stream, codecs: [...device.stream.codecs] },
+      }));
+    return [...liveDevices, ...historyDevices]
       .sort(
         (left, right) =>
           Number(right.online) - Number(left.online) ||
           left.name.localeCompare(right.name, 'en') ||
           left.deviceId.localeCompare(right.deviceId, 'en'),
       );
+  }
+
+  function toPersistedDevice(agent: AgentState): PersistedDevice {
+    return {
+      deviceId: agent.deviceId,
+      name: agent.name,
+      hostname: agent.hostname,
+      platform: agent.platform,
+      arch: agent.arch,
+      osVersion: agent.osVersion,
+      ...(agent.macAddresses ? { macAddresses: [...agent.macAddresses] } : {}),
+      lastSeenAt: agent.lastSeenAt,
+      endpoints: agent.endpoints.map((endpoint) => ({ ...endpoint })),
+      stream: { ...agent.stream, codecs: [...agent.stream.codecs] },
+    };
+  }
+
+  function persistState(): Promise<void> {
+    if (!store) return Promise.resolve();
+    const devices = new Map<string, PersistedDevice>(offlineDevices);
+    for (const agent of agents.values()) {
+      if (agent.mode === 'owned') devices.set(agent.deviceId, toPersistedDevice(agent));
+    }
+    persistenceTask = store.save({
+      devices: [...devices.values()],
+      auditEvents: auditEvents.slice(0, DEFAULT_MAX_PERSISTED_AUDIT_EVENTS),
+    }).catch((error: unknown) => {
+      logger(`[signaling] failed to persist state: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    return persistenceTask;
   }
 
   function getAuditEvents(): AuditEvent[] {
@@ -1608,6 +1872,12 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
   }
 
   async function doStart(): Promise<SignalingAddress> {
+    if (store && !stateLoaded) {
+      const persisted = await store.load();
+      for (const device of persisted.devices) offlineDevices.set(device.deviceId, device);
+      auditEvents.push(...persisted.auditEvents.slice(0, maxAuditEvents));
+      stateLoaded = true;
+    }
     let actualHost = configuredHost;
     let address: AddressInfo;
     try {
@@ -1681,6 +1951,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
   }
 
   async function doStop(): Promise<void> {
+    await persistState();
     for (const session of sessions.values()) {
       clearSessionApprovalTimer(session);
     }
@@ -1691,16 +1962,27 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
         // Already closed.
       }
     }
+    for (const [requestId, pending] of pendingRpc) {
+      if (pending.timeout) clearTimeout(pending.timeout);
+      pending.resolve?.({
+        type: 'rpc.response', requestId, sessionId: pending.sessionId, ok: false,
+        error: { code: 'SERVER_STOPPING', message: 'Signaling server is stopping' },
+        durationMs: Date.now() - pending.startedAt,
+      });
+    }
+    pendingRpc.clear();
     await new Promise<void>((resolve) => {
       let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const finish = (): void => {
         if (!settled) {
           settled = true;
+          if (timer) clearTimeout(timer);
           resolve();
         }
       };
       wss.close(() => finish());
-      const timer = setTimeout(finish, 1000);
+      timer = setTimeout(finish, 1000);
       timer.unref?.();
     });
     await new Promise<void>((resolve) => {
@@ -1708,10 +1990,21 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
         resolve();
         return;
       }
-      server.close(() => resolve());
-      const timer = setTimeout(resolve, 1000);
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (): void => {
+        if (!settled) {
+          settled = true;
+          if (timer) clearTimeout(timer);
+          resolve();
+        }
+      };
+      server.close(finish);
+      server.closeAllConnections();
+      timer = setTimeout(finish, 1000);
       timer.unref?.();
     });
+    await persistenceTask;
 
     sessions.clear();
     pendingRpc.clear();

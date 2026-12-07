@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { WebSocket } from 'ws';
@@ -796,4 +799,128 @@ test('owned registration with a bad owner token is rejected and the socket is cl
   assert.equal(error.message, 'Invalid owner token');
   await agent.waitForClose();
   assert.equal(harness.signaling.getStats().agentsOnline, 0);
+});
+
+test('owned direct grant matches session.ready ticket and endpoints', async (t) => {
+  const harness = await startHarness(t);
+  const agent = await TestClient.connect(harness.wsUrl);
+  const endpoints = [
+    { kind: 'ipv6', host: '2001:db8::44', port: 18791, priority: 1 },
+    { kind: 'ipv4_lan', host: '192.168.1.44', port: 18791, priority: 2 },
+  ];
+  agent.send(ownedRegistration({ endpoints }));
+  await agent.nextOfType('agent.registered');
+  const controller = await TestClient.connect(harness.wsUrl);
+  await authController(controller, 'ctrl-direct-owned', 'Direct Owner', OWNER_TOKEN);
+  controller.send({ type: 'session.connect_owned', requestId: 'direct-owned', deviceId: 'dev-owned-1' });
+  const [grant, ready] = await Promise.all([
+    agent.nextOfType('session.direct_grant'),
+    controller.next((message) => message.type === 'session.ready' && message.requestId === 'direct-owned'),
+  ]);
+  assert.match(grant.directToken, /^[a-f0-9]{48}$/);
+  assert.equal(grant.directToken, ready.directToken);
+  assert.deepEqual(ready.directEndpoints, endpoints);
+  assert.deepEqual(grant.grantedScopes, ready.grantedScopes);
+  assert.equal(grant.controllerId, 'ctrl-direct-owned');
+  assert.ok(grant.expiresAt > Date.now());
+  await controller.close();
+  await agent.close();
+});
+
+test('approved assist session sends the same direct ticket to the agent and controller', async (t) => {
+  const harness = await startHarness(t);
+  const agent = await TestClient.connect(harness.wsUrl);
+  const endpoints = [{ kind: 'ipv6', host: '2001:db8::55', port: 18791, priority: 3 }];
+  agent.send(assistRegistration({ endpoints }));
+  const registered = await agent.nextOfType('agent.registered');
+  const controller = await TestClient.connect(harness.wsUrl);
+  await authController(controller, 'ctrl-direct-assist', 'Guest Controller');
+  controller.send({
+    type: 'session.connect_assist', requestId: 'direct-assist',
+    assistCode: registered.assistInvite.assistCode, pin: registered.assistInvite.pin,
+  });
+  const assistRequest = await agent.nextOfType('assist.request');
+  agent.send({
+    type: 'assist.decision', requestId: assistRequest.requestId,
+    sessionId: assistRequest.sessionId, approved: true,
+    grantedScopes: assistRequest.requestedScopes,
+  });
+  const [grant, ready] = await Promise.all([
+    agent.nextOfType('session.direct_grant'),
+    controller.next((message) => message.type === 'session.ready' && message.requestId === 'direct-assist'),
+  ]);
+  assert.equal(grant.directToken, ready.directToken);
+  assert.deepEqual(ready.directEndpoints, endpoints);
+  assert.deepEqual(grant.grantedScopes, ready.grantedScopes);
+  assert.equal(grant.controllerLabel, 'Guest Controller');
+  await controller.close();
+  await agent.close();
+});
+
+test('owned devices persist offline with MACs and audit history; assist disconnects are removed', async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nexdesk-state-'));
+  const first = await startHarness(t, { dataDir });
+  const owned = await TestClient.connect(first.wsUrl);
+  owned.send(ownedRegistration({ macAddresses: ['00:11:22:33:44:55'] }));
+  await owned.nextOfType('agent.registered');
+  const assist = await TestClient.connect(first.wsUrl);
+  assist.send(assistRegistration());
+  await assist.nextOfType('agent.registered');
+  const owner = await TestClient.connect(first.wsUrl);
+  await authController(owner, 'ctrl-audit', 'Audit Controller', OWNER_TOKEN);
+  owner.send({ type: 'audit.push', event: {
+    id: 'persisted-audit', timestamp: Date.now(), deviceId: 'dev-owned-1', sessionId: '',
+    actor: 'test', method: 'test.persist', summary: 'persist me', riskLevel: 'safe', status: 'ok',
+  } });
+  await delay(30);
+  await owned.close();
+  await assist.close();
+  assert.equal(first.signaling.getDevices().find((device) => device.deviceId === 'dev-owned-1')?.online, false);
+  assert.equal(first.signaling.getDevices().some((device) => device.deviceId === 'dev-assist-1'), false);
+  await first.signaling.stop();
+
+  const restored = createSignalingServer({ host: '127.0.0.1', port: 0, ownerToken: OWNER_TOKEN, dataDir, logger: () => undefined });
+  const address = await restored.start();
+  t.after(async () => restored.stop());
+  t.after(async () => fs.rm(dataDir, { recursive: true, force: true }));
+  const devices = await getJson(`http://127.0.0.1:${address.port}/api/devices`, OWNER_TOKEN);
+  const offline = devices.body.devices.find((device: any) => device.deviceId === 'dev-owned-1');
+  assert.equal(offline.online, false);
+  assert.deepEqual(offline.macAddresses, ['00:11:22:33:44:55']);
+  assert.equal(devices.body.devices.some((device: any) => device.deviceId === 'dev-assist-1'), false);
+  const audit = await getJson(`http://127.0.0.1:${address.port}/api/audit`, OWNER_TOKEN);
+  assert.ok(audit.body.events.some((event: any) => event.id === 'persisted-audit'));
+  await owner.close();
+});
+
+test('POST /api/wol proxies power.wol through another online owned agent', async (t) => {
+  const harness = await startHarness(t);
+  const target = await TestClient.connect(harness.wsUrl);
+  target.send(ownedRegistration({ deviceId: 'wol-target', macAddresses: ['00:aa:bb:cc:dd:ee'] }));
+  await target.nextOfType('agent.registered');
+  await target.close();
+  const relay = await TestClient.connect(harness.wsUrl);
+  relay.send(ownedRegistration({ deviceId: 'wol-relay', name: 'WOL Relay' }));
+  await relay.nextOfType('agent.registered');
+
+  const resultPromise = fetch(`${harness.httpUrl}/api/wol`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${OWNER_TOKEN}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ deviceId: 'wol-target', relayDeviceId: 'wol-relay', broadcast: '192.168.1.255', port: 9 }),
+  });
+  const request = await relay.next((message) => message.type === 'rpc.request' && message.method === 'power.wol');
+  assert.equal(request.params.mac, '00:aa:bb:cc:dd:ee');
+  assert.equal(request.params.broadcast, '192.168.1.255');
+  assert.equal(request.params.port, 9);
+  relay.send({
+    type: 'rpc.response', requestId: request.requestId, sessionId: request.sessionId,
+    ok: true, result: { sent: true, mac: request.params.mac, broadcast: request.params.broadcast, port: request.params.port },
+  });
+  const response = await resultPromise;
+  assert.equal(response.status, 200);
+  const body = await response.json() as any;
+  assert.equal(body.ok, true);
+  assert.equal(body.relayDeviceId, 'wol-relay');
+  assert.equal(body.result.sent, true);
+  await relay.close();
 });

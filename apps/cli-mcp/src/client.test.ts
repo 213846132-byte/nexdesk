@@ -175,6 +175,14 @@ async function startMockServer(): Promise<MockServer> {
               });
               return;
             }
+            case 'stream.status': {
+              rpcOk({ apolloRunning: true, endpoints: [], displays: [], firewallReady: true, recommendations: [] });
+              return;
+            }
+            case 'power.wol': {
+              rpcOk({ sent: true, mac: params.mac, broadcast: params.broadcast ?? '255.255.255.255', port: params.port ?? 9 });
+              return;
+            }
             case 'fs.upload_chunk': {
               const existing: MockUpload = uploads.get(params.path) ?? {
                 chunks: [] as Buffer[],
@@ -453,6 +461,24 @@ test('gateway proxies RPC and exposes full session/device views to the desktop U
     assert.equal(status.activeSessions[0]?.sessionId, 'sess-1');
     assert.equal(status.activeSessions[0]?.device.deviceId, 'dev-1');
 
+    const connectInfoResponse = await fetch(`${gateway.url}/api/mobile/connect-info`);
+    const connectInfo = (await connectInfoResponse.json()) as Record<string, unknown>;
+    assert.equal(connectInfoResponse.status, 200);
+    assert.equal(connectInfo.serverUrl, `ws://127.0.0.1:${server.port}/ws`);
+    assert.ok(Array.isArray(connectInfo.gatewayUrls));
+    assert.ok(Array.isArray(connectInfo.ipv6Hosts));
+    assert.ok(Array.isArray(connectInfo.lanHosts));
+    assert.equal(typeof connectInfo.artemisHint, 'string');
+    assert.ok(Array.isArray(connectInfo.devices));
+    assert.equal('ownerToken' in connectInfo, false);
+
+    const streamStatusResponse = await fetch(`${gateway.url}/api/stream/status`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId: session.sessionId }) });
+    assert.equal(streamStatusResponse.status, 200);
+    assert.equal((await streamStatusResponse.json() as { apolloRunning: boolean }).apolloRunning, true);
+    const wolResponse = await fetch(`${gateway.url}/api/wol`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId: session.sessionId, mac: '00:11:22:33:44:55' }) });
+    assert.equal(wolResponse.status, 200);
+    assert.equal((await wolResponse.json() as { sent: boolean }).sent, true);
+
     const mcpConfig = (await (await fetch(`${gateway.url}/api/mcp-config`)).json()) as {
       mcpServers: Record<string, unknown>;
       cliHint: string;
@@ -578,7 +604,12 @@ test('parseCliArgs parses all core subcommands and rejects invalid flags', () =>
   }
 
   const gateway = parseCliArgs(['gateway', '--port', '19000']);
-  assert.deepEqual(gateway, { kind: 'gateway', port: 19000, host: '127.0.0.1' });
+  assert.deepEqual(gateway, { kind: 'gateway', port: 19000, host: '127.0.0.1', mobileAccess: false });
+
+  assert.deepEqual(parseCliArgs(['doctor']), { kind: 'doctor' });
+  assert.deepEqual(parseCliArgs(['wol', '00:11:22:33:44:55', '--via', 'online-1']), { kind: 'wol', target: '00:11:22:33:44:55', via: 'online-1' });
+  assert.deepEqual(parseCliArgs(['stream', 'status', 'dev-1']), { kind: 'stream-control', action: 'status', target: 'dev-1', apply: false, json: false });
+  assert.deepEqual(parseCliArgs(['stream', 'privacy', 'dev-1', '--off']), { kind: 'stream-control', action: 'privacy', target: 'dev-1', apply: false, enabled: false, json: false });
 
   assert.throws(() => parseCliArgs(['devices', '--bogus']), CliUsageError);
   assert.throws(() => parseCliArgs(['fs', 'push', 'dev-1']), CliUsageError);
@@ -680,5 +711,63 @@ test('NexDeskClient authenticates, runs RPC and transfers files via mock signali
     await client.close();
     await server.close();
     await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('NexDeskClient upgrades to direct transport, routes RPC directly and falls back on disconnect', async () => {
+  const directServer = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await once(directServer, 'listening');
+  const directPort = (directServer.address() as AddressInfo).port;
+  let directPeer: import('ws').WebSocket | undefined;
+  const directRequests: Array<Record<string, unknown>> = [];
+  directServer.on('connection', (socket) => {
+    directPeer = socket;
+    socket.on('message', (raw: Buffer) => {
+      const message = JSON.parse(raw.toString()) as Record<string, any>;
+      directRequests.push(message);
+      if (message.type === 'direct.auth') socket.send(JSON.stringify({ type: 'direct.authed', sessionId: message.sessionId, ok: true }));
+      if (message.type === 'rpc.request') socket.send(JSON.stringify({ type: 'rpc.response', requestId: message.requestId, sessionId: message.sessionId, ok: true, result: { direct: true }, durationMs: 1 }));
+    });
+  });
+
+  const signaling = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await once(signaling, 'listening');
+  const signalingPort = (signaling.address() as AddressInfo).port;
+  const relayRequests: Array<Record<string, unknown>> = [];
+  signaling.on('connection', (socket) => socket.on('message', (raw: Buffer) => {
+    const message = JSON.parse(raw.toString()) as Record<string, any>;
+    relayRequests.push(message);
+    if (message.type === 'controller.auth') socket.send(JSON.stringify({ type: 'controller.authed', controllerId: message.controllerId, hasOwnerAccess: true, serverTime: Date.now() }));
+    if (message.type === 'session.connect_owned') socket.send(JSON.stringify({ type: 'session.ready', requestId: message.requestId, sessionId: 'direct-session', device: DEVICE_FIXTURE, grantedScopes: [...ALL_SCOPES], directToken: 'one-time-direct-token', directEndpoints: [{ kind: 'ipv4_lan', host: '127.0.0.1', port: directPort, priority: 1 }] }));
+    if (message.type === 'rpc.request') socket.send(JSON.stringify({ type: 'rpc.response', requestId: message.requestId, sessionId: message.sessionId, ok: true, result: { direct: false }, durationMs: 1 }));
+  }));
+  const client = new NexDeskClient({ serverUrl: `ws://127.0.0.1:${signalingPort}/ws`, connectTimeoutMs: 1_000, requestTimeoutMs: 1_000 });
+  const transportChanges: string[] = [];
+  client.on('transportChanged', (event) => transportChanges.push(event.transport));
+  try {
+    await client.connect();
+    const session = await client.connectOwned('dev-1');
+    const deadline = Date.now() + 2_000;
+    while (client.getSession(session.sessionId)?.transport === 'relay' && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(client.getSession(session.sessionId)?.transport, 'direct-lan');
+    assert.equal(client.getSession(session.sessionId)?.directEndpoint, `ws://127.0.0.1:${directPort}/direct`);
+    assert.ok(typeof client.getSession(session.sessionId)?.directRttMs === 'number');
+    const directResult = await client.rpc(session.sessionId, 'stream.status', {}, 'human:test');
+    assert.equal((directResult as unknown as { direct: boolean }).direct, true);
+    assert.equal(directRequests.some((message) => message.type === 'rpc.request'), true);
+    assert.equal(relayRequests.some((message) => message.type === 'rpc.request'), false);
+    directPeer?.close();
+    const fallbackDeadline = Date.now() + 1_000;
+    while (client.getSession(session.sessionId)?.transport !== 'relay' && Date.now() < fallbackDeadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(client.getSession(session.sessionId)?.transport, 'relay');
+    assert.deepEqual(transportChanges, ['direct-lan', 'relay']);
+  } finally {
+    await client.close();
+    for (const socket of signaling.clients) socket.terminate();
+    for (const socket of directServer.clients) socket.terminate();
+    await Promise.all([
+      new Promise<void>((resolve) => signaling.close(() => resolve())),
+      new Promise<void>((resolve) => directServer.close(() => resolve())),
+    ]);
   }
 });

@@ -1,12 +1,15 @@
 import type {
   AgentMode,
+  ArtemisConnectProfile,
   AssistInvite,
   AuditEvent,
   DeviceInfo,
   DisplayInfo,
   NetworkEndpoint,
   PermissionScope,
+  StreamBootstrapAction,
   StreamCapabilities,
+  StreamStatusReport,
   UiNode,
   WindowInfo,
 } from './types.js';
@@ -162,6 +165,32 @@ export interface StreamPrepareResult {
   candidates: NetworkEndpoint[];
   moonlightArgs: string[];
   directControlUrl?: string;
+  artemisProfile?: ArtemisConnectProfile;
+}
+
+export interface StreamBootstrapParams {
+  dryRun?: boolean;
+  configureFirewall?: boolean;
+  ensureVirtualDisplay?: boolean;
+}
+
+export interface StreamBootstrapResult {
+  dryRun: boolean;
+  actions: StreamBootstrapAction[];
+  setupCommand: string;
+}
+
+export interface PowerWolParams {
+  mac: string;
+  broadcast?: string;
+  port?: number;
+}
+
+export interface PowerWolResult {
+  sent: boolean;
+  mac: string;
+  broadcast: string;
+  port: number;
 }
 
 export interface RpcMethodMap {
@@ -257,9 +286,25 @@ export interface RpcMethodMap {
     params: StreamPrepareParams;
     result: StreamPrepareResult;
   };
+  'stream.status': {
+    params: Record<string, never> | undefined;
+    result: StreamStatusReport;
+  };
+  'stream.bootstrap': {
+    params: StreamBootstrapParams;
+    result: StreamBootstrapResult;
+  };
+  'stream.privacy': {
+    params: { enabled: boolean };
+    result: { enabled: boolean; method: string; message: string };
+  };
   'stream.pair_pin': {
     params: { pin: string; clientName?: string };
     result: { paired: boolean; message: string };
+  };
+  'power.wol': {
+    params: PowerWolParams;
+    result: PowerWolResult;
   };
   'net.probe': {
     params: Record<string, never> | undefined;
@@ -318,6 +363,7 @@ export type WireMessage =
       mode: AgentMode;
       ownerToken?: string;
       endpoints: NetworkEndpoint[];
+      macAddresses?: string[];
       stream: StreamCapabilities;
       directControlPort?: number;
     }
@@ -404,6 +450,29 @@ export type WireMessage =
       device: DeviceInfo;
       grantedScopes: PermissionScope[];
       directControlUrl?: string;
+      directEndpoints?: NetworkEndpoint[];
+      directToken?: string;
+    }
+  | {
+      type: 'session.direct_grant';
+      sessionId: string;
+      controllerId: string;
+      controllerLabel: string;
+      grantedScopes: PermissionScope[];
+      directToken: string;
+      expiresAt: number;
+    }
+  | {
+      type: 'direct.auth';
+      sessionId: string;
+      directToken: string;
+      controllerId: string;
+    }
+  | {
+      type: 'direct.authed';
+      sessionId: string;
+      ok: boolean;
+      message?: string;
     }
   | {
       type: 'session.rejected';

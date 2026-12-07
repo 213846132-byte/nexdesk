@@ -1,0 +1,16 @@
+services:
+  signaling:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: nexdesk-signaling:latest
+    container_name: nexdesk-signaling
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      NEXDESK_HOST: "::"
+      NEXDESK_PORT: "18790"
+      NEXDESK_OWNER_TOKEN: ${NEXDESK_OWNER_TOKEN:?Set a strong NEXDESK_OWNER_TOKEN in .env}
+      NEXDESK_DATA_DIR: /data
+    volumes:
+      - ./data:/data

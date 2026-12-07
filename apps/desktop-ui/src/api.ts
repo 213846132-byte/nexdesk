@@ -1,7 +1,28 @@
-import type { AuditEvent, DeviceInfo, PermissionScope, RpcMethod, RpcMethodMap } from '@nexdesk/protocol';
+import type {
+  AuditEvent,
+  DeviceInfo,
+  PermissionScope,
+  RpcMethod,
+  RpcMethodMap,
+  StreamBootstrapResult,
+  StreamStatusReport,
+} from '@nexdesk/protocol';
 
-export const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:18792';
+function resolveDefaultGatewayUrl(): string {
+  if (typeof window !== 'undefined') {
+    const port = window.location.port;
+    // Vite dev server runs on 18793; otherwise assume hosted directly by nexdesk gateway
+    if (port && port !== '18793') {
+      return window.location.origin;
+    }
+  }
+  return 'http://127.0.0.1:18792';
+}
+
+export const DEFAULT_GATEWAY_URL = resolveDefaultGatewayUrl();
 export const DEFAULT_AGENT_API_URL = 'http://127.0.0.1:18794';
+
+export type TransportKind = 'relay' | 'direct-ipv6' | 'direct-lan' | 'direct-mesh';
 
 export interface ActiveSessionView {
   sessionId: string;
@@ -9,6 +30,9 @@ export interface ActiveSessionView {
   grantedScopes: PermissionScope[];
   directControlUrl?: string;
   connectedAt: number;
+  transport?: TransportKind;
+  directEndpoint?: string;
+  directRttMs?: number;
 }
 
 export interface GatewayStatus {
@@ -18,12 +42,29 @@ export interface GatewayStatus {
   activeSessions: ActiveSessionView[];
 }
 
+export interface MobileConnectInfo {
+  serverUrl: string;
+  gatewayUrls?: string[];
+  ipv6Hosts?: string[];
+  lanHosts?: string[];
+  artemisHint?: string;
+  devices?: Array<{
+    deviceId: string;
+    name: string;
+    online: boolean;
+    ipv6?: string;
+    apolloPort?: number;
+  }>;
+  [key: string]: unknown;
+}
+
 export interface LocalAgentStatus {
   online: boolean;
   mode: 'owned' | 'assist';
   deviceId: string;
   name: string;
   serverUrl: string;
+  directPort?: number;
   assistCode?: string;
   pin?: string;
   expiresAt?: number;
@@ -39,11 +80,19 @@ export interface LocalAgentStatus {
   recentAudit: AuditEvent[];
 }
 
+function getAccessPinHeader(): Record<string, string> {
+  if (typeof window === 'undefined') return {};
+  const params = new URLSearchParams(window.location.search);
+  const pin = params.get('accessPin') || window.localStorage.getItem('nexdesk_access_pin');
+  return pin ? { 'X-NexDesk-Pin': pin } : {};
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
     headers: {
       'content-type': 'application/json',
+      ...getAccessPinHeader(),
       ...(init?.headers ?? {}),
     },
   });
@@ -132,6 +181,48 @@ export class GatewayApi {
       method: 'POST',
       body: JSON.stringify({ sessionId, ...options }),
     });
+  }
+
+  getStreamStatus(sessionId: string): Promise<StreamStatusReport> {
+    return requestJson(`${this.baseUrl}/api/stream/status`, {
+      method: 'POST',
+      body: JSON.stringify({ sessionId }),
+    });
+  }
+
+  bootstrapStream(
+    sessionId: string,
+    options: { dryRun?: boolean; configureFirewall?: boolean } = { dryRun: true },
+  ): Promise<StreamBootstrapResult> {
+    return requestJson(`${this.baseUrl}/api/stream/bootstrap`, {
+      method: 'POST',
+      body: JSON.stringify({ sessionId, ...options }),
+    });
+  }
+
+  setPrivacyScreen(
+    sessionId: string,
+    enabled: boolean,
+  ): Promise<{ enabled: boolean; method: string; message: string }> {
+    return requestJson(`${this.baseUrl}/api/stream/privacy`, {
+      method: 'POST',
+      body: JSON.stringify({ sessionId, enabled }),
+    });
+  }
+
+  sendWol(
+    sessionId: string,
+    mac: string,
+    broadcast?: string,
+  ): Promise<{ sent: boolean; mac: string; broadcast: string; port: number }> {
+    return requestJson(`${this.baseUrl}/api/wol`, {
+      method: 'POST',
+      body: JSON.stringify({ sessionId, mac, broadcast }),
+    });
+  }
+
+  getMobileConnectInfo(): Promise<MobileConnectInfo> {
+    return requestJson(`${this.baseUrl}/api/mobile/connect-info`);
   }
 
   getAudit(): Promise<{ events: AuditEvent[] }> {

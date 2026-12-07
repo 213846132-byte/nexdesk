@@ -1,0 +1,27 @@
+[Unit]
+Description=NexDesk signaling server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nexdesk
+Group=nexdesk
+WorkingDirectory=/opt/nexdesk
+EnvironmentFile=/etc/nexdesk/signaling.env
+Environment=NEXDESK_HOST=::
+Environment=NEXDESK_PORT=18790
+Environment=NEXDESK_DATA_DIR=/var/lib/nexdesk-signaling
+ExecStart=/usr/bin/node /opt/nexdesk/apps/signaling-server/dist/index.js
+Restart=on-failure
+RestartSec=3
+StateDirectory=nexdesk-signaling
+StateDirectoryMode=0750
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/nexdesk-signaling
+
+[Install]
+WantedBy=multi-user.target

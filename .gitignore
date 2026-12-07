@@ -12,3 +12,4 @@ native/NexDesk.WinBridge/bin/
 native/NexDesk.WinBridge/obj/
 apps/desktop-ui/dist/
 .nexdesk/
+release/

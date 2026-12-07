@@ -24,12 +24,14 @@ import {
   type FsWriteResult,
   type NetworkEndpoint,
   type PermissionScope,
+  type PowerWolParams,
   type RiskLevel,
   type RpcMethod,
   type RpcMethodMap,
   type ScreenCaptureParams,
   type ShellExecParams,
   type ShellExecResult,
+  type StreamBootstrapParams,
   type StreamCapabilities,
   type StreamPrepareParams,
   type UiNode,
@@ -37,8 +39,18 @@ import {
 } from '@nexdesk/protocol';
 
 import { probeNetworkEndpoints } from './network.js';
-import { pairApolloPin, prepareStream } from './stream.js';
+import {
+  bootstrapStream,
+  detectStreamingCapabilities,
+  getStreamStatus,
+  pairApolloPin,
+  prepareStream,
+  setWindowsPrivacyScreen,
+  type PrivacyScreenControl,
+  type StreamFirewallCheck,
+} from './stream.js';
 import type { DesktopBridge } from './winbridge.js';
+import { sendWakeOnLan } from './wol.js';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_TIMEOUT_MS = 300_000;
@@ -68,17 +80,21 @@ export interface RpcCallContext {
   /** Omit to skip scope checks (local/owned trusted callers). */
   grantedScopes?: readonly PermissionScope[];
   isAi?: boolean;
+  /** Direct clients cannot attest to a signaling-side confirmation. */
+  allowConfirmBypass?: boolean;
 }
 
 export interface RpcExecutorOptions {
   deviceId: string;
   mode: AgentMode;
   bridge: DesktopBridge;
-  directPort: number;
+  directPort: number | (() => number);
   apolloPort?: number;
   getDevice?: () => DeviceInfo;
   getEndpoints?: () => NetworkEndpoint[];
   getStream?: () => StreamCapabilities;
+  privacyScreenControl?: PrivacyScreenControl;
+  streamFirewall?: StreamFirewallCheck;
   onAudit?: (event: AuditEvent) => void;
   now?: () => number;
   maxAuditEvents?: number;
@@ -242,6 +258,13 @@ function killProcessTree(child: ReturnType<typeof spawn>): void {
  * and records a bounded audit trail (200 events by default).
  */
 export class RpcExecutor {
+  private privacyChange: Promise<unknown> = Promise.resolve();
+  private privacyEnabled = false;
+
+  get privacyScreenActive(): boolean {
+    return this.privacyEnabled;
+  }
+
   private readonly options: RpcExecutorOptions;
   private readonly auditEvents: AuditEvent[] = [];
   private readonly executableCache = new Map<string, boolean>();
@@ -287,7 +310,7 @@ export class RpcExecutor {
         if (
           assessment.level === 'confirm' &&
           this.options.mode === 'assist' &&
-          shellParams['allowConfirmBypass'] !== true
+          (context.allowConfirmBypass === false || shellParams['allowConfirmBypass'] !== true)
         ) {
           throw new RpcError(
             'command_requires_confirmation',
@@ -424,9 +447,17 @@ export class RpcExecutor {
       case 'clipboard.set':
         return this.clipboardSet(params as { text: string });
       case 'stream.prepare':
-        return this.streamPrepare(params as StreamPrepareParams);
+        return this.streamPrepare(asRecord(params));
+      case 'stream.status':
+        return this.streamStatus();
+      case 'stream.bootstrap':
+        return this.streamBootstrap(asRecord(params));
+      case 'stream.privacy':
+        return this.streamPrivacy(asRecord(params));
       case 'stream.pair_pin':
         return this.streamPairPin(params as { pin: string; clientName?: string });
+      case 'power.wol':
+        return this.wakeOnLan(asRecord(params) as unknown as PowerWolParams);
       case 'net.probe':
         return Promise.resolve(this.netProbe());
       case 'audit.recent':
@@ -992,20 +1023,74 @@ export class RpcExecutor {
   }
 
   private async streamPrepare(params: StreamPrepareParams): Promise<Awaited<ReturnType<typeof prepareStream>>> {
-    const apolloPort = this.options.apolloPort ?? 47_989;
-    const provided = this.options.getEndpoints?.() ?? [];
-    const endpoints = provided.length
-      ? provided
-      : probeNetworkEndpoints(this.options.directPort, apolloPort).endpoints;
-    const displays = await this.safeDisplays();
-    const capabilities = this.cachedStream();
+    const { stream, endpoints, displays } = await this.streamInventory();
+    return prepareStream(params, endpoints, displays, { capabilities: stream });
+  }
 
-    return prepareStream(
-      params,
+  private get directPort(): number {
+    const port = this.options.directPort;
+    return typeof port === 'function' ? port() : port;
+  }
+
+  private async streamInventory(): Promise<Pick<
+    RpcMethodMap['stream.status']['result'], 'stream' | 'endpoints' | 'displays'
+  >> {
+    const [detected, displays] = await Promise.all([
+      this.cachedStream() ?? detectStreamingCapabilities(),
+      this.safeDisplays(),
+    ]);
+    const endpoints = this.options.getEndpoints?.() ??
+      probeNetworkEndpoints(this.directPort, detected.apolloPort).endpoints;
+    const easyTierRunning = Boolean(detected.easyTierRunning || endpoints.some((endpoint) => endpoint.kind === 'easytier'));
+    return {
       endpoints,
       displays,
-      capabilities ? { capabilities } : {},
-    );
+      stream: {
+        ...detected,
+        virtualDisplayAvailable: detected.virtualDisplayAvailable || displays.some((display) => display.isVirtual),
+        easyTierInstalled: Boolean(detected.easyTierInstalled || easyTierRunning),
+        easyTierRunning,
+        privacyScreenActive: this.privacyScreenActive,
+      },
+    };
+  }
+
+  private async streamStatus(): Promise<RpcMethodMap['stream.status']['result']> {
+    return getStreamStatus(await this.streamInventory(), this.directPort, this.options.streamFirewall);
+  }
+
+  private async streamBootstrap(params: StreamBootstrapParams): Promise<RpcMethodMap['stream.bootstrap']['result']> {
+    return bootstrapStream(params, await this.streamInventory(), this.directPort, this.options.streamFirewall);
+  }
+
+  private streamPrivacy(params: Record<string, unknown>): Promise<RpcMethodMap['stream.privacy']['result']> {
+    const { enabled } = params;
+    if (typeof enabled !== 'boolean') {
+      throw new RpcError('invalid_params', 'enabled 必须是布尔值');
+    }
+    const control = this.options.privacyScreenControl ?? setWindowsPrivacyScreen;
+    const change = this.privacyChange.then(async () => {
+      try {
+        const result = await control(enabled);
+        this.privacyEnabled = enabled;
+        return { ...result, enabled };
+      } catch (error) {
+        throw new RpcError('privacy_screen_failed', error instanceof Error ? error.message : String(error));
+      }
+    });
+    this.privacyChange = change.catch(() => {});
+    return change;
+  }
+
+  private async wakeOnLan(params: PowerWolParams): Promise<RpcMethodMap['power.wol']['result']> {
+    try {
+      return await sendWakeOnLan(params);
+    } catch (error) {
+      if (error instanceof TypeError || error instanceof RangeError) {
+        throw new RpcError('invalid_params', error.message);
+      }
+      throw error;
+    }
   }
 
   private async streamPairPin(params: { pin: string; clientName?: string }): Promise<{ paired: boolean; message: string }> {
@@ -1017,7 +1102,7 @@ export class RpcExecutor {
 
   private netProbe(): RpcMethodMap['net.probe']['result'] {
     const probe = probeNetworkEndpoints(
-      this.options.directPort,
+      this.directPort,
       this.options.apolloPort ?? 47_989,
     );
     return {

@@ -45,6 +45,40 @@ export interface StreamCapabilities {
   supportsHdr: boolean;
   moonlightPath?: string;
   apolloWebUrl?: string;
+  easyTierInstalled?: boolean;
+  easyTierRunning?: boolean;
+  privacyScreenActive?: boolean;
+}
+
+export interface StreamBootstrapAction {
+  id: string;
+  title: string;
+  status: 'ok' | 'missing' | 'applied' | 'skipped' | 'error';
+  detail: string;
+  commandHint?: string;
+}
+
+export interface StreamStatusReport {
+  stream: StreamCapabilities;
+  endpoints: NetworkEndpoint[];
+  displays: DisplayInfo[];
+  firewallReady: boolean;
+  recommendations: string[];
+}
+
+export interface ArtemisConnectProfile {
+  host: string;
+  port: number;
+  endpointKind: EndpointKind;
+  width: number;
+  height: number;
+  fps: number;
+  bitrateKbps: number;
+  chroma444: boolean;
+  hdr: boolean;
+  useVirtualDisplay: boolean;
+  appName: string;
+  deepLink: string;
 }
 
 export interface ActiveControllerSummary {
@@ -66,6 +100,7 @@ export interface DeviceInfo {
   online: boolean;
   lastSeenAt: number;
   endpoints: NetworkEndpoint[];
+  macAddresses?: string[];
   stream: StreamCapabilities;
   assistCode?: string;
   grantedScopes: PermissionScope[];

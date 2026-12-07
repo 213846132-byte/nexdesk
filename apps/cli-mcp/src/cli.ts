@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { PermissionScope, ShellExecParams } from '@nexdesk/protocol';
@@ -16,7 +17,7 @@ import {
   coercePermissionScopes,
   type ActiveSession,
 } from './client.js';
-import { createLocalGateway } from './gateway.js';
+import { createLocalGateway, findMoonlightExecutable } from './gateway.js';
 
 const CLI_VERSION = '0.1.0';
 const CLI_ACTOR = 'human:cli';
@@ -26,6 +27,9 @@ type ShellKind = NonNullable<ShellExecParams['shell']>;
 export type CliCommand =
   | { kind: 'help' }
   | { kind: 'version' }
+  | { kind: 'doctor' }
+  | { kind: 'wol'; target: string; via?: string }
+  | { kind: 'stream-control'; action: 'status' | 'bootstrap' | 'privacy'; target: string; pin?: string; apply: boolean; enabled?: boolean; json: boolean }
   | { kind: 'config-show'; json: boolean }
   | { kind: 'config-set'; serverUrl?: string; ownerToken?: string; controllerLabel?: string }
   | { kind: 'devices'; json: boolean }
@@ -167,7 +171,7 @@ export type CliCommand =
       json: boolean;
       scopes?: PermissionScope[];
     }
-  | { kind: 'gateway'; port: number; host: string };
+  | { kind: 'gateway'; port: number; host: string; mobileAccess: boolean; accessPin?: string };
 
 export class CliUsageError extends Error {
   constructor(message: string) {
@@ -334,6 +338,17 @@ export function parseCliArgs(argv: readonly string[]): CliCommand {
   const rest = args.slice(1);
 
   switch (group) {
+    case 'doctor': {
+      const tokens = tokenize(rest, {});
+      if (tokens.positionals.length) throw new CliUsageError('doctor 不接受额外参数');
+      return { kind: 'doctor' };
+    }
+    case 'wol': {
+      const tokens = tokenize(rest, { via: 'value' });
+      const target = positional(tokens, 0, '<mac-or-deviceId>');
+      const via = stringFlag(tokens, 'via');
+      return { kind: 'wol', target, ...(via ? { via } : {}) };
+    }
     case 'config': {
       const action = rest[0];
       const tokens = tokenize(rest.slice(1), {
@@ -670,9 +685,21 @@ export function parseCliArgs(argv: readonly string[]): CliCommand {
         hdr: 'boolean',
         virtual: 'boolean',
         privacy: 'boolean',
+        apply: 'boolean',
+        on: 'boolean',
+        off: 'boolean',
         json: 'boolean',
         scopes: 'value',
       });
+      if (action === 'status' || action === 'bootstrap' || action === 'privacy') {
+        const target = positional(tokens, 0, '<target>');
+        const pin = stringFlag(tokens, 'pin');
+        if (action === 'privacy' && boolFlag(tokens, 'on') === boolFlag(tokens, 'off')) {
+          throw new CliUsageError('stream privacy 必须且只能指定 --on 或 --off');
+        }
+        if (action !== 'bootstrap' && boolFlag(tokens, 'apply')) throw new CliUsageError('--apply 只适用于 stream bootstrap');
+        return { kind: 'stream-control', action, target, ...(pin ? { pin } : {}), apply: boolFlag(tokens, 'apply'), ...(action === 'privacy' ? { enabled: boolFlag(tokens, 'on') } : {}), json: boolFlag(tokens, 'json') };
+      }
       if (action !== 'prepare') {
         throw new CliUsageError(`未知 stream 子命令: ${action ?? '(缺失)'}`);
       }
@@ -706,7 +733,7 @@ export function parseCliArgs(argv: readonly string[]): CliCommand {
     }
 
     case 'gateway': {
-      const tokens = tokenize(rest, { port: 'value', host: 'value' });
+      const tokens = tokenize(rest, { port: 'value', host: 'value', 'mobile-access': 'boolean', 'access-pin': 'value' });
       if (tokens.positionals.length > 0) {
         throw new CliUsageError(`gateway 不接受额外参数: ${tokens.positionals.join(' ')}`);
       }
@@ -714,6 +741,8 @@ export function parseCliArgs(argv: readonly string[]): CliCommand {
         kind: 'gateway',
         port: parseIntOption(stringFlag(tokens, 'port'), '--port', 1, 65_535) ?? DEFAULT_GATEWAY_PORT,
         host: stringFlag(tokens, 'host') ?? '127.0.0.1',
+        mobileAccess: boolFlag(tokens, 'mobile-access'),
+        ...(stringFlag(tokens, 'access-pin') ? { accessPin: stringFlag(tokens, 'access-pin') } : {}),
       };
     }
 
@@ -729,6 +758,8 @@ export function renderHelp(): string {
   nexdesk config show [--json]
   nexdesk config set --server <ws://...> --token <ownerToken> [--label <name>]
   nexdesk devices [--json]
+  nexdesk doctor
+  nexdesk wol <mac-or-deviceId> --via <onlineDeviceId>
   nexdesk exec <deviceId|assistCode> "<command>" [--pin <pin>] [--shell pwsh|powershell|cmd] [--cwd <dir>] [--timeout <ms>]
   nexdesk fs ls <target> <remotePath> [--hidden] [--json] [--pin <pin>]
   nexdesk fs read <target> <remotePath> [--out <file>] [--encoding utf8|base64] [--max-bytes <n>] [--pin <pin>]
@@ -744,7 +775,10 @@ export function renderHelp(): string {
   nexdesk clipboard get <target> [--json] [--pin <pin>]
   nexdesk clipboard set <target> "<text>" [--pin <pin>]
   nexdesk stream prepare <target> [--fps 120] [--width 2560] [--height 1440] [--bitrate 80000] [--444] [--hdr] [--virtual] [--privacy] [--json] [--pin <pin>]
-  nexdesk gateway [--port 18792] [--host 127.0.0.1]
+  nexdesk stream status <target> [--pin <pin>] [--json]
+  nexdesk stream bootstrap <target> [--apply] [--pin <pin>]
+  nexdesk stream privacy <target> --on|--off [--pin <pin>]
+  nexdesk gateway [--port 18792] [--host 127.0.0.1] [--mobile-access] [--access-pin <pin>]
 
 说明:
   · 传 --pin 时，<target> 会被当作 9 位 assistCode，走临时协助会话（connectAssist）。
@@ -813,6 +847,7 @@ const SCOPES_BY_COMMAND: Partial<Record<CliCommand['kind'], PermissionScope[]>> 
   'clipboard-get': ['input_control'],
   'clipboard-set': ['input_control'],
   'stream-prepare': ['view_screen'],
+  'stream-control': ['view_screen', 'input_control', 'shell_exec'],
 };
 
 interface SessionCommand {
@@ -863,6 +898,51 @@ async function execute(command: CliCommand): Promise<number> {
       console.log(CLI_VERSION);
       return 0;
     }
+    case 'doctor': {
+      const config = loadConfig();
+      const interfaces = Object.values(os.networkInterfaces()).flatMap((items) => items ?? []);
+      const publicIpv6 = interfaces.some((item) => !item.internal && item.family === 'IPv6' && !/^(fe80:|fc|fd)/i.test(item.address));
+      let health = false;
+      let healthDetail = '';
+      try {
+        const endpoint = new URL(config.serverUrl);
+        endpoint.protocol = endpoint.protocol === 'wss:' ? 'https:' : 'http:';
+        endpoint.pathname = '/health';
+        endpoint.search = '';
+        endpoint.hash = '';
+        const response = await fetch(endpoint, { signal: AbortSignal.timeout(2_500) });
+        health = response.ok;
+        healthDetail = `HTTP ${response.status}`;
+      } catch (error) { healthDetail = (error as Error).message; }
+      const findOnPath = (names: string[]): string | undefined => {
+        for (const entry of (process.env.PATH ?? '').split(path.delimiter)) for (const name of names) {
+          const candidate = path.join(entry, name);
+          if (fs.existsSync(candidate)) return candidate;
+        }
+        return undefined;
+      };
+      const moonlight = findMoonlightExecutable().executable;
+      const repoRootFromCli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+      const winBridgeCandidates = [
+        process.env.NEXDESK_WINBRIDGE_PATH,
+        path.resolve(repoRootFromCli, 'native/NexDesk.WinBridge/bin/Release/net6.0-windows/NexDesk.WinBridge.exe'),
+        path.resolve(repoRootFromCli, 'native/NexDesk.WinBridge/bin/Debug/net6.0-windows/NexDesk.WinBridge.exe'),
+        path.resolve(process.cwd(), 'native/NexDesk.WinBridge/bin/Release/net6.0-windows/NexDesk.WinBridge.exe'),
+      ].filter((item): item is string => !!item);
+      const winBridge = winBridgeCandidates.find((item) => fs.existsSync(item));
+      const mcpScript = fileURLToPath(new URL('./mcp.js', import.meta.url));
+      const checks = [
+        { name: 'IPv6', ok: publicIpv6, detail: publicIpv6 ? '检测到非链路本地 IPv6' : '未检测到公网/ULA IPv6' },
+        { name: 'Signaling /health', ok: health, detail: healthDetail },
+        { name: 'Apollo', ok: !!(process.env.NEXDESK_APOLLO_PATH && fs.existsSync(process.env.NEXDESK_APOLLO_PATH)) || !!findOnPath(['Apollo.exe']), detail: '检查 NEXDESK_APOLLO_PATH / PATH' },
+        { name: 'Moonlight', ok: !!moonlight, detail: moonlight ?? '未找到可执行文件' },
+        { name: 'EasyTier', ok: !!findOnPath(['easytier-core.exe', 'easytier-core']), detail: '检查 easytier-core 是否在 PATH' },
+        { name: 'NexDesk.WinBridge.exe', ok: !!winBridge, detail: winBridge ?? '设置 NEXDESK_WINBRIDGE_PATH' },
+        { name: 'mcp.js', ok: fs.existsSync(mcpScript), detail: mcpScript },
+      ];
+      for (const check of checks) console.log(`${check.ok ? 'OK' : 'FAIL'}  ${check.name}: ${check.detail}`);
+      return checks.every((check) => check.ok) ? 0 : 1;
+    }
     case 'config-show': {
       console.log(describeConfig(loadConfig(), command.json));
       return 0;
@@ -896,7 +976,7 @@ async function execute(command: CliCommand): Promise<number> {
       return 0;
     }
     case 'gateway': {
-      const gateway = await createLocalGateway({ port: command.port, host: command.host });
+      const gateway = await createLocalGateway({ port: command.port, host: command.host, mobileAccess: command.mobileAccess, ...(command.accessPin ? { accessPin: command.accessPin } : {}) });
       console.log(`NexDesk 本机控制网关已启动: ${gateway.url}`);
       console.log('按 Ctrl+C 停止。');
       await new Promise<void>((resolve) => {
@@ -1188,6 +1268,47 @@ async function execute(command: CliCommand): Promise<number> {
         }
         return result.ready ? 0 : 1;
       });
+    }
+    case 'stream-control': {
+      return withSession(command, async (client, session) => {
+        if (command.action === 'status') {
+          const result = await client.rpc(session.sessionId, 'stream.status', {}, CLI_ACTOR);
+          console.log(JSON.stringify(result, null, 2));
+          return 0;
+        }
+        if (command.action === 'bootstrap') {
+          const result = await client.rpc(session.sessionId, 'stream.bootstrap', { dryRun: !command.apply, configureFirewall: command.apply }, CLI_ACTOR, 120_000);
+          console.log(JSON.stringify(result, null, 2));
+          return 0;
+        }
+        const result = await client.rpc(session.sessionId, 'stream.privacy', { enabled: command.enabled! }, CLI_ACTOR);
+        console.log(JSON.stringify(result, null, 2));
+        return 0;
+      });
+    }
+    case 'wol': {
+      const client = await createClient();
+      let session: ActiveSession | undefined;
+      try {
+        const macPattern = /^(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}$/i;
+        let mac = command.target;
+        const devices = await client.listDevices();
+        if (!macPattern.test(mac)) {
+          const device = devices.find((item) => item.deviceId === command.target);
+          if (!device) throw new Error(`找不到设备 ${command.target}`);
+          mac = device.macAddresses?.[0] ?? '';
+          if (!mac) throw new Error(`设备 ${command.target} 没有上报 MAC 地址`);
+        }
+        const senderId = command.via ?? devices.find((item) => item.online && item.deviceId !== command.target)?.deviceId;
+        if (!senderId) throw new Error('没有可用的在线发送设备；请使用 --via <onlineDeviceId> 指定');
+        session = await client.connectOwned(senderId, ['view_screen', 'shell_exec']);
+        const result = await client.rpc(session.sessionId, 'power.wol', { mac }, CLI_ACTOR);
+        console.log(JSON.stringify(result, null, 2));
+        return 0;
+      } finally {
+        if (session) await client.disconnect(session.sessionId, 'CLI WOL 完成').catch(() => undefined);
+        await client.close().catch(() => undefined);
+      }
     }
     default: {
       const exhaustive: never = command;

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { createSocket } from 'node:dgram';
+import { once } from 'node:events';
 import fs from 'node:fs/promises';
+import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -20,11 +23,15 @@ import {
   type StreamCapabilities,
   type UiNode,
   type WindowInfo,
+  type WireMessage,
 } from '@nexdesk/protocol';
+import WebSocket, { WebSocketServer } from 'ws';
 
-import { probeNetworkEndpoints, type NetworkInterfaceMap } from './network.js';
+import { NexDeskAgent, type NexDeskAgentConfig } from './agent.js';
+import { collectMacAddresses, probeNetworkEndpoints, type NetworkInterfaceMap } from './network.js';
 import { RpcError, RpcExecutor, type RpcCallContext, type RpcExecutorOptions } from './rpc.js';
 import { prepareStream } from './stream.js';
+import { buildMagicPacket } from './wol.js';
 import type {
   AssistDialogRequest,
   AssistDialogResult,
@@ -433,4 +440,339 @@ test('stream.prepare 选出最优地址并生成 Moonlight 参数', async () => 
   assert.equal(rpcPrepared.recommendedEndpoint?.kind, 'ipv6');
   assert.equal(rpcPrepared.moonlightArgs[1], '2408:8207:aaaa:bbbb::1');
   assert.ok(rpcPrepared.moonlightArgs.includes('--hdr'));
+});
+
+type Frame<T extends WireMessage['type']> = Extract<WireMessage, { type: T }>;
+
+function receive<T extends WireMessage['type']>(socket: WebSocket, type: T): Promise<Frame<T>> {
+  return new Promise((resolve, reject) => {
+    const onMessage = (data: WebSocket.RawData): void => {
+      const message = JSON.parse(data.toString()) as WireMessage;
+      if (message.type === type) {
+        cleanUp();
+        resolve(message as Frame<T>);
+      }
+    };
+    const onClose = (): void => {
+      cleanUp();
+      reject(new Error(`Socket closed before ${type}`));
+    };
+    const timer = setTimeout(() => {
+      cleanUp();
+      reject(new Error(`Timed out waiting for ${type}`));
+    }, 2_000);
+    const cleanUp = (): void => {
+      clearTimeout(timer);
+      socket.off('message', onMessage);
+      socket.off('close', onClose);
+    };
+    socket.on('message', onMessage);
+    socket.on('close', onClose);
+  });
+}
+
+function send(socket: WebSocket, frame: WireMessage): void {
+  socket.send(JSON.stringify(frame));
+}
+
+async function startTestAgent(t: test.TestContext, options: NexDeskAgentConfig = {}) {
+  const signaling = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  t.after(async () => {
+    for (const client of signaling.clients) {
+      client.terminate();
+    }
+    await new Promise<void>((resolve) => signaling.close(() => resolve()));
+  });
+  await once(signaling, 'listening');
+  const address = signaling.address();
+  assert.ok(address && typeof address === 'object');
+  const registered = new Promise<{ socket: WebSocket; frame: Frame<'agent.register'> }>((resolve, reject) => {
+    signaling.once('connection', (socket) => {
+      void receive(socket, 'agent.register').then((frame) => resolve({ socket, frame }), reject);
+    });
+  });
+  const agent = new NexDeskAgent({
+    serverUrl: `ws://127.0.0.1:${address.port}/ws`,
+    directPort: 0,
+    localApiPort: 0,
+    bridge: new MockBridge(),
+    ...options,
+  });
+  t.after(() => agent.stop());
+  await agent.start();
+  return { agent, ...await registered };
+}
+
+async function openDirect(t: test.TestContext, port: number, host = '127.0.0.1'): Promise<WebSocket> {
+  const direct = new WebSocket(`ws://${host}:${port}/direct`);
+  t.after(() => direct.terminate());
+  await once(direct, 'open', { signal: AbortSignal.timeout(1_500) });
+  return direct;
+}
+
+async function authenticate(direct: WebSocket, grant: Frame<'session.direct_grant'>, token = grant.directToken) {
+  const reply = receive(direct, 'direct.authed');
+  send(direct, {
+    type: 'direct.auth',
+    controllerId: grant.controllerId,
+    sessionId: grant.sessionId,
+    directToken: token,
+  });
+  return reply;
+}
+
+test('Agent 双栈直连认证、RPC 和会话撤销，stop 关闭控制面及管理接口', { timeout: 6_000 }, async (t) => {
+  const { agent, frame: register, socket: signaling } = await startTestAgent(t);
+  const status = agent.getStatus();
+  assert.ok(status.directPort > 0);
+  assert.equal(register.directControlPort, status.directPort);
+  assert.ok(register.endpoints.every((endpoint) => endpoint.port === status.directPort));
+  assert.deepEqual(register.macAddresses, collectMacAddresses());
+
+  const grant: Frame<'session.direct_grant'> = {
+    type: 'session.direct_grant',
+    sessionId: 'ses-direct',
+    controllerId: 'test-controller',
+    controllerLabel: 'Test Controller',
+    directToken: crypto.randomBytes(24).toString('hex'),
+    expiresAt: Date.now() + 5_000,
+    grantedScopes: ['view_screen', 'shell_exec'],
+  };
+  const approved = receive(signaling, 'assist.decision');
+  send(signaling, {
+    type: 'assist.request',
+    requestId: 'assist',
+    sessionId: grant.sessionId,
+    controllerId: grant.controllerId,
+    controllerLabel: grant.controllerLabel,
+    requestedScopes: grant.grantedScopes,
+  });
+  assert.equal((await approved).approved, true);
+  send(signaling, grant);
+
+  const v4 = await openDirect(t, status.directPort);
+  const v6 = await openDirect(t, status.directPort, '[::1]');
+  assert.equal((await authenticate(v4, grant)).ok, true);
+  assert.equal((await authenticate(v6, grant)).ok, true);
+
+  const request: Frame<'rpc.request'> = {
+    type: 'rpc.request',
+    requestId: 'inspect',
+    sessionId: grant.sessionId,
+    actor: grant.controllerId,
+    method: 'screen.displays',
+    params: undefined,
+  };
+  const reply = receive(v6, 'rpc.response');
+  send(v6, request);
+  const response = await reply;
+  assert.equal(response.requestId, request.requestId);
+  assert.equal(response.ok, true);
+  assert.deepEqual(response.result, { displays: new MockBridge().displayFixtures });
+
+  const denied = receive(v4, 'rpc.response');
+  send(v4, {
+    ...request, method: 'clipboard.get',
+  });
+  assert.equal((await denied).error?.code, 'scope_denied');
+
+  const confirmDenied = receive(v4, 'rpc.response');
+  send(v4, {
+    ...request, method: 'shell.exec', params: { command: 'echo shutdown', allowConfirmBypass: true },
+  });
+  assert.equal((await confirmDenied).error?.code, 'command_requires_confirmation');
+
+  const wrongToken = await openDirect(t, status.directPort);
+  const wrongTokenClosed = once(wrongToken, 'close');
+  assert.equal((await authenticate(wrongToken, grant, 'bad-token')).ok, false);
+  assert.equal((await wrongTokenClosed)[0], 1008);
+
+  const bothClosed = Promise.all([once(v4, 'close'), once(v6, 'close')]);
+  send(signaling, { type: 'assist.revoke', sessionId: grant.sessionId, reason: 'test' });
+  await bothClosed;
+  assert.equal(agent.getStatus().activeController, undefined);
+
+  const revoked = await openDirect(t, status.directPort);
+  assert.equal((await authenticate(revoked, grant)).ok, false);
+
+  const waitingForAuth = await openDirect(t, status.directPort);
+  const stopped = Promise.all([once(waitingForAuth, 'close'), once(signaling, 'close')]);
+  const url = `http://127.0.0.1:${status.localApiPort}/api/agent/status`;
+  const managementReply = await fetch(url);
+  assert.equal(managementReply.status, 200);
+  const managementStatus = await managementReply.json() as { directPort: number };
+  assert.equal(managementStatus.directPort, status.directPort);
+  await Promise.all([agent.stop(), agent.stop()]);
+  await stopped;
+  await assert.rejects(fetch(url));
+});
+
+test('已过期直连令牌和 session.closed 关闭已认证连接', { timeout: 6_000 }, async (t) => {
+  const { agent, socket: signaling } = await startTestAgent(t, { mode: 'owned' });
+  const grant: Frame<'session.direct_grant'> = {
+    type: 'session.direct_grant',
+    sessionId: 'owned-session',
+    controllerId: 'test-controller',
+    controllerLabel: 'Test Controller',
+    directToken: 'owned-grant',
+    expiresAt: Date.now() - 100,
+    grantedScopes: ['view_screen'],
+  };
+  send(signaling, grant);
+  const wrong = await openDirect(t, agent.getStatus().directPort);
+  assert.equal((await authenticate(wrong, grant)).ok, false);
+
+  send(signaling, { ...grant, expiresAt: Date.now() + 5_000 });
+  const direct = await openDirect(t, agent.getStatus().directPort);
+  assert.equal((await authenticate(direct, grant)).ok, true);
+  const closed = once(direct, 'close');
+  send(signaling, { type: 'session.closed', sessionId: grant.sessionId, reason: 'test' });
+  await closed;
+});
+
+test('直连端口被占用时 Agent 继续注册和提供本地管理接口', { timeout: 6_000 }, async (t) => {
+  const listener = createServer();
+  listener.listen({ host: '::', port: 0, ipv6Only: false });
+  t.after(() => new Promise<void>((resolve) => listener.close(() => resolve())));
+  await once(listener, 'listening');
+  const address = listener.address();
+  assert.ok(address && typeof address === 'object');
+  const { agent, frame } = await startTestAgent(t, { directPort: address.port });
+  assert.equal(agent.getStatus().directPort, -1);
+  assert.equal(frame.directControlPort, undefined);
+  assert.ok(frame.endpoints.every((endpoint) => endpoint.port <= 0));
+  assert.ok(agent.getStatus().localApiPort > 0);
+});
+
+test('power.wol 通过 UDP 发出 102 字节魔术包并校验 MAC', { timeout: 4_000 }, async (t) => {
+  const receiver = createSocket('udp4');
+  t.after(() => receiver.close());
+  receiver.bind(0, '127.0.0.1');
+  await once(receiver, 'listening');
+  const packet = once(receiver, 'message', { signal: AbortSignal.timeout(2_000) });
+  const executor = makeExecutor();
+  const result = await executor.execute('power.wol', {
+    mac: 'ab-CD-12-34-56-78', broadcast: '127.0.0.1', port: receiver.address().port,
+  }, makeContext());
+  assert.equal(result.mac, 'ab:cd:12:34:56:78');
+  assert.equal(result.sent, true);
+  const [bytes] = await packet;
+  assert.ok(Buffer.isBuffer(bytes));
+  assert.equal(bytes.length, 102);
+  assert.equal(bytes.subarray(0, 6).toString('hex'), 'ffffffffffff');
+  assert.equal(bytes.subarray(6).toString('hex'), 'abcd12345678'.repeat(16));
+  assert.deepEqual(buildMagicPacket('abcd12345678'), bytes);
+  assert.throws(() => buildMagicPacket('00:00:00:00:00:00'), TypeError);
+  await assert.rejects(
+    executor.execute('power.wol', { mac: 'ab:cd-12:34:56:78' }, makeContext()),
+    { code: 'invalid_params' },
+  );
+});
+
+test('stream.status 和 bootstrap 体检，dryRun 不配置防火墙且权限失败返回动作', async () => {
+  const calls: Array<[number, boolean]> = [];
+  const endpoints: NetworkEndpoint[] = [
+    ...TEST_ENDPOINTS,
+    { kind: 'easytier', host: '10.144.1.2', port: 18_791, priority: 70 },
+  ];
+  const executor = makeExecutor({
+    getEndpoints: () => endpoints,
+    getStream: () => TEST_CAPABILITIES,
+    streamFirewall: async (port, configure) => {
+      calls.push([port, configure]);
+      if (configure) {
+        throw new Error('配置防火墙需要管理员权限');
+      }
+      return false;
+    },
+  });
+  const report = await executor.execute('stream.status', undefined, makeContext());
+  assert.equal(report.stream.easyTierInstalled, true);
+  assert.equal(report.stream.easyTierRunning, true);
+  assert.equal(report.stream.privacyScreenActive, false);
+  assert.equal(report.firewallReady, false);
+  assert.equal(report.displays.length, 1);
+  assert.deepEqual(report.endpoints, endpoints);
+
+  const dry = await executor.execute('stream.bootstrap', { dryRun: true, configureFirewall: true }, makeContext());
+  assert.equal(dry.dryRun, true);
+  assert.match(dry.setupCommand, /scripts\/setup-streaming\.ps1.*-CheckOnly/);
+  assert.equal(dry.actions.find((item) => item.id === 'firewall')?.status, 'missing');
+  assert.equal(dry.actions.find((item) => item.id === 'easytier')?.status, 'ok');
+  assert.deepEqual(calls, [[18_791, false], [18_791, false]]);
+
+  const attempted = await executor.execute('stream.bootstrap', { dryRun: false, configureFirewall: true }, makeContext());
+  assert.equal(attempted.dryRun, false);
+  const firewall = attempted.actions.find((item) => item.id === 'firewall');
+  assert.equal(firewall?.status, 'error');
+  assert.match(firewall?.detail ?? '', /管理员权限/);
+  assert.deepEqual(calls.slice(2), [[18_791, false], [18_791, true]]);
+});
+
+test('stream.prepare 生成 IPv6 Artemis 连接配置，缺少 IPv6 时选 LAN', async () => {
+  const params = { width: 3840, height: 2160, fps: 240, bitrateKbps: 60_000, chroma444: true, hdr: true, useVirtualDisplay: true };
+  const report = await prepareStream(params, TEST_ENDPOINTS, [], { capabilities: TEST_CAPABILITIES });
+  const profile = report.artemisProfile;
+  assert.ok(profile);
+  assert.deepEqual(
+    { ...profile, deepLink: undefined },
+    {
+      host: '2408:8207:aaaa:bbbb::1', port: 47_989, endpointKind: 'ipv6',
+      width: 3840, height: 2160, fps: 144, bitrateKbps: 60_000,
+      chroma444: true, hdr: true, useVirtualDisplay: true, appName: 'Desktop', deepLink: undefined,
+    },
+  );
+  const url = new URL(profile.deepLink);
+  assert.equal(url.protocol, 'artemis:');
+  assert.equal(url.host, 'connect');
+  assert.equal(url.searchParams.get('host'), profile.host);
+  assert.equal(url.searchParams.get('port'), String(profile.port));
+  const lan = await prepareStream(params, TEST_ENDPOINTS.filter((endpoint) => endpoint.kind !== 'ipv6'), [], {
+    capabilities: TEST_CAPABILITIES,
+  });
+  assert.equal(lan.artemisProfile?.host, '192.168.1.20');
+});
+
+test('stream.privacy 通过注入控制器切换，失败时保留上次成功状态', async () => {
+  const changes: boolean[] = [];
+  let fail = false;
+  const executor = makeExecutor({
+    getStream: () => TEST_CAPABILITIES,
+    streamFirewall: async () => true,
+    privacyScreenControl: async (enabled) => {
+      if (fail) {
+        throw new Error('display unavailable');
+      }
+      changes.push(enabled);
+      return { method: 'mock-monitor', message: 'mocked' };
+    },
+  });
+  assert.deepEqual(
+    await executor.execute('stream.privacy', { enabled: true }, makeContext()),
+    { enabled: true, method: 'mock-monitor', message: 'mocked' },
+  );
+  fail = true;
+  await assert.rejects(
+    executor.execute('stream.privacy', { enabled: false }, makeContext()),
+    { code: 'privacy_screen_failed' },
+  );
+  assert.equal((await executor.execute('stream.status', undefined, makeContext())).stream.privacyScreenActive, true);
+  fail = false;
+  await executor.execute('stream.privacy', { enabled: false }, makeContext());
+  assert.equal((await executor.execute('stream.status', undefined, makeContext())).stream.privacyScreenActive, false);
+  assert.deepEqual(changes, [true, false]);
+});
+
+test('collectMacAddresses 规范化、去重并跳过回环和无效 MAC', () => {
+  const interfaces: NetworkInterfaceMap = {
+    Ethernet: [v4('192.168.0.11'), { ...v6('2408::1'), mac: '00-11-22-33-44-55' }],
+    WiFi: [{ ...v4('192.168.0.12'), mac: 'ABCDEF123456' }],
+    Loopback: [{ ...v4('127.0.0.1'), mac: '01:22:33:44:55:66' }],
+    Virtual: [
+      { ...v4('10.0.0.2'), mac: '00:00:00:00:00:00' },
+      { ...v4('10.0.0.3'), mac: 'bad-mac' },
+      { ...v4('10.0.0.4'), mac: '02:22:33:44:55:66', internal: true },
+    ],
+  };
+  assert.deepEqual(collectMacAddresses(interfaces), ['00:11:22:33:44:55', 'ab:cd:ef:12:34:56']);
 });

@@ -19,6 +19,34 @@ export interface NetworkProbeResult {
 
 export type NetworkInterfaceMap = NodeJS.Dict<os.NetworkInterfaceInfo[]>;
 
+export function normalizeMacAddress(value: string): string | undefined {
+  const mac = value.trim().toLowerCase();
+  if (!/^(?:[0-9a-f]{12}|[0-9a-f]{2}([:-])(?:[0-9a-f]{2}\1){4}[0-9a-f]{2})$/.test(mac)) {
+    return undefined;
+  }
+  const bytes = mac.replace(/[:-]/g, '');
+  return bytes === '000000000000' ? undefined : bytes.match(/../g)?.join(':');
+}
+
+export function collectMacAddresses(
+  interfaces: NetworkInterfaceMap = os.networkInterfaces(),
+): string[] {
+  const macs = new Set<string>();
+  for (const addresses of Object.values(interfaces)) {
+    for (const info of addresses ?? []) {
+      const host = normalizeHost(info.address);
+      if (info.internal || isIpv4Loopback(host) || isIpv6Loopback(host)) {
+        continue;
+      }
+      const mac = normalizeMacAddress(info.mac);
+      if (mac) {
+        macs.add(mac);
+      }
+    }
+  }
+  return [...macs].sort();
+}
+
 const PRIORITY: Record<EndpointKind, number> = {
   ipv6: 100,
   ipv4_lan: 80,

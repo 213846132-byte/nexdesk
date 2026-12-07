@@ -49,6 +49,9 @@ export interface ActiveSession {
   device: DeviceInfo;
   grantedScopes: PermissionScope[];
   directControlUrl?: string;
+  transport: 'relay' | 'direct-ipv6' | 'direct-lan' | 'direct-mesh';
+  directEndpoint?: string;
+  directRttMs?: number;
   connectedAt: number;
 }
 
@@ -63,6 +66,7 @@ export interface NexDeskClientEvents {
   audit: AuditEvent;
   sessionOpened: ActiveSession;
   sessionClosed: SessionClosedEvent;
+  transportChanged: { sessionId: string; transport: ActiveSession['transport']; directEndpoint?: string; directRttMs?: number };
   error: Error;
 }
 
@@ -104,6 +108,14 @@ export class NexDeskClientError extends Error {
 
 interface PendingRequest {
   resolve: (message: WireMessage) => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
+  frame?: WireMessage;
+}
+
+interface DirectAuthWaiter {
+  sessionId: string;
+  resolve: (message: Extract<WireMessage, { type: 'direct.authed' }>) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
 }
@@ -157,6 +169,9 @@ export class NexDeskClient {
   private readonly listeners = new Map<NexDeskClientEventName, Set<(payload: never) => void>>();
   private readonly pending = new Map<string, PendingRequest>();
   private readonly sessions = new Map<string, ActiveSession>();
+  private readonly directSockets = new Map<string, WebSocket>();
+  private readonly directAuthWaiters = new Map<string, DirectAuthWaiter>();
+  private readonly directTimers = new Map<string, NodeJS.Timeout>();
   private socket: WebSocket | null = null;
   private authWaiter: AuthWaiter | null = null;
   private connecting: Promise<void> | null = null;
@@ -422,6 +437,14 @@ export class NexDeskClient {
         this.emit('audit', message.event);
         return;
       }
+      case 'direct.authed': {
+        const waiter = this.directAuthWaiters.get(message.sessionId);
+        if (waiter) {
+          if (message.ok) waiter.resolve(message);
+          else waiter.reject(new NexDeskClientError('DIRECT_AUTH_FAILED', message.message ?? '直连认证失败'));
+        }
+        return;
+      }
       case 'session.closed': {
         const existing = this.sessions.get(message.sessionId);
         this.sessions.delete(message.sessionId);
@@ -505,11 +528,12 @@ export class NexDeskClient {
         );
       }, timeoutMs);
       timer.unref?.();
-      this.pending.set(requestId, { resolve, reject, timer });
+      this.pending.set(requestId, { resolve, reject, timer, frame });
     });
 
     try {
-      this.sendFrame(frame);
+      if (frame.type === 'rpc.request') this.sendRpcFrame(frame);
+      else this.sendFrame(frame);
     } catch (error) {
       const pending = this.pending.get(requestId);
       if (pending) {
@@ -519,6 +543,130 @@ export class NexDeskClient {
       }
     }
     return response;
+  }
+
+  private sendRpcFrame(frame: Extract<WireMessage, { type: 'rpc.request' }>): void {
+    const direct = this.directSockets.get(frame.sessionId);
+    if (direct?.readyState === WebSocket.OPEN) {
+      direct.send(JSON.stringify(frame), (error) => {
+        if (error) this.fallbackPendingRpc(frame.sessionId);
+      });
+      return;
+    }
+    this.sendFrame(frame);
+  }
+
+  private fallbackPendingRpc(sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (session?.transport !== 'relay') this.setTransport(sessionId, 'relay');
+    for (const pending of this.pending.values()) {
+      if (pending.frame?.type === 'rpc.request' && pending.frame.sessionId === sessionId) {
+        try { this.sendFrame(pending.frame); } catch { /* signaling close will reject pending RPCs */ }
+      }
+    }
+  }
+
+  private setTransport(
+    sessionId: string,
+    transport: ActiveSession['transport'],
+    directEndpoint?: string,
+    directRttMs?: number,
+  ): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    session.transport = transport;
+    if (directEndpoint) session.directEndpoint = directEndpoint;
+    else delete session.directEndpoint;
+    if (directRttMs !== undefined) session.directRttMs = directRttMs;
+    else delete session.directRttMs;
+    this.emit('transportChanged', {
+      sessionId,
+      transport,
+      ...(session.directEndpoint ? { directEndpoint: session.directEndpoint } : {}),
+      ...(session.directRttMs !== undefined ? { directRttMs: session.directRttMs } : {}),
+    });
+  }
+
+  private async tryDirect(session: ActiveSession, token: string, endpoints: Array<{kind: string; host: string; port: number}>): Promise<void> {
+    const rank: Record<string, number> = { ipv6: 0, ipv4_lan: 1, easytier: 2, tailscale: 3 };
+    const candidates = endpoints
+      .filter((endpoint) => endpoint.host && endpoint.port > 0 && endpoint.kind in rank)
+      .sort((a, b) => rank[a.kind]! - rank[b.kind]! || a.port - b.port);
+    for (const endpoint of candidates) {
+      if (!this.sessions.has(session.sessionId)) return;
+      const host = endpoint.host.includes(':') && !endpoint.host.startsWith('[') ? `[${endpoint.host}]` : endpoint.host;
+      const address = `ws://${host}:${endpoint.port}/direct`;
+      const socket = new WebSocket(address, { handshakeTimeout: 1_500 });
+      this.directSockets.set(session.sessionId, socket);
+      const startedAt = Date.now();
+      const candidateDeadline = startedAt + 1_500;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('timeout')), Math.max(1, candidateDeadline - Date.now()));
+          this.directTimers.set(session.sessionId, timer);
+          const cleanup = (): void => { clearTimeout(timer); this.directTimers.delete(session.sessionId); socket.off('open', onOpen); socket.off('error', onError); socket.off('close', onClose); socket.off('unexpected-response', onUnexpectedResponse); };
+          const onOpen = (): void => { cleanup(); resolve(); };
+          const onError = (error: Error): void => { cleanup(); reject(error); };
+          const onClose = (): void => { cleanup(); reject(new Error('closed')); };
+          const onUnexpectedResponse = (_request: unknown, response: IncomingMessage): void => { response.resume(); cleanup(); reject(new Error(`HTTP ${response.statusCode ?? 0}`)); };
+          socket.once('open', onOpen); socket.once('error', onError); socket.once('close', onClose); socket.once('unexpected-response', onUnexpectedResponse);
+        });
+        const authenticated = new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('auth timeout')), Math.max(1, candidateDeadline - Date.now()));
+          this.directTimers.set(session.sessionId, timer);
+          const waiter: DirectAuthWaiter = {
+            sessionId: session.sessionId,
+            resolve: () => { clearTimeout(timer); this.directTimers.delete(session.sessionId); this.directAuthWaiters.delete(session.sessionId); resolve(); },
+            reject: (error) => { clearTimeout(timer); this.directTimers.delete(session.sessionId); this.directAuthWaiters.delete(session.sessionId); reject(error); },
+            timer,
+          };
+          this.directAuthWaiters.set(session.sessionId, waiter);
+          socket.on('message', (raw: WebSocket.RawData) => {
+            try {
+              const message = JSON.parse(raw.toString()) as WireMessage;
+              if (message.type === 'direct.authed' && message.sessionId === session.sessionId) this.handleIncoming(raw);
+              else if (message.type === 'rpc.response') this.settlePending(message);
+            } catch { /* malformed direct frame is ignored */ }
+          });
+          socket.send(JSON.stringify({ type: 'direct.auth', sessionId: session.sessionId, directToken: token, controllerId: this.controllerId }));
+        });
+        await authenticated;
+        if (!this.sessions.has(session.sessionId)) { socket.close(); return; }
+        const transport = endpoint.kind === 'ipv6' ? 'direct-ipv6' : endpoint.kind === 'ipv4_lan' ? 'direct-lan' : 'direct-mesh';
+        this.setTransport(session.sessionId, transport, address, Date.now() - startedAt);
+        socket.on('close', () => {
+          if (this.directSockets.get(session.sessionId) !== socket) return;
+          this.directSockets.delete(session.sessionId);
+          this.fallbackPendingRpc(session.sessionId);
+        });
+        socket.on('error', () => {
+          if (this.directSockets.get(session.sessionId) === socket) {
+            this.directSockets.delete(session.sessionId);
+            this.fallbackPendingRpc(session.sessionId);
+          }
+        });
+        return;
+      } catch {
+        const waiter = this.directAuthWaiters.get(session.sessionId);
+        if (waiter) { clearTimeout(waiter.timer); this.directAuthWaiters.delete(session.sessionId); }
+        const timer = this.directTimers.get(session.sessionId);
+        if (timer) clearTimeout(timer);
+        this.directTimers.delete(session.sessionId);
+        if (this.directSockets.get(session.sessionId) === socket) this.directSockets.delete(session.sessionId);
+        try { socket.terminate(); } catch { /* ignored */ }
+      }
+    }
+  }
+
+  private closeDirect(sessionId: string): void {
+    const socket = this.directSockets.get(sessionId);
+    this.directSockets.delete(sessionId);
+    const waiter = this.directAuthWaiters.get(sessionId);
+    if (waiter) { clearTimeout(waiter.timer); this.directAuthWaiters.delete(sessionId); waiter.reject(new Error('session closed')); }
+    const timer = this.directTimers.get(sessionId);
+    if (timer) clearTimeout(timer);
+    this.directTimers.delete(sessionId);
+    if (socket) { try { socket.terminate(); } catch { /* already closed */ } }
   }
 
   private sendFrame(frame: WireMessage): void {
@@ -557,6 +705,7 @@ export class NexDeskClient {
     const closedSessions = [...this.sessions.values()];
     this.sessions.clear();
     for (const session of closedSessions) {
+      this.closeDirect(session.sessionId);
       this.emit('sessionClosed', {
         sessionId: session.sessionId,
         reason: '信令连接已断开，会话终止',
@@ -600,8 +749,17 @@ export class NexDeskClient {
 
   /** 主动关闭连接（会取消所有未完成请求）。 */
   async close(): Promise<void> {
+    for (const sessionId of new Set([...this.directSockets.keys(), ...this.directAuthWaiters.keys(), ...this.directTimers.keys()])) this.closeDirect(sessionId);
+    this.stopHeartbeat();
+    for (const [requestId, pending] of this.pending) {
+      clearTimeout(pending.timer);
+      this.pending.delete(requestId);
+      pending.reject(new NexDeskClientError('CONNECTION_CLOSED', '客户端已关闭'));
+    }
+    if (this.authWaiter) this.authWaiter.reject(new NexDeskClientError('CONNECTION_CLOSED', '客户端已关闭'));
     const socket = this.socket;
     if (!socket) {
+      this.sessions.clear();
       return;
     }
     await new Promise<void>((resolve) => {
@@ -630,6 +788,7 @@ export class NexDeskClient {
         finish();
       }
     });
+    this.sessions.clear();
   }
 
   async listDevices(): Promise<DeviceInfo[]> {
@@ -689,15 +848,31 @@ export class NexDeskClient {
       device: message.device,
       grantedScopes: message.grantedScopes,
       ...(message.directControlUrl ? { directControlUrl: message.directControlUrl } : {}),
+      transport: 'relay',
       connectedAt: Date.now(),
     };
     this.sessions.set(session.sessionId, session);
     this.emit('sessionOpened', session);
+    if (message.directToken) {
+      const endpoints = [...(message.directEndpoints ?? [])];
+      if (endpoints.length === 0 && message.directControlUrl) {
+        try {
+          const directUrl = new URL(message.directControlUrl);
+          const host = directUrl.hostname.replace(/^\[|\]$/g, '');
+          const port = Number(directUrl.port || (directUrl.protocol === 'wss:' ? 443 : 80));
+          if (host && Number.isInteger(port) && port > 0) {
+            endpoints.push({ kind: host.includes(':') ? 'ipv6' : 'ipv4_lan', host, port, priority: 0 });
+          }
+        } catch { /* malformed optional direct URL is ignored */ }
+      }
+      void this.tryDirect(session, message.directToken, endpoints);
+    }
     return session;
   }
 
   /** 主动断开指定会话。 */
   async disconnect(sessionId: string, reason = '主控端主动断开'): Promise<void> {
+    this.closeDirect(sessionId);
     const frame = { type: 'session.close' as const, sessionId, reason };
     try {
       this.sendFrame(frame);
@@ -708,6 +883,7 @@ export class NexDeskClient {
       }
     }
     if (this.sessions.delete(sessionId)) {
+      this.setTransport(sessionId, 'relay');
       this.emit('sessionClosed', { sessionId, reason });
     }
   }
