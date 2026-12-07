@@ -23,9 +23,9 @@ interface QualityProfile {
 }
 
 const QUALITY_PROFILES: QualityProfile[] = [
-  { id: 'smooth', label: '流畅 (省带宽)', maxWidth: 1280, quality: 58, intervalMs: 90 },
-  { id: 'balanced', label: '高清 (推荐)', maxWidth: 1600, quality: 72, intervalMs: 110 },
-  { id: 'sharp', label: '超清 (办公锐利)', maxWidth: 1920, quality: 84, intervalMs: 140 },
+  { id: 'smooth', label: '流畅', maxWidth: 1280, quality: 58, intervalMs: 90 },
+  { id: 'balanced', label: '高清', maxWidth: 1600, quality: 72, intervalMs: 110 },
+  { id: 'sharp', label: '超清', maxWidth: 1920, quality: 84, intervalMs: 140 },
 ];
 
 interface ClickRipple {
@@ -252,7 +252,7 @@ export function RemoteDesktopCanvas({
   const handleMouseClick = async (e: React.MouseEvent<HTMLImageElement>, doubleClick = false) => {
     stageRef.current?.focus();
     if (!canControl) {
-      onNotice('当前会话未授予键鼠操控权限（input_control），仅可观看画面。');
+      onNotice('当前会话无键鼠权限');
       return;
     }
     const pos = resolveRemoteCoords(e.clientX, e.clientY);
@@ -382,14 +382,13 @@ export function RemoteDesktopCanvas({
             onClick={() => setStreaming((v) => !v)}
           >
             {streaming ? <Pause size={14} /> : <Play size={14} />}
-            {streaming ? '实时画面中' : '已暂停'}
+            {streaming ? '实时画面' : '已暂停'}
           </button>
 
           <select
             className="select"
             value={profileId}
             onChange={(e) => setProfileId(e.target.value as QualityProfile['id'])}
-            title="切换实时画面清晰度"
           >
             {QUALITY_PROFILES.map((p) => (
               <option key={p.id} value={p.id}>
@@ -403,7 +402,6 @@ export function RemoteDesktopCanvas({
               className="select mono"
               value={displayIndex}
               onChange={(e) => setDisplayIndex(Number(e.target.value))}
-              title="切换远端显示器"
             >
               {displays.map((d) => (
                 <option key={d.index} value={d.index}>
@@ -414,7 +412,7 @@ export function RemoteDesktopCanvas({
           )}
 
           <span className="pill cyan mono">
-            {fps > 0 ? `${fps} FPS · ${frameMs}ms` : '连接画面中...'}
+            {fps > 0 ? `${fps} FPS · ${frameMs}ms` : '连接中…'}
           </span>
           {frameSize && (
             <span className="pill mono">
@@ -425,44 +423,40 @@ export function RemoteDesktopCanvas({
         </div>
 
         <div className="live-toolbar-group">
-          <button className="btn" onClick={() => setQuickTypeOpen((v) => !v)} title="直接输入中文或长文本">
+          <button className="btn" onClick={() => setQuickTypeOpen((v) => !v)}>
             <Keyboard size={14} />
-            输入中文
+            输入文本
           </button>
-          <button className="btn" onClick={() => void pushClipboardToRemote()} title="将本机剪贴板同步到远端">
+          <button className="btn" onClick={() => void pushClipboardToRemote()}>
             <Clipboard size={14} />
             推剪贴板
           </button>
-          <button className="btn" onClick={() => void pullClipboardFromRemote()} title="读取远端剪贴板到本机">
+          <button className="btn" onClick={() => void pullClipboardFromRemote()}>
             拉剪贴板
           </button>
           <button
             className={`btn ${privacyEnabled ? 'danger' : ''}`}
             onClick={onTogglePrivacy}
-            title="远程熄灭对方物理显示器"
           >
             <EyeOff size={14} />
             {privacyEnabled ? '恢复屏幕' : '隐私黑屏'}
           </button>
-          <button className="btn" onClick={onOpenHighRefresh} title="切换到 4K/144Hz Apollo+Moonlight 电竞串流">
+          <button className="btn" onClick={onOpenHighRefresh}>
             <Zap size={14} color="#34e8c6" />
-            144Hz 电竞串流
+            高刷串流
           </button>
-          <button className="btn" onClick={() => void toggleFullscreen()} title="全屏远控">
+          <button className="btn" onClick={() => void toggleFullscreen()}>
             {isFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
           </button>
         </div>
       </div>
 
-      {/* Quick hotkey & Chinese input helper bar */}
+      {/* Hotkey bar */}
       <div className="hotkey-strip">
-        <span className="muted" style={{ fontSize: 11.5 }}>
-          点击画面直接操控鼠标/键盘{keyboardFocused ? '（键盘已捕获）' : ''}：
-        </span>
-        <button className="pill clickable" onClick={() => void sendHotkey(['win', 'd'], 'Win+D 桌面')}>
+        <button className="pill clickable" onClick={() => void sendHotkey(['win', 'd'], 'Win+D')}>
           Win+D
         </button>
-        <button className="pill clickable" onClick={() => void sendHotkey(['alt', 'tab'], 'Alt+Tab 切窗')}>
+        <button className="pill clickable" onClick={() => void sendHotkey(['alt', 'tab'], 'Alt+Tab')}>
           Alt+Tab
         </button>
         <button className="pill clickable" onClick={() => void sendHotkey(['ctrl', 'c'], 'Ctrl+C')}>
@@ -483,13 +477,13 @@ export function RemoteDesktopCanvas({
         <form className="quick-type-bar" onSubmit={handleSendQuickText}>
           <input
             className="input"
-            placeholder="输入要发送到远端光标处的中文或任意文本..."
+            placeholder="输入要发送到远端的文本…"
             value={quickTypeText}
             onChange={(e) => setQuickTypeText(e.target.value)}
             autoFocus
           />
           <button className="btn primary" type="submit">
-            发送输入
+            发送
           </button>
         </form>
       )}

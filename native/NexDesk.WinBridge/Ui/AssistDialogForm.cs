@@ -94,7 +94,7 @@ namespace NexDesk.WinBridge.Ui
 
             _trustController = new CheckBox
             {
-                Text = "将此次连接固定为长期信任（后续该主控端免发码直连，随时可撤销）",
+                Text = "记住此设备（下次免发码直连）",
                 Checked = false,
                 BackColor = Theme.PanelHover,
                 ForeColor = Theme.Text,

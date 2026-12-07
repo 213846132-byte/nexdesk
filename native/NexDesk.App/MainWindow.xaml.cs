@@ -8,7 +8,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Interop;
-using System.Windows.Media.Animation;
 using Microsoft.Web.WebView2.Core;
 using NexDesk.App.Services;
 using Forms = System.Windows.Forms;
@@ -42,7 +41,7 @@ public partial class MainWindow : Window
         }
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("打开 NexDesk", null, (_, _) => RestoreFromTray());
-        menu.Items.Add("退出（停止远控与虚拟局域网）", null, (_, _) => _ = ExitAsync());
+        menu.Items.Add("退出", null, (_, _) => _ = ExitAsync());
         _tray = new Forms.NotifyIcon { Text = "NexDesk", Icon = _trayIcon, ContextMenuStrip = menu, Visible = true };
         _tray.DoubleClick += (_, _) => RestoreFromTray();
     }
@@ -61,7 +60,7 @@ public partial class MainWindow : Window
 
     private async Task StartAsync(CancellationToken cancellationToken)
     {
-        StartupText.Text = "正在启动 NexDesk 统一引擎…";
+        StartupText.Text = "正在启动…";
         Busy.Visibility = Visibility.Visible;
         Diagnostic.Visibility = Retry.Visibility = Visibility.Collapsed;
         try
@@ -80,13 +79,13 @@ public partial class MainWindow : Window
             await _services.StartAsync(_mesh.Port, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
 
-            StartupText.Text = "正在加载 NexDesk 控制台…";
+            StartupText.Text = "正在加载界面…";
             if (Browser.CoreWebView2 == null)
             {
                 string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NexDesk", "webview2");
                 var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: data).WaitAsync(cancellationToken);
                 await Browser.EnsureCoreWebView2Async(environment).WaitAsync(cancellationToken);
-                var core = Browser.CoreWebView2 ?? throw new InvalidOperationException("WebView2 控制台初始化失败。");
+                var core = Browser.CoreWebView2 ?? throw new InvalidOperationException("WebView2 初始化失败");
                 core.NavigationStarting += (_, e) =>
                 {
                     e.Cancel = !Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri) ||
@@ -96,16 +95,15 @@ public partial class MainWindow : Window
             }
 
             await NavigateAsync(cancellationToken);
-            var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(220));
-            fade.Completed += (_, _) => Splash.Visibility = Visibility.Collapsed;
-            Splash.BeginAnimation(OpacityProperty, fade);
+            Browser.Visibility = Visibility.Visible;
+            Splash.Visibility = Visibility.Collapsed;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
         }
         catch (WebView2RuntimeNotFoundException)
         {
-            ShowStartupError("未找到 Microsoft Edge WebView2 Runtime。请安装 WebView2 Runtime 后重试。");
+            ShowStartupError("未检测到 WebView2 Runtime");
         }
         catch (Exception error)
         {

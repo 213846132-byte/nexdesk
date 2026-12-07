@@ -317,13 +317,9 @@ export function MeshWorkspace({ api, status, copiedKey, onCopy, onRefresh, onNot
         <section className="panel mesh-hero-panel">
           <div className="mesh-hero-top">
             <div>
-              <div className="mesh-hero-kicker">
-                <span className="pill amber">当前为纯浏览器模式</span>
-              </div>
-              <h2 className="mesh-hero-title">在统一桌面端 NexDesk.exe 中可直接内置开房、提权组网与局域网广播转发</h2>
-              <p className="muted" style={{ margin: '6px 0 0', lineHeight: 1.6 }}>
-                虚拟网卡（WinTun）与游戏广播转发（WinDivert）需要本机桌面引擎托管。直接双击启动统一桌面软件{' '}
-                <span className="mono">NexDesk.exe</span> 后，本页面将自动解锁完整的一键开房、邀请码入房与加速体检功能。
+              <h2 className="mesh-hero-title">需要桌面端宿主</h2>
+              <p className="muted" style={{ margin: '6px 0 0' }}>
+                请使用 <span className="mono">NexDesk.exe</span> 启动虚拟网卡与组网引擎。
               </p>
             </div>
             <button className="btn primary" disabled={busy} onClick={() => void handleLaunchDesktopFallback()}>
@@ -540,61 +536,50 @@ export function MeshWorkspace({ api, status, copiedKey, onCopy, onRefresh, onNot
             <div className="mesh-lobby-grid">
               <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
                 <section className="panel mesh-hero-panel">
-                  <div className="panel-head" style={{ marginBottom: 8 }}>
+                  <div className="panel-head" style={{ marginBottom: 10 }}>
                     <div className="panel-title">
                       <Plus size={16} color="#34e8c6" />
-                      一键创建联机房间
+                      创建房间
                     </div>
-                    <span className="pill cyan">EasyTier P2P + 广播转发</span>
                   </div>
-                  <p className="muted" style={{ margin: '0 0 12px', fontSize: 12.5 }}>
-                    自动生成加密虚拟局域网与 <span className="mono">NXM1-</span> 邀请码，好友粘贴即可加入开黑。
-                  </p>
                   <form className="inline-form" onSubmit={handleCreateRoom}>
                     <input
                       className="input"
-                      placeholder="输入房间名，例如：周五晚 Minecraft / 泰拉瑞亚开黑"
+                      placeholder="房间名称"
                       value={roomTitle}
                       onChange={(e) => setRoomTitle(e.target.value)}
                       disabled={!isEmbedded}
                     />
                     <button className="btn primary" type="submit" disabled={busy || !isEmbedded}>
                       <Play size={14} />
-                      创建并开房
+                      创建并进入
                     </button>
                   </form>
                 </section>
 
                 <section className="panel">
-                  <div className="panel-head" style={{ marginBottom: 8 }}>
+                  <div className="panel-head" style={{ marginBottom: 10 }}>
                     <div className="panel-title">
                       <Gamepad2 size={16} color="#4ea1ff" />
-                      粘贴邀请码加入好友房间
+                      加入房间
                     </div>
                   </div>
-                  <p className="muted" style={{ margin: '0 0 10px', fontSize: 12.5 }}>
-                    直接粘贴整段微信/QQ 邀请文字（自动识别 <span className="mono">NXM1-</span>），也兼容{' '}
-                    <span className="mono">网络名/密码</span>。
-                  </p>
                   <form onSubmit={handleJoinRoom} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                     <textarea
                       className="input mono"
                       rows={3}
-                      placeholder="粘贴好友发来的 NXM1- 邀请码..."
+                      placeholder="粘贴 NXM1- 邀请码或 网络名/密码"
                       value={joinCode}
                       onChange={(e) => setJoinCode(e.target.value)}
                       disabled={!isEmbedded}
                     />
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <span className="muted" style={{ fontSize: 11.5 }}>
-                        与标准 EasyTier 客户端完全互通
-                      </span>
+                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                       <button
                         className="btn primary"
                         type="submit"
                         disabled={busy || !isEmbedded || !joinCode.trim()}
                       >
-                        加入并连接
+                        加入
                       </button>
                     </div>
                   </form>
@@ -606,14 +591,14 @@ export function MeshWorkspace({ api, status, copiedKey, onCopy, onRefresh, onNot
                 <div className="panel-head">
                   <div className="panel-title">
                     <Network size={16} color="#f5b947" />
-                    最近联机房间
+                    最近房间
                   </div>
-                  <span className="muted mono">{status?.rooms?.length ?? 0} 个</span>
+                  <span className="muted mono">{status?.rooms?.length ?? 0}</span>
                 </div>
                 <div className="device-list">
                   {(!status?.rooms || status.rooms.length === 0) && (
-                    <div className="muted" style={{ padding: '24px 8px', textAlign: 'center' }}>
-                      还没有保存过联机房间。创建或加入一次后会自动记住，下次一键重连。
+                    <div className="muted" style={{ padding: '20px 8px', textAlign: 'center' }}>
+                      暂无房间记录
                     </div>
                   )}
                   {(status?.rooms ?? []).map((room) => (
@@ -674,23 +659,22 @@ export function MeshWorkspace({ api, status, copiedKey, onCopy, onRefresh, onNot
             <div className="panel-head">
               <div className="panel-title">
                 <Sliders size={16} color="#34e8c6" />
-                游戏联机专项加速
+                联机加速
               </div>
-              <span className="muted">即时保存，引擎参数重新进房后生效</span>
             </div>
             <div className="toggle-list">
               {(
                 [
-                  ['broadcastRelay', '局域网广播转发 (WinDivert)', '透传 255.255.255.255 广播，让 MC/饥荒/魔兽/帝国时代自动搜到房间'],
-                  ['latencyFirst', '延迟优先路由 (Latency First)', '自动选择往返耗时最低路径而非最少跳数'],
-                  ['kcpProxy', 'KCP 抗丢包代理', '跨运营商/晚高峰丢包时显著降低 TCP 游戏卡顿掉线'],
-                  ['multiThread', '多线程转发引擎', '多核并行处理高吞吐联机与串流流量'],
-                  ['tuneInterfaceMetric', '自动拉高虚拟网卡优先级 (跃点 = 1)', '防止游戏广播错误地从物理网卡或其他 VPN 发出'],
-                  ['firewallAllow', '自动放行虚拟局域网防火墙', '仅放行 NexDeskMesh 虚拟网卡与 EasyTier 直连端口'],
-                  ['shareDirectAddresses', '邀请码附带公网 IPv6 直连地址', '双方均有公网 IPv6 时直接点对点握手，绕过中继'],
-                  ['magicDns', 'MagicDNS (<昵称>.et.net)', '可选：通过主机名访问虚拟局域网内队友'],
-                  ['autoReconnect', '引擎异常退出自动重连', '掉线后自动退避重试'],
-                  ['minimizeToTray', '关闭窗口最小化到系统托盘', '后台保持远控与虚拟局域网在线'],
+                  ['broadcastRelay', '局域网广播转发', '转发 UDP 广播以发现局域网房间'],
+                  ['latencyFirst', '延迟优先路由', '按最低往返耗时选路'],
+                  ['kcpProxy', 'KCP 抗丢包', '弱网丢包环境下稳定 TCP 流量'],
+                  ['multiThread', '多线程转发', '多核并行处理虚拟网卡流量'],
+                  ['tuneInterfaceMetric', '虚拟网卡高优先级', '将 NexDeskMesh 跃点设为 1'],
+                  ['firewallAllow', '防火墙入站放行', '放行 NexDeskMesh 与直连端口'],
+                  ['shareDirectAddresses', '附带公网 IPv6', '邀请码包含本机 IPv6 监听地址'],
+                  ['magicDns', 'MagicDNS', '启用 <昵称>.et.net 本地域名'],
+                  ['autoReconnect', '断线自动重连', '引擎退出后自动重试'],
+                  ['minimizeToTray', '关闭时最小化到托盘', '后台保持连接'],
                 ] as Array<[keyof MeshSettingsDto, string, string]>
               ).map(([key, title, desc]) => (
                 <label key={key} className="toggle-row">

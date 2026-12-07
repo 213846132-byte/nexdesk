@@ -301,7 +301,7 @@ export function App() {
   async function handleQuickConnect(e: React.FormEvent) {
     e.preventDefault();
     setConnecting(true);
-    setNotice('已发起连接，等待对方确认授权（如对方勾选「固定为长期信任」，以后将免发码直连）...');
+    setNotice('正在连接…');
     try {
       const session = splitMode
         ? await gatewayApi.connectQuick({
@@ -314,11 +314,7 @@ export function App() {
       setQuickInput('');
       setAssistCodeInput('');
       setAssistPinInput('');
-      setNotice(
-        session.trusted
-          ? `已连接 ${session.device.name}（对方已固定长期信任，后续免发码一键直连）`
-          : `已连接 ${session.device.name}，实时画面已开启`,
-      );
+      setNotice(`已连接 ${session.device.name}`);
       await refreshAll();
     } catch (err) {
       setNotice(`连接失败：${err instanceof Error ? err.message : String(err)}`);
@@ -329,15 +325,15 @@ export function App() {
 
   async function handleConnectTrusted(host: SavedHostView) {
     setConnecting(true);
-    setNotice(`正在免发码直连固定设备 ${host.name}...`);
+    setNotice(`正在连接 ${host.name}…`);
     try {
       const session = await gatewayApi.connectTrusted(host.deviceId);
       setSelectedSessionId(session.sessionId);
       setSessionTab('desktop');
-      setNotice(`已通过长期信任连接 ${session.device.name}，实时画面已开启`);
+      setNotice(`已连接 ${session.device.name}`);
       await refreshAll();
     } catch (err) {
-      setNotice(`固定连接失败：${err instanceof Error ? err.message : String(err)}`);
+      setNotice(`连接失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setConnecting(false);
     }
@@ -350,7 +346,7 @@ export function App() {
       const session = await gatewayApi.connectOwned(deviceId);
       setSelectedSessionId(session.sessionId);
       setSessionTab('desktop');
-      setNotice(`已连接自有设备 ${session.device.name}，实时画面已开启`);
+      setNotice(`已连接 ${session.device.name}`);
       await refreshAll();
     } catch (err) {
       setNotice(`连接失败：${err instanceof Error ? err.message : String(err)}`);
@@ -362,7 +358,7 @@ export function App() {
   async function handleRemoveSavedHost(host: SavedHostView) {
     try {
       await gatewayApi.removeSavedHost(host.deviceId);
-      setNotice(`已从本机移除固定设备「${host.name}」`);
+      setNotice(`已移除 ${host.name}`);
       await refreshAll();
     } catch (err) {
       setNotice(`移除失败：${err instanceof Error ? err.message : String(err)}`);
@@ -373,9 +369,7 @@ export function App() {
     try {
       const res = await gatewayApi.trustCurrentController();
       if (res.ok) {
-        setNotice(
-          `已将当前主控端（${res.record?.controllerLabel ?? localAgent?.activeController?.label ?? '对方'}）固定为长期信任，后续对方可免发码直连本机，你随时可在此撤销。`,
-        );
+        setNotice(`已固定信任 ${res.record?.controllerLabel ?? localAgent?.activeController?.label ?? ''}`.trim());
         await refreshAll();
       }
     } catch (err) {
@@ -386,7 +380,7 @@ export function App() {
   async function handleRevokeTrusted(trustId: string, label: string) {
     try {
       await gatewayApi.revokeTrustedController({ trustId });
-      setNotice(`已撤销「${label}」的长期免码远控权限`);
+      setNotice(`已撤销 ${label}`);
       await refreshAll();
     } catch (err) {
       setNotice(`撤销失败：${err instanceof Error ? err.message : String(err)}`);
@@ -563,7 +557,7 @@ export function App() {
           </div>
           <div>
             <div className="brand-title">NEXDESK</div>
-            <div className="brand-sub">远控 · 固定直连 · 异地联机</div>
+            <div className="brand-sub">远控 · 联机</div>
           </div>
         </div>
 
@@ -621,11 +615,11 @@ export function App() {
         <header className="topbar">
           <div className="topbar-left">
             <span className="topbar-title">
-              {view === 'remote' && '远程控制与固定信任设备'}
-              {view === 'mesh' && '异地游戏联机 · 虚拟局域网 (EasyTier)'}
-              {view === 'ai-mcp' && '本机 AI 命令行与 MCP 桥接'}
-              {view === 'mobile-deploy' && 'Android 联动 · 统一便携包分发'}
-              {view === 'telemetry' && '实时操作审计与安全护栏日志'}
+              {view === 'remote' && '远程控制'}
+              {view === 'mesh' && '异地联机'}
+              {view === 'ai-mcp' && 'AI / MCP'}
+              {view === 'mobile-deploy' && '移动与打包'}
+              {view === 'telemetry' && '审计日志'}
             </span>
             <button
               className="pill mono clickable"
@@ -689,9 +683,7 @@ export function App() {
 
           {gatewayError && (
             <div className="banner-error">
-              未连接到本机控制网关（<span className="mono">{DEFAULT_GATEWAY_URL}</span>）：{gatewayError}。请使用统一桌面客户端{' '}
-              <span className="mono">NexDesk.exe</span> 启动，或手动运行{' '}
-              <span className="mono">pnpm --filter @nexdesk/cli-mcp cli -- gateway</span>
+              网关未连接（<span className="mono">{DEFAULT_GATEWAY_URL}</span>）：{gatewayError}
             </div>
           )}
           {notice && (
@@ -713,7 +705,7 @@ export function App() {
                   <div className="panel-head" style={{ marginBottom: 10 }}>
                     <div className="panel-title">
                       <ShieldCheck size={16} color="#34e8c6" />
-                      本机识别码（让别人远控我）
+                      本机设备
                     </div>
                     <div style={{ display: 'flex', gap: 6 }}>
                       {localAgent?.online && (
@@ -722,17 +714,16 @@ export function App() {
                             className="btn"
                             style={{ padding: '5px 9px', fontSize: 11.5 }}
                             onClick={() => setCustomPinOpen((v) => !v)}
-                            title="自定义 6 位固定验证码"
                           >
                             <KeyRound size={12} />
-                            改码
+                            自定义验证码
                           </button>
                           <button
                             className="btn"
                             style={{ padding: '5px 9px', fontSize: 11.5 }}
                             onClick={() =>
                               void gatewayApi.refreshLocalAssist().then(() => {
-                                setNotice('已刷新本机识别码与验证码');
+                                setNotice('已刷新识别码');
                                 void refreshAll();
                               })
                             }
@@ -749,11 +740,11 @@ export function App() {
                     <>
                       <div className="uu-code-row">
                         <div>
-                          <div className="code-label">本机 9 位识别码</div>
+                          <div className="code-label">设备识别码</div>
                           <div className="uu-code-digits mono">{localAgent.assistCode || '--- --- ---'}</div>
                         </div>
                         <div className="uu-pin-box">
-                          <div className="code-label">6 位验证码</div>
+                          <div className="code-label">验证码</div>
                           <div className="uu-pin-digits mono">{localAgent.pin || '------'}</div>
                         </div>
                       </div>
@@ -763,7 +754,7 @@ export function App() {
                           <input
                             className="input mono"
                             maxLength={6}
-                            placeholder="输入 6 位数字验证码"
+                            placeholder="6 位数字验证码"
                             value={customPinDraft}
                             onChange={(e) => setCustomPinDraft(e.target.value)}
                           />
@@ -778,77 +769,68 @@ export function App() {
                           className="btn primary"
                           style={{ flex: 1 }}
                           disabled={!shareText}
-                          onClick={() => copyText('self-code', shareText, '已复制本机识别码与验证码，发给对方粘贴即可')}
+                          onClick={() => copyText('self-code', shareText, '已复制识别码与验证码')}
                         >
                           {copiedKey === 'self-code' ? <Check size={14} /> : <Copy size={14} />}
-                          {copiedKey === 'self-code' ? '已复制识别码与验证码' : '一键复制发给对方'}
+                          {copiedKey === 'self-code' ? '已复制' : '复制识别码与验证码'}
                         </button>
                       </div>
 
-                      {/* Live incoming controller banner with 1-click "固定为长期有效" */}
                       {localAgent.activeController && (
                         <div className="incoming-banner">
                           <div>
                             <div style={{ fontWeight: 600, fontSize: 13 }}>
-                              正在被 <strong>{localAgent.activeController.label}</strong> 远程控制
+                              {localAgent.activeController.label} 正在控制本机
                             </div>
                             <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
-                              {localAgent.activeSessionPinned
-                                ? '已固定为长期信任设备 · 后续对方可免发码直连'
-                                : '当前为单次授权 · 点击右侧可固定为长期免码连接'}
+                              {localAgent.activeSessionPinned ? '长期信任' : '单次授权'}
                             </div>
                           </div>
                           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                             {!localAgent.activeSessionPinned && (
                               <button className="btn primary" onClick={() => void handlePinCurrentIncoming()}>
                                 <Pin size={13} />
-                                固定为长期有效
+                                固定信任
                               </button>
                             )}
                             <button
                               className="btn danger"
                               onClick={() =>
                                 void gatewayApi.revokeActiveAgentSession().then(() => {
-                                  setNotice('已急停断开当前远控连接');
+                                  setNotice('已断开连接');
                                   void refreshAll();
                                 })
                               }
                             >
                               <ShieldAlert size={13} />
-                              急停断开
+                              断开
                             </button>
                           </div>
                         </div>
                       )}
                     </>
                   ) : (
-                    <div className="muted" style={{ lineHeight: 1.6, fontSize: 12.5 }}>
-                      本机被控服务未运行。通过统一桌面客户端 <span className="mono">NexDesk.exe</span>{' '}
-                      启动时会自动拉起并生成本机识别码与验证码。
+                    <div className="muted" style={{ fontSize: 12.5 }}>
+                      本机服务未运行
                     </div>
                   )}
                 </section>
 
                 {/* Right: UU-Style Single-Box Copy/Paste Quick Connect */}
                 <section className="panel uu-connect-card">
-                  <div className="panel-head" style={{ marginBottom: 10 }}>
+                  <div className="panel-head" style={{ marginBottom: 14 }}>
                     <div className="panel-title">
                       <Radio size={16} color="#4ea1ff" />
-                      控制远程电脑（粘贴码即连）
+                      连接远程电脑
                     </div>
                     <button
                       className="pill clickable"
                       type="button"
                       onClick={() => setSplitMode((v) => !v)}
                     >
-                      {splitMode ? '切回单框粘贴' : '分开输入'}
+                      {splitMode ? '单框粘贴' : '分开输入'}
                     </button>
                   </div>
-
-                  <p className="muted" style={{ margin: '0 0 12px', fontSize: 12.5, lineHeight: 1.55 }}>
-                    直接粘贴对方发来的整段文字（如 <span className="mono">NexDesk 识别码：482-910-374 验证码：123456</span>），
-                    连接后自动进入<strong>实时互动桌面</strong>；对方勾选「长期信任」后，下次直接免发码秒连。
-                  </p>
 
                   <form onSubmit={handleQuickConnect} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                     {!splitMode ? (
@@ -856,7 +838,7 @@ export function App() {
                         <div className="inline-form">
                           <input
                             className="input mono"
-                            placeholder="直接粘贴识别码 + 验证码，如 482-910-374 123456"
+                            placeholder="粘贴识别码与验证码，如 482-910-374 123456"
                             value={quickInput}
                             onChange={(e) => setQuickInput(e.target.value)}
                           />
@@ -866,13 +848,13 @@ export function App() {
                             disabled={connecting || !quickInput.trim()}
                           >
                             <MonitorPlay size={14} />
-                            {connecting ? '连接中…' : '立即连接'}
+                            {connecting ? '连接中…' : '连接'}
                           </button>
                         </div>
                         {quickParsed && (
                           <div className="badge-row">
-                            <span className="pill cyan mono">已识别：{quickParsed.code}</span>
-                            <span className="pill amber mono">验证码：{quickParsed.pin}</span>
+                            <span className="pill cyan mono">{quickParsed.code}</span>
+                            <span className="pill amber mono">{quickParsed.pin}</span>
                           </div>
                         )}
                       </>
@@ -880,13 +862,13 @@ export function App() {
                       <div className="assist-connect-bar">
                         <input
                           className="input mono"
-                          placeholder="9 位识别码，如 482-910-374"
+                          placeholder="识别码"
                           value={assistCodeInput}
                           onChange={(e) => setAssistCodeInput(e.target.value)}
                         />
                         <input
                           className="input mono"
-                          placeholder="6 位验证码"
+                          placeholder="验证码"
                           value={assistPinInput}
                           onChange={(e) => setAssistPinInput(e.target.value)}
                         />
@@ -895,7 +877,7 @@ export function App() {
                           type="submit"
                           disabled={connecting || !assistCodeInput.trim() || !assistPinInput.trim()}
                         >
-                          {connecting ? '等待授权…' : '立即连接'}
+                          {connecting ? '连接中…' : '连接'}
                         </button>
                       </div>
                     )}
@@ -1115,15 +1097,14 @@ export function App() {
                   <div className="panel-head">
                     <div className="panel-title">
                       <Pin size={15} color="#34e8c6" />
-                      固定长期设备（免发码一键远控）
+                      固定设备
                     </div>
                     <span className="muted mono">{savedHosts.length} 台</span>
                   </div>
                   <div className="device-list">
                     {savedHosts.length === 0 && (
-                      <div className="muted" style={{ padding: '18px 6px', lineHeight: 1.6 }}>
-                        暂无固定设备。让对方在授权弹窗勾选<strong>「将此次连接固定为长期信任」</strong>
-                        ，或在连接后点击对方界面上的<strong>「固定为长期有效」</strong>，该电脑就会自动出现在这里，之后随时免发码一键远控。
+                      <div className="muted" style={{ padding: '14px 6px', fontSize: 12.5 }}>
+                        暂无固定设备
                       </div>
                     )}
                     {savedHosts.map((host) => {
@@ -1214,14 +1195,14 @@ export function App() {
                     <div className="panel-head">
                       <div className="panel-title">
                         <Cpu size={15} color="#4ea1ff" />
-                        自有设备矩阵
+                        自有设备
                       </div>
                       <span className="muted mono">{ownedOnlyDevices.length} 台</span>
                     </div>
                     <div className="device-list">
                       {ownedOnlyDevices.length === 0 && (
-                        <div className="muted" style={{ padding: '14px 6px' }}>
-                          暂无其他自有在线设备。所有使用同一 Owner Token 上线的自有电脑会自动出现在这里。
+                        <div className="muted" style={{ padding: '12px 6px', fontSize: 12.5 }}>
+                          暂无自有设备
                         </div>
                       )}
                       {ownedOnlyDevices.map((dev) => {
@@ -1298,13 +1279,13 @@ export function App() {
                     <div className="panel-head">
                       <div className="panel-title">
                         <UserCheck size={15} color="#f5b947" />
-                        已获本机长期信任的主控端
+                        本机信任列表
                       </div>
                       <span className="muted mono">{localAgent?.trustedControllers?.length ?? 0} 台</span>
                     </div>
                     {(!localAgent?.trustedControllers || localAgent.trustedControllers.length === 0) ? (
                       <div className="muted" style={{ fontSize: 12.5 }}>
-                        当前没有任何外部电脑拥有本机免发码权限。你在授权弹窗勾选「长期信任」后，对应主控端会显示在这里，随时可一键撤销。
+                        暂无信任设备
                       </div>
                     ) : (
                       <div className="device-list">
@@ -1353,20 +1334,17 @@ export function App() {
               <div className="panel-head">
                 <div className="panel-title">
                   <Bot size={16} color="#34e8c6" />
-                  让本机 AI 直接操控另一台电脑（25 个 MCP 工具 + CLI）
+                  MCP 接入配置
                 </div>
                 {mcpConfigJson && (
-                  <button className="btn primary" onClick={() => copyText('mcp', mcpConfigJson, '已复制 MCP 配置 JSON')}>
+                  <button className="btn primary" onClick={() => copyText('mcp', mcpConfigJson, '已复制 MCP 配置')}>
                     {copiedKey === 'mcp' ? <Check size={14} /> : <Copy size={14} />}
-                    {copiedKey === 'mcp' ? '已复制 MCP 配置' : '复制 MCP 配置 JSON'}
+                    {copiedKey === 'mcp' ? '已复制' : '复制 JSON'}
                   </button>
                 )}
               </div>
-              <p className="muted" style={{ marginTop: 0, lineHeight: 1.65 }}>
-                将下方配置加入你的 T3 Code / Antigravity / Claude Code / Codex 的 MCP 设置后，AI 即可通过临时识别码或长期固定信任连接操控远端电脑，并查询本机异地游戏联机状态。
-              </p>
               <pre className="code-block mono">
-                {mcpConfigJson || '启动 NexDesk 后自动生成精确到当前本机路径的 MCP 配置。'}
+                {mcpConfigJson || '网关未启动'}
               </pre>
             </section>
           )}
@@ -1378,17 +1356,12 @@ export function App() {
                 <div className="panel-head">
                   <div className="panel-title">
                     <Package size={16} color="#34e8c6" />
-                    一键打包发给好友（远控 + 异地联机合二为一绿色包）
+                    打包与部署命令
                   </div>
                 </div>
                 <pre className="code-block mono">
-{`# 1. 启动统一桌面客户端 NexDesk.exe（可加 -CreateDesktopShortcut 建桌面图标）
-powershell -ExecutionPolicy Bypass -File scripts/start-nexdesk.ps1 -CreateDesktopShortcut
-
-# 2. 打包零依赖统一绿色包发给好友（含 NexDesk.exe + EasyTier + WinBridge + Node 运行时）
+{`powershell -ExecutionPolicy Bypass -File scripts/start-nexdesk.ps1 -CreateDesktopShortcut
 powershell -ExecutionPolicy Bypass -File scripts/package-nexdesk.ps1 -SelfContained -BundleNode
-
-# 3. 挂载自有域名信令中心（详见 deploy/DEPLOY.md，外网免局域网直接互控）
 powershell -ExecutionPolicy Bypass -File deploy/start-signaling-detached.ps1`}
                 </pre>
               </section>
@@ -1397,7 +1370,7 @@ powershell -ExecutionPolicy Bypass -File deploy/start-signaling-detached.ps1`}
                 <div className="panel-head">
                   <div className="panel-title">
                     <Smartphone size={16} color="#4ea1ff" />
-                    Android 联动信息（Artemis + 手机浏览器直控）
+                    移动端接入信息
                   </div>
                   <button
                     className="btn"
@@ -1413,7 +1386,7 @@ powershell -ExecutionPolicy Bypass -File deploy/start-signaling-detached.ps1`}
                   </button>
                 </div>
                 <pre className="code-block mono">
-                  {mobileInfo ? JSON.stringify(mobileInfo, null, 2) : '网关离线或尚未获取到移动端接入信息。'}
+                  {mobileInfo ? JSON.stringify(mobileInfo, null, 2) : '暂无接入信息'}
                 </pre>
               </section>
             </>
