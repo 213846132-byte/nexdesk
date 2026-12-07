@@ -687,7 +687,7 @@ export class NexDeskAgent {
       });
     });
 
-    socket.on('close', () => {
+    socket.on('close', (code: number) => {
       if (this.ws !== socket) {
         return;
       }
@@ -698,6 +698,16 @@ export class NexDeskAgent {
       for (const finish of this.assistRefreshes.values()) finish();
       this.directServer?.revokeAll();
       this.clearActiveSession();
+      if (code === 4002) {
+        console.warn('[agent] 检测到本机已有更新的 NexDesk 实例接管连接，当前重复实例将自动退出。');
+        void this.stop();
+        return;
+      }
+      if (code === 4001) {
+        console.error('[agent] 信令中心拒绝认证（Token 或设备身份无效），已停止自动重连。');
+        void this.stop();
+        return;
+      }
       if (!this.stopped) {
         console.warn('[agent] 信令连接已断开，准备重连');
         this.scheduleReconnect();

@@ -910,3 +910,34 @@ test('Agent 固定协助和当前会话，重启后免码验证并可撤销', { 
   });
   assert.equal((await bad).approved, false);
 });
+
+test('收到 4002 (device replaced) 时 Agent 停止自动重连，避免双实例互踢报错风暴', { timeout: 8_000 }, async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nexdesk-agent-dup-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  let connections = 0;
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  t.after(() => new Promise<void>((resolve) => wss.close(() => resolve())));
+  await once(wss, 'listening');
+  const address = wss.address() as { port: number };
+
+  wss.on('connection', (socket) => {
+    connections += 1;
+    socket.once('message', () => {
+      socket.close(4002, 'device replaced');
+    });
+  });
+
+  const agent = new NexDeskAgent({
+    mode: 'assist',
+    serverUrl: `ws://127.0.0.1:${address.port}/ws`,
+    localApiPort: 0,
+    directPort: -1,
+    dataDir,
+    bridge: new MockBridge(),
+  });
+  t.after(() => agent.stop());
+  await agent.start();
+
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  assert.equal(connections, 1, 'Agent should not reconnect after 4002 device replaced');
+});
