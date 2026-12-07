@@ -1,3 +1,5 @@
+import os from 'node:os';
+import path from 'node:path';
 import {
   SIGNALING_SERVER_VERSION,
   createSignalingServer,
@@ -15,7 +17,9 @@ function maskToken(token: string): string {
 }
 
 const ownerToken = process.env.NEXDESK_OWNER_TOKEN ?? 'nexdesk-dev-token';
-const server = createSignalingServer();
+const server = createSignalingServer({
+  dataDir: process.env.NEXDESK_DATA_DIR ?? path.join(os.homedir(), '.nexdesk', 'signaling'),
+});
 
 let address: Awaited<ReturnType<typeof server.start>>;
 try {

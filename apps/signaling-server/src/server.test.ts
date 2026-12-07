@@ -8,6 +8,7 @@ import { WebSocket } from 'ws';
 import { ALL_PERMISSION_SCOPES } from '@nexdesk/protocol';
 import type {
   StreamCapabilities,
+  TrustGrantPayload,
   WireMessage,
 } from '@nexdesk/protocol';
 import { createSignalingServer } from './server.js';
@@ -923,4 +924,99 @@ test('POST /api/wol proxies power.wol through another online owned agent', async
   assert.equal(body.relayDeviceId, 'wol-relay');
   assert.equal(body.result.sent, true);
   await relay.close();
+});
+
+
+test('信令跨重启保留信任设备并拒绝冒用、旧凭据与撤销后的免码连接', { timeout: 12_000 }, async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nexdesk-trust-state-'));
+  const harness = await startHarness(t, { dataDir });
+  let restarted: Harness | undefined;
+  t.after(async () => {
+    await restarted?.signaling.stop();
+    await fs.rm(dataDir, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const host = await TestClient.connect(harness.wsUrl);
+  const trustIdentity = 'a'.repeat(64);
+  const deviceId = 'dev-trust';
+  host.send(assistRegistration({ deviceId, trustIdentity }));
+  const { assistInvite } = await host.nextOfType('agent.registered');
+  const controller = await TestClient.connect(harness.wsUrl);
+  const controllerId = 'ctl-persistent';
+  controller.send({ type: 'controller.hello', controllerId, label: 'Pinned controller' });
+  assert.equal((await controller.nextOfType('controller.authed')).controllerId, controllerId);
+
+  controller.send({
+    type: 'session.connect_assist', requestId: 'assist', assistCode: assistInvite.assistCode,
+    pin: assistInvite.pin, requestedScopes: ['view_screen'],
+  });
+  const { sessionId } = await host.nextOfType('assist.request');
+  const firstGrant: TrustGrantPayload = {
+    trustId: 'trust-first', trustToken: 'b'.repeat(64), deviceId, deviceName: 'QA Laptop',
+    hostname: 'qa-laptop', scopes: ['view_screen', 'shell_exec'], grantedAt: Date.now(),
+  };
+  host.send({
+    type: 'assist.decision', sessionId, requestId: 'assist', approved: true, trustController: true,
+    grantedScopes: ['view_screen'], trustGrant: firstGrant,
+  });
+  const established = await controller.nextOfType('session.established');
+  assert.equal(established.trusted, true);
+  assert.deepEqual(established.trustGrant.scopes, ['view_screen']);
+  assert.equal((await host.nextOfType('session.direct_grant')).sessionId, sessionId);
+
+  const trustGrant = { ...firstGrant, trustId: 'trust-current', trustToken: 'c'.repeat(64) };
+  host.send({ type: 'trust.grant_active', sessionId, trustGrant });
+  assert.equal((await controller.nextOfType('trust.granted')).trustGrant.trustId, trustGrant.trustId);
+  await harness.signaling.stop();
+
+  const snapshot = await fs.readFile(path.join(dataDir, 'state.json'), 'utf8');
+  assert.ok(!snapshot.includes(trustGrant.trustToken));
+  assert.ok(!snapshot.includes(trustIdentity));
+  const saved = JSON.parse(snapshot);
+  assert.equal(saved.devices[0].deviceId, deviceId);
+  assert.equal(saved.trustedBindings[0].trustId, trustGrant.trustId);
+
+  restarted = await startHarness(t, { dataDir });
+  const nextController = await TestClient.connect(restarted.wsUrl);
+  nextController.send({ type: 'controller.hello', controllerId, label: 'Pinned controller' });
+  await nextController.nextOfType('controller.authed');
+  const query = async (peer: TestClient, trustToken: string): Promise<any[]> => {
+    peer.send({ type: 'devices.query_trusted', requestId: 'query', credentials: [{ deviceId, trustToken }] });
+    return (await peer.nextOfType('devices.trusted_result')).devices;
+  };
+  assert.deepEqual(await query(nextController, firstGrant.trustToken), []);
+  assert.equal((await query(nextController, trustGrant.trustToken))[0].online, false);
+  const other = await TestClient.connect(restarted.wsUrl);
+  await authController(other, 'unrelated-controller', 'Unrelated', OWNER_TOKEN);
+  assert.deepEqual(await query(other, trustGrant.trustToken), []);
+
+  const impersonator = await TestClient.connect(restarted.wsUrl);
+  impersonator.send(assistRegistration({ deviceId, trustIdentity: 'd'.repeat(64) }));
+  assert.equal((await impersonator.nextOfType('error')).code, 'UNAUTHORIZED');
+  const nextHost = await TestClient.connect(restarted.wsUrl);
+  nextHost.send(assistRegistration({ deviceId, trustIdentity, trustedIds: [trustGrant.trustId] }));
+  await nextHost.nextOfType('agent.registered');
+  assert.equal((await query(nextController, trustGrant.trustToken))[0].online, true);
+
+  const connect = () => nextController.send({
+    type: 'session.connect_trusted', requestId: 'trusted', deviceId,
+    trustToken: trustGrant.trustToken, requestedScopes: ['view_screen', 'shell_exec'],
+  });
+  connect();
+  const verification = await nextHost.nextOfType('trust.verify');
+  assert.equal(verification.controllerId, controllerId);
+  assert.deepEqual(verification.requestedScopes, ['view_screen']);
+  nextHost.send({
+    type: 'trust.verified', requestId: verification.requestId, approved: true,
+    grantedScopes: ['view_screen', 'shell_exec'],
+  });
+  const session = await nextController.nextOfType('session.established');
+  assert.equal(session.trusted, true);
+  assert.deepEqual(session.grantedScopes, ['view_screen']);
+  assert.equal((await nextHost.nextOfType('session.direct_grant')).sessionId, session.sessionId);
+
+  nextHost.send({ type: 'trust.revoked', controllerId, trustId: trustGrant.trustId });
+  assert.equal((await nextController.nextOfType('session.closed')).reason, 'trust_revoked');
+  assert.deepEqual(await query(nextController, trustGrant.trustToken), []);
+  connect();
+  assert.equal((await nextController.nextOfType('session.rejected')).code, 'TRUST_DENIED');
 });

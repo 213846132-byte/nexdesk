@@ -15,6 +15,7 @@
     "typecheck": "pnpm -r --if-present typecheck",
     "build:winbridge": "dotnet build native/NexDesk.WinBridge/NexDesk.WinBridge.csproj -c Release",
     "build:mesh": "dotnet build native/NexDesk.Mesh/NexDesk.Mesh.csproj -c Release",
+    "build:app": "dotnet build native/NexDesk.App/NexDesk.App.csproj -c Release",
     "dev:server": "pnpm --filter @nexdesk/signaling-server dev",
     "dev:agent": "pnpm --filter @nexdesk/agent dev",
     "dev:ui": "pnpm --filter @nexdesk/desktop-ui dev"

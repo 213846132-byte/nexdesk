@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import {
   REQUIRED_SCOPE_BY_METHOD,
   type AuditEvent,
+  type DeviceInfo,
   type PermissionScope,
   type RpcMethod,
   type RpcMethodMap,
@@ -16,7 +17,10 @@ import {
 } from '@nexdesk/protocol';
 import {
   DEFAULT_GATEWAY_PORT,
+  listSavedHosts,
   loadConfig,
+  removeSavedHost,
+  upsertSavedHost,
   saveConfig,
   type NexDeskConfig,
 } from './config.js';
@@ -24,6 +28,7 @@ import {
   NexDeskClient,
   NexDeskClientError,
   coercePermissionScopes,
+  parseQuickConnectInput,
   type ActiveSession,
 } from './client.js';
 import { getMeshStatus, launchMeshUi } from './mesh.js';
@@ -68,6 +73,7 @@ export interface LocalGateway {
 
 interface SseClient {
   res: ServerResponse;
+  local: boolean;
 }
 
 interface RpcCallBody {
@@ -179,7 +185,7 @@ function parseServerUrl(value: unknown): string | undefined {
 
 function setCors(res: ServerResponse): void {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Requested-With,X-NexDesk-Pin');
   res.setHeader('Access-Control-Max-Age', '86400');
 }
@@ -191,6 +197,68 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store');
   res.end(payload);
+}
+
+function isLocalBrowserRequest(req: IncomingMessage): boolean {
+  const address = req.socket.remoteAddress?.replace(/^::ffff:/, '');
+  const loopbackUrl = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
+  return (address === '127.0.0.1' || address === '::1') &&
+    loopbackUrl.test('http://' + req.headers.host) &&
+    (!req.headers.origin || loopbackUrl.test(req.headers.origin));
+}
+
+function proxyLoopback(
+  req: IncomingMessage,
+  res: ServerResponse,
+  port: number,
+  target: string,
+): Promise<boolean> {
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) return Promise.resolve(false);
+  return new Promise((resolve, reject) => {
+    let connected = false;
+    const headers = {
+      'content-type': req.headers['content-type'],
+      'content-length': req.headers['content-length'],
+      accept: req.headers.accept,
+    };
+    const upstream = http.request({
+      hostname: '127.0.0.1',
+      port,
+      path: target,
+      method: req.method,
+      agent: false,
+      headers: Object.fromEntries(Object.entries(headers).filter(([, value]) => value !== undefined)),
+    }, (reply) => {
+      setCors(res);
+      res.statusCode = reply.statusCode ?? 502;
+      res.setHeader('Cache-Control', 'no-store');
+      for (const name of ['content-type', 'content-length', 'content-encoding']) {
+        const value = reply.headers[name];
+        if (value !== undefined) res.setHeader(name, value);
+      }
+      reply.on('error', (error) => res.destroy(error));
+      reply.pipe(res);
+      resolve(true);
+    });
+    const connectionTimeout = setTimeout(() => upstream.destroy(new Error('本机服务连接超时')), 1500);
+    upstream.on('socket', (socket) => {
+      socket.once('connect', () => {
+        connected = true;
+        clearTimeout(connectionTimeout);
+      });
+    });
+    upstream.setTimeout(120_000, () => upstream.destroy(new Error('本机服务响应超时')));
+    upstream.on('error', () => {
+      clearTimeout(connectionTimeout);
+      req.unpipe(upstream);
+      req.resume();
+      if (!connected) resolve(false);
+      else if (res.headersSent) res.destroy();
+      else reject(new HttpError(502, '本机服务未完成请求', 'LOCAL_SERVICE_FAILED'));
+    });
+    res.on('close', () => upstream.destroy());
+    req.pipe(upstream);
+  });
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -420,6 +488,7 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
     // payload.type 区分 audit / session.opened / session.closed / status。
     const frame = `id: ${eventSequence}\ndata: ${JSON.stringify(payload)}\n\n`;
     for (const sse of sseClients) {
+      if (payload.type === 'trust.granted' && !sse.local) continue;
       if (sse.res.writableEnded || sse.res.destroyed) {
         sseClients.delete(sse);
         continue;
@@ -437,6 +506,7 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
     mode: session.mode,
     device: session.device,
     grantedScopes: session.grantedScopes,
+    ...(session.trusted ? { trusted: true } : {}),
     connectedAt: session.connectedAt,
     ...(session.directControlUrl ? { directControlUrl: session.directControlUrl } : {}),
     transport: session.transport,
@@ -465,6 +535,20 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
         audits.length = maxAuditEvents;
       }
       broadcast({ type: 'audit', event });
+    });
+    instance.on('trust.granted', (trustGrant) => {
+      upsertSavedHost({
+        deviceId: trustGrant.deviceId,
+        name: trustGrant.deviceName,
+        hostname: trustGrant.hostname,
+        trustId: trustGrant.trustId,
+        trustToken: trustGrant.trustToken,
+        scopes: trustGrant.scopes,
+        pinnedAt: trustGrant.grantedAt,
+        serverUrl: instance.serverUrl,
+      });
+      broadcast({ type: 'trust.granted', trustGrant });
+      broadcastStatus();
     });
     instance.on('sessionOpened', (session) => {
       activeSessions.set(session.sessionId, session);
@@ -503,6 +587,7 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
       serverUrl: config.serverUrl,
       ownerToken: config.ownerToken,
       controllerLabel: config.controllerLabel,
+      controllerId: config.controllerId,
       defaultActor,
     });
     wireClient(instance);
@@ -557,6 +642,8 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
     }
   };
 
+  const savedHosts = () => listSavedHosts().filter((entry) => !entry.serverUrl || entry.serverUrl === config.serverUrl);
+
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     if (req.method === 'OPTIONS') {
       setCors(res);
@@ -572,6 +659,34 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
     if (!isLoopback && accessPin) {
       const suppliedPin = req.headers['x-nexdesk-pin'] ?? url.searchParams.get('accessPin');
       if (suppliedPin !== accessPin) throw new HttpError(401, '手机访问 PIN 不正确', 'ACCESS_DENIED');
+    }
+
+    const local = isLocalBrowserRequest(req);
+    const agentProxy = url.pathname.startsWith('/api/agent/');
+    const meshProxy = url.pathname.startsWith('/api/mesh/');
+    const savedHostPath = url.pathname.startsWith('/api/saved-hosts/');
+    const privateRoute = agentProxy || meshProxy || savedHostPath ||
+      url.pathname === '/api/saved-hosts' || url.pathname === '/api/connect/trusted';
+    if (privateRoute && !local) throw new HttpError(403, '接口仅向本机访问开放', 'LOCAL_ACCESS_REQUIRED');
+
+    if (agentProxy) {
+      const port = Number(process.env.NEXDESK_AGENT_API_PORT || 18794);
+      if (await proxyLoopback(req, res, port, url.pathname + url.search)) return;
+      throw new HttpError(503, '本机 Agent 未运行', 'AGENT_UNAVAILABLE');
+    }
+    if (meshProxy) {
+      const port = Number(process.env.NEXDESK_MESH_API_PORT || 18795);
+      if (await proxyLoopback(req, res, port, url.pathname.slice('/api/mesh'.length) + url.search)) return;
+      if (route !== 'GET /api/mesh/status' && route !== 'POST /api/mesh/launch') {
+        throw new HttpError(503, '本机 Mesh 服务未运行', 'MESH_UNAVAILABLE');
+      }
+    }
+
+    if (req.method === 'DELETE' && savedHostPath) {
+      const deviceId = decodeURIComponent(url.pathname.slice('/api/saved-hosts/'.length));
+      const removed = savedHosts().some((entry) => entry.deviceId === deviceId) && removeSavedHost(deviceId);
+      sendJson(res, 200, { ok: true, removed });
+      return;
     }
 
     switch (route) {
@@ -661,6 +776,50 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
           ...buildStatus(),
           ...(connectionError ? { connectionError } : {}),
         });
+        return;
+      }
+
+      case 'GET /api/saved-hosts': {
+        const hosts = savedHosts();
+        const devices = new Map<string, DeviceInfo>();
+        if (hosts.length > 0) {
+          try {
+            await ensureConnected();
+            const results = await client.queryTrustedDevices(hosts.map(({ deviceId, trustToken }) => ({ deviceId, trustToken })));
+            for (const device of results) devices.set(device.deviceId, device);
+          } catch {
+            // Local records remain available while signaling is unreachable.
+          }
+        }
+        sendJson(res, 200, { hosts: hosts.map((entry) => {
+          const device = devices.get(entry.deviceId);
+          return { ...entry, online: device?.online ?? false, ...(device ? { device } : {}) };
+        }) });
+        return;
+      }
+
+      case 'POST /api/connect/trusted': {
+        const body = await readJsonBody(req);
+        const deviceId = requiredString(body.deviceId, 'deviceId');
+        const host = savedHosts().find((entry) => entry.deviceId === deviceId);
+        if (!host) throw new HttpError(404, '此设备没有保存的信任凭据', 'SAVED_HOST_NOT_FOUND');
+        const scopes = Array.isArray(body.scopes) && body.scopes.length === 0 ? [] : parseScopes(body.scopes);
+        await ensureConnected();
+        const session = await client.connectTrusted(deviceId, host.trustToken, scopes);
+        sendJson(res, 200, buildSessionView(session));
+        return;
+      }
+
+      case 'POST /api/connect/quick': {
+        const body = await readJsonBody(req);
+        const assistCode = optionalString(body.assistCode);
+        const pin = optionalString(body.pin);
+        const input = parseQuickConnectInput(assistCode && pin ? assistCode + ' ' + pin : optionalString(body.text) ?? '');
+        if (!input) throw new HttpError(400, '请输入 9 位识别码和 6 位验证码', 'INVALID_QUICK_CONNECT');
+        const scopes = parseScopes(body.scopes);
+        await ensureConnected();
+        const session = await client.connectAssist(input.assistCode, input.pin, scopes);
+        sendJson(res, 200, buildSessionView(session));
         return;
       }
 
@@ -823,14 +982,13 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
           'X-Accel-Buffering': 'no',
         });
         res.write('retry: 3000\n\n');
-        const sse: SseClient = { res };
+        const sse: SseClient = { res, local };
         sseClients.add(sse);
         res.write(`data: ${JSON.stringify({ type: 'status', ...buildStatus() })}\n\n`);
 
         const cleanup = (): void => {
           sseClients.delete(sse);
         };
-        req.on('close', cleanup);
         res.on('close', cleanup);
         res.on('error', cleanup);
         return;

@@ -33,6 +33,7 @@ namespace NexDesk.WinBridge.Commands
             {
                 approved = result.Approved,
                 grantedScopes = result.GrantedScopes,
+                trustController = result.TrustController,
                 reason = result.Reason
             });
         }

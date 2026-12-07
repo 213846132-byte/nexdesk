@@ -26,10 +26,11 @@ import type {
   RpcRequestFrame,
   RpcResponseFrame,
   StreamCapabilities,
+  TrustGrantPayload,
   WireMessage,
 } from '@nexdesk/protocol';
 import { createStateStore } from './store.js';
-import type { PersistedDevice } from './store.js';
+import type { PersistedDevice, TrustedBinding } from './store.js';
 
 export const SIGNALING_SERVER_VERSION = '0.1.0';
 
@@ -37,6 +38,7 @@ const DEFAULT_PORT = 18790;
 const DEFAULT_OWNER_TOKEN = 'nexdesk-dev-token';
 const DEFAULT_ASSIST_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_ASSIST_APPROVAL_TIMEOUT_MS = 60 * 1000;
+const TRUST_VERIFICATION_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_AUDIT_EVENTS = 500;
 const DEFAULT_DIRECT_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 const DEFAULT_MAX_PERSISTED_AUDIT_EVENTS = 500;
@@ -108,7 +110,7 @@ export interface SignalingServer {
   getAuditEvents(): AuditEvent[];
 }
 
-type SessionKind = 'owned' | 'assist';
+type SessionKind = 'owned' | 'assist' | 'trusted';
 type SessionStatus = 'pending' | 'active';
 
 interface AgentState {
@@ -120,6 +122,8 @@ interface AgentState {
   arch: string;
   osVersion: string;
   mode: AgentMode;
+  allowAssistCode: boolean;
+  identityHash?: string;
   macAddresses?: string[];
   endpoints: NetworkEndpoint[];
   stream: StreamCapabilities;
@@ -136,6 +140,7 @@ interface ControllerState {
   controllerId: string;
   label: string;
   hasOwnerAccess: boolean;
+  legacy: boolean;
   authedAt: number;
 }
 
@@ -163,6 +168,8 @@ interface SessionState {
   directToken?: string;
   directTokenExpiresAt?: number;
   approvalTimer?: ReturnType<typeof setTimeout>;
+  trustedRequestId?: string;
+  trustId?: string;
 }
 
 interface PendingRpc {
@@ -206,6 +213,10 @@ function secureEqualString(left: string, right: string): boolean {
     return false;
   }
   return crypto.timingSafeEqual(leftBuffer, rightBuffer);
+}
+
+function hashSecret(secret: string): string {
+  return crypto.createHash('sha256').update(secret).digest('hex');
 }
 
 function sanitizeScopes(input: unknown, fallback: readonly PermissionScope[]): PermissionScope[] {
@@ -381,6 +392,8 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
   const pendingRpc = new Map<string, PendingRpc>();
   const auditEvents: AuditEvent[] = [];
   const offlineDevices = new Map<string, PersistedDevice>();
+  const trustedBindings = new Map<string, Map<string, TrustedBinding>>();
+  const pendingTrust = new Map<string, SessionState>();
   const remoteAddresses = new Map<WebSocket, string>();
   let stateLoaded = false;
   let persistenceTask: Promise<void> = Promise.resolve();
@@ -702,7 +715,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
         handleAgentHeartbeat(ws, frame);
         break;
       case 'assist.refresh':
-        handleAssistRefresh(ws);
+        handleAssistRefresh(ws, frame);
         break;
       case 'assist.decision':
         handleAssistDecision(ws, frame);
@@ -710,11 +723,27 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       case 'assist.revoke':
         handleSessionTermination(ws, frame, 'assist.revoke');
         break;
+      case 'trust.grant_active':
+        handleTrustGrantActive(ws, frame);
+        break;
+      case 'trust.revoked':
+        handleTrustRevoked(ws, frame);
+        break;
+      case 'trust.verified':
+        handleTrustVerified(ws, frame);
+        break;
+      case 'controller.hello':
       case 'controller.auth':
         handleControllerAuth(ws, frame);
         break;
       case 'devices.list':
         handleDevicesList(ws, frame.requestId);
+        break;
+      case 'devices.query_trusted':
+        handleQueryTrustedDevices(ws, frame);
+        break;
+      case 'session.connect_trusted':
+        handleConnectTrusted(ws, frame);
         break;
       case 'session.connect_owned':
         handleConnectOwned(ws, frame);
@@ -791,6 +820,16 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     }
 
     const existing = agents.get(deviceId);
+    const identityHash = typeof frame.trustIdentity === 'string' && /^[0-9a-f]{64}$/.test(frame.trustIdentity)
+      ? hashSecret(frame.trustIdentity)
+      : undefined;
+    const bindings = trustedBindings.get(deviceId);
+    const expectedIdentity = bindings?.values().next().value?.identityHash ?? existing?.identityHash;
+    if (expectedIdentity && (!identityHash || !secureEqualString(identityHash, expectedIdentity))) {
+      sendError(ws, 'UNAUTHORIZED', 'Device identity does not match the registered host');
+      ws.close(4001, 'invalid device identity');
+      return;
+    }
     if (existing && existing.ws !== ws) {
       sendError(existing.ws, 'DEVICE_REPLACED', 'A newer connection registered this device');
       cleanupAgentConnection(existing.ws, 'device_replaced');
@@ -811,6 +850,8 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       arch: isNonEmptyString(frame.arch) ? frame.arch.trim() : 'unknown',
       osVersion: isNonEmptyString(frame.osVersion) ? frame.osVersion.trim() : 'unknown',
       mode,
+      allowAssistCode: mode === 'assist' || frame.allowAssistCode === true,
+      identityHash,
       ...(Array.isArray(frame.macAddresses)
         ? { macAddresses: frame.macAddresses.filter((value): value is string => typeof value === 'string' && isValidMac(value)) }
         : {}),
@@ -834,12 +875,18 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
 
     agents.set(deviceId, agent);
     agentsBySocket.set(ws, agent);
-    if (mode === 'owned') offlineDevices.delete(deviceId);
-
-    let assistInvite: AssistInvite | undefined;
-    if (mode === 'assist') {
-      assistInvite = issueAssistInvite(agent);
+    offlineDevices.delete(deviceId);
+    if (bindings && Array.isArray(frame.trustedIds)) {
+      const retainedIds = new Set(frame.trustedIds);
+      for (const [controllerId, entry] of bindings) {
+        if (!retainedIds.has(entry.trustId)) bindings.delete(controllerId);
+      }
+      if (!bindings.size) trustedBindings.delete(deviceId);
     }
+
+    const assistInvite = agent.allowAssistCode
+      ? issueAssistInvite(agent, isAssistPin(frame.assistPin) ? frame.assistPin : undefined)
+      : undefined;
 
     sendFrame(ws, {
       type: 'agent.registered',
@@ -873,21 +920,25 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     persistState();
   }
 
-  function handleAssistRefresh(ws: WebSocket): void {
+  function handleAssistRefresh(ws: WebSocket, frame: Extract<WireMessage, { type: 'assist.refresh' }>): void {
     const agent = agentsBySocket.get(ws);
     if (!agent) {
       sendError(ws, 'NOT_REGISTERED', 'assist.refresh requires agent.register first');
       return;
     }
-    if (agent.mode !== 'assist') {
-      sendError(ws, 'BAD_REQUEST', 'Only assist-mode agents can refresh assist codes');
+    if (!agent.allowAssistCode || (frame.pin !== undefined && !isAssistPin(frame.pin))) {
+      sendError(ws, 'BAD_REQUEST', 'Assist codes are disabled or the PIN is invalid', frame.requestId);
       return;
     }
-    const invite = issueAssistInvite(agent);
-    sendFrame(ws, { type: 'assist.invite', invite });
+    const invite = issueAssistInvite(agent, frame.pin);
+    sendFrame(ws, { type: 'assist.invite', invite, requestId: frame.requestId });
   }
 
-  function issueAssistInvite(agent: AgentState): AssistInvite {
+  function isAssistPin(value: unknown): value is string {
+    return typeof value === 'string' && /^\d{6}$/.test(value);
+  }
+
+  function issueAssistInvite(agent: AgentState, pin = generateAssistPin()): AssistInvite {
     if (agent.assistCode) {
       assistCodes.delete(agent.assistCode);
     }
@@ -895,7 +946,6 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     for (let attempt = 0; assistCodes.has(code) && attempt < 20; attempt += 1) {
       code = generateAssistCode();
     }
-    const pin = generateAssistPin();
     const expiresAt = Date.now() + assistTtlMs;
     assistCodes.set(code, {
       code,
@@ -914,16 +964,20 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
 
   function handleControllerAuth(
     ws: WebSocket,
-    frame: Extract<WireMessage, { type: 'controller.auth' }>,
+    frame: Extract<WireMessage, { type: 'controller.auth' | 'controller.hello' }>,
   ): void {
-    if (!isNonEmptyString(frame.controllerId)) {
-      sendError(ws, 'BAD_REQUEST', 'controller.auth requires a non-empty controllerId');
+    const suppliedId = frame.controllerId;
+    if ((suppliedId !== undefined || frame.type === 'controller.auth') &&
+        (!isNonEmptyString(suppliedId) || suppliedId.length > 128)) {
+      sendError(ws, 'BAD_REQUEST', 'controllerId must be a non-empty string of at most 128 characters');
       return;
     }
+    const controllerId = suppliedId?.trim() ?? ('ctrl_' + crypto.randomUUID());
     const controller: ControllerState = {
       ws,
-      controllerId: frame.controllerId.trim(),
-      label: isNonEmptyString(frame.label) ? frame.label.trim() : frame.controllerId.trim(),
+      controllerId,
+      label: isNonEmptyString(frame.label) ? frame.label.trim() : controllerId,
+      legacy: frame.type === 'controller.auth',
       hasOwnerAccess: isOwnerToken(frame.ownerToken),
       authedAt: Date.now(),
     };
@@ -1004,17 +1058,23 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       createdAt: Date.now(),
     };
     sessions.set(sessionId, session);
-    agent.activeSessionId = sessionId;
+    establishSession(session, agent);
+  }
 
+  function establishSession(session: SessionState, agent: AgentState, trustGrant?: TrustGrantPayload): void {
+    session.status = 'active';
+    agent.activeSessionId = session.sessionId;
     const directGrant = issueDirectGrant(session, agent);
     sendFrame(agent.ws, directGrant);
     const directControlUrl = buildDirectControlUrl(agent);
-    sendFrame(ws, {
-      type: 'session.ready',
-      requestId,
-      sessionId,
+    sendFrame(session.controller, {
+      type: controllers.get(session.controller)?.legacy ? 'session.ready' : 'session.established',
+      requestId: session.requestId,
+      sessionId: session.sessionId,
       device: buildDeviceInfo(agent),
-      grantedScopes: [...requestedScopes],
+      grantedScopes: [...session.grantedScopes],
+      ...(trustGrant ? { trustGrant } : {}),
+      ...(trustGrant || session.kind === 'trusted' ? { trusted: true } : {}),
       ...(directControlUrl ? { directControlUrl } : {}),
       directEndpoints: agent.endpoints.map((endpoint) => ({ ...endpoint })),
       directToken: session.directToken,
@@ -1185,13 +1245,13 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     }
 
     if (hasActiveSession(agent, session.sessionId)) {
-      sessions.delete(session.sessionId);
       sendRejected(
         session.controller,
         session.requestId,
         'DEVICE_BUSY',
         'Target device already has an active controller',
       );
+      closeSession(session, 'device_busy', session.controller);
       return;
     }
 
@@ -1201,22 +1261,198 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
         : sanitizeScopes(frame.grantedScopes, []).filter((scope) => session.requestedScopes.includes(scope));
 
     session.grantedScopes = granted;
-    session.status = 'active';
-    agent.activeSessionId = session.sessionId;
+    const trustGrant = frame.trustGrant ? saveTrustGrant(agent, session, frame.trustGrant) : undefined;
+    establishSession(session, agent, trustGrant);
+  }
 
-    const directGrant = issueDirectGrant(session, agent);
-    sendFrame(agent.ws, directGrant);
-    const directControlUrl = buildDirectControlUrl(agent);
-    sendFrame(session.controller, {
-      type: 'session.ready',
-      requestId: session.requestId,
-      sessionId: session.sessionId,
-      device: buildDeviceInfo(agent),
-      grantedScopes: [...granted],
-      ...(directControlUrl ? { directControlUrl } : {}),
-      directEndpoints: agent.endpoints.map((endpoint) => ({ ...endpoint })),
-      directToken: session.directToken,
+  function saveTrustGrant(
+    agent: AgentState,
+    session: SessionState,
+    grant: TrustGrantPayload,
+  ): TrustGrantPayload | undefined {
+    if (!agent.identityHash || !isRecord(grant) ||
+        grant.deviceId !== agent.deviceId || !isNonEmptyString(grant.trustId) ||
+        typeof grant.trustToken !== 'string' || !/^[0-9a-f]{64}$/.test(grant.trustToken) ||
+        !Number.isFinite(grant.grantedAt)) {
+      return undefined;
+    }
+    const scopes = sanitizeScopes(grant.scopes, []).filter((scope) => session.grantedScopes.includes(scope));
+    const bindings = trustedBindings.get(agent.deviceId) ?? new Map<string, TrustedBinding>();
+    bindings.set(session.controllerId, {
+      trustId: grant.trustId,
+      deviceId: agent.deviceId,
+      controllerId: session.controllerId,
+      tokenHash: hashSecret(grant.trustToken),
+      scopes,
+      grantedAt: grant.grantedAt,
+      identityHash: agent.identityHash,
     });
+    trustedBindings.set(agent.deviceId, bindings);
+    void persistState();
+    return {
+      trustId: grant.trustId,
+      trustToken: grant.trustToken,
+      deviceId: agent.deviceId,
+      deviceName: agent.name,
+      hostname: agent.hostname,
+      scopes,
+      grantedAt: grant.grantedAt,
+    };
+  }
+
+  function handleTrustGrantActive(
+    ws: WebSocket,
+    frame: Extract<WireMessage, { type: 'trust.grant_active' }>,
+  ): void {
+    const agent = agentsBySocket.get(ws);
+    const session = sessions.get(frame.sessionId);
+    if (!agent || session?.status !== 'active' || session.deviceId !== agent.deviceId) {
+      sendError(ws, 'SESSION_NOT_FOUND', 'No active session belongs to this device');
+      return;
+    }
+    const trustGrant = saveTrustGrant(agent, session, frame.trustGrant);
+    if (!trustGrant) {
+      sendError(ws, 'INVALID_TRUST_GRANT', 'Invalid trust grant');
+      return;
+    }
+    sendFrame(session.controller, { type: 'trust.granted', sessionId: session.sessionId, trustGrant });
+  }
+
+  function handleTrustRevoked(ws: WebSocket, frame: Extract<WireMessage, { type: 'trust.revoked' }>): void {
+    const agent = agentsBySocket.get(ws);
+    if (!agent) return;
+    const bindings = trustedBindings.get(agent.deviceId);
+    if (!bindings || bindings.get(frame.controllerId)?.trustId !== frame.trustId) return;
+
+    bindings.delete(frame.controllerId);
+    if (bindings.size === 0) trustedBindings.delete(agent.deviceId);
+    for (const session of sessions.values()) {
+      if (session.deviceId === agent.deviceId && session.controllerId === frame.controllerId) {
+        closeSession(session, 'trust_revoked');
+      }
+    }
+    void persistState();
+  }
+
+  function handleConnectTrusted(
+    ws: WebSocket,
+    frame: Extract<WireMessage, { type: 'session.connect_trusted' }>,
+  ): void {
+    const requestId = requireRequestId(ws, frame.requestId);
+    if (!requestId) return;
+    const controller = controllers.get(ws);
+    if (!controller) {
+      sendRejected(ws, requestId, 'UNAUTHORIZED', '请先认证主控端');
+      return;
+    }
+    if (!isNonEmptyString(frame.deviceId) || typeof frame.trustToken !== 'string' ||
+        !/^[0-9a-f]{64}$/.test(frame.trustToken)) {
+      sendRejected(ws, requestId, 'BAD_REQUEST', '需要设备 ID 和长期信任凭据');
+      return;
+    }
+    const agent = agents.get(frame.deviceId.trim());
+    if (!agent || !isOpen(agent.ws)) {
+      sendRejected(ws, requestId, 'DEVICE_OFFLINE', '设备当前离线');
+      return;
+    }
+    const binding = trustedBindings.get(agent.deviceId)?.get(controller.controllerId);
+    if (!binding || agent.identityHash !== binding.identityHash ||
+        !secureEqualString(binding.tokenHash, hashSecret(frame.trustToken))) {
+      sendRejected(ws, requestId, 'TRUST_DENIED', '长期信任凭据无效或已撤销');
+      return;
+    }
+    if (hasActiveSession(agent)) {
+      sendRejected(ws, requestId, 'DEVICE_BUSY', '设备正在接受其他控制');
+      return;
+    }
+
+    const sessionId = 'sess_' + crypto.randomUUID();
+    const session: SessionState = {
+      sessionId,
+      requestId,
+      kind: 'trusted',
+      status: 'pending',
+      deviceId: agent.deviceId,
+      controller: ws,
+      controllerId: controller.controllerId,
+      controllerLabel: controller.label,
+      requestedScopes: sanitizeScopes(frame.requestedScopes, binding.scopes).filter((scope) =>
+        binding.scopes.includes(scope)),
+      grantedScopes: [],
+      createdAt: Date.now(),
+      trustedRequestId: sessionId,
+      trustId: binding.trustId,
+    };
+    sessions.set(sessionId, session);
+    pendingTrust.set(sessionId, session);
+    session.approvalTimer = setTimeout(() => {
+      closeSession(session, '等待被控端验证长期信任超时');
+    }, TRUST_VERIFICATION_TIMEOUT_MS);
+    session.approvalTimer.unref?.();
+
+    if (!sendFrame(agent.ws, {
+      type: 'trust.verify',
+      requestId: sessionId,
+      controllerId: controller.controllerId,
+      controllerLabel: controller.label,
+      trustToken: frame.trustToken,
+      requestedScopes: session.requestedScopes,
+    })) closeSession(session, '设备当前离线');
+  }
+
+  function handleTrustVerified(ws: WebSocket, frame: Extract<WireMessage, { type: 'trust.verified' }>): void {
+    const agent = agentsBySocket.get(ws);
+    const session = pendingTrust.get(frame.requestId);
+    if (!agent || !session || session.deviceId !== agent.deviceId) return;
+    const binding = trustedBindings.get(agent.deviceId)?.get(session.controllerId);
+    if (frame.approved !== true || binding?.trustId !== session.trustId) {
+      sendRejected(session.controller, session.requestId, 'TRUST_DENIED', frame.reason || '被控端拒绝了长期信任验证');
+      closeSession(session, 'trust_denied', session.controller);
+      return;
+    }
+    if (hasActiveSession(agent)) {
+      sendRejected(session.controller, session.requestId, 'DEVICE_BUSY', '设备正在接受其他控制');
+      closeSession(session, 'device_busy', session.controller);
+      return;
+    }
+    clearSessionApprovalTimer(session);
+    pendingTrust.delete(frame.requestId);
+    session.grantedScopes = sanitizeScopes(frame.grantedScopes, []).filter((scope) => session.requestedScopes.includes(scope));
+    establishSession(session, agent);
+  }
+
+  function handleQueryTrustedDevices(
+    ws: WebSocket,
+    frame: Extract<WireMessage, { type: 'devices.query_trusted' }>,
+  ): void {
+    const requestId = requireRequestId(ws, frame.requestId);
+    if (!requestId) return;
+    const controller = controllers.get(ws);
+    if (!controller) {
+      sendError(ws, 'UNAUTHORIZED', '请先认证主控端', requestId);
+      return;
+    }
+    if (!Array.isArray(frame.credentials)) {
+      sendError(ws, 'BAD_REQUEST', 'credentials must be an array', requestId);
+      return;
+    }
+
+    const known = new Map(getDevices(true).map((device) => [device.deviceId, device]));
+    const devices = new Map<string, DeviceInfo>();
+    for (const credential of frame.credentials) {
+      if (!isRecord(credential) || !isNonEmptyString(credential.deviceId)) continue;
+      const device = known.get(credential.deviceId.trim());
+      if (!device) continue;
+      const binding = trustedBindings.get(device.deviceId)?.get(controller.controllerId);
+      const hasTrust = binding && typeof credential.trustToken === 'string' &&
+        /^[0-9a-f]{64}$/.test(credential.trustToken) &&
+        secureEqualString(binding.tokenHash, hashSecret(credential.trustToken));
+      if (hasTrust) {
+        const { assistCode: _assistCode, activeController: _activeController, ...metadata } = device;
+        devices.set(device.deviceId, { ...metadata, grantedScopes: [...binding.scopes] });
+      }
+    }
+    sendFrame(ws, { type: 'devices.trusted_result', requestId, devices: [...devices.values()] });
   }
 
   function issueDirectGrant(session: SessionState, agent: AgentState): Extract<WireMessage, { type: 'session.direct_grant' }> {
@@ -1232,6 +1468,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       grantedScopes: [...session.grantedScopes],
       directToken,
       expiresAt,
+      trustedRequestId: session.trustedRequestId,
     };
   }
 
@@ -1273,6 +1510,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       return;
     }
     sessions.delete(session.sessionId);
+    if (session.trustedRequestId) pendingTrust.delete(session.trustedRequestId);
     delete session.directToken;
     delete session.directTokenExpiresAt;
     clearSessionApprovalTimer(session);
@@ -1295,7 +1533,9 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       }
     }
 
-    if (session.controller !== initiator) {
+    if (session.controller !== initiator && session.status === 'pending' && session.kind === 'trusted') {
+      sendRejected(session.controller, session.requestId, 'TRUST_UNAVAILABLE', reason);
+    } else if (session.controller !== initiator) {
       sendFrame(session.controller, {
         type: 'session.closed',
         sessionId: session.sessionId,
@@ -1636,7 +1876,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     if (agents.get(agent.deviceId) === agent) {
       agents.delete(agent.deviceId);
     }
-    if (agent.mode === 'owned') {
+    if (agent.mode === 'owned' || trustedBindings.has(agent.deviceId)) {
       offlineDevices.set(agent.deviceId, toPersistedDevice(agent));
     } else {
       offlineDevices.delete(agent.deviceId);
@@ -1730,7 +1970,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       stream: { ...agent.stream, codecs: [...agent.stream.codecs] },
       grantedScopes: isActive ? [...isActive.grantedScopes] : [],
     };
-    if (agent.mode === 'assist' && agent.assistCode) {
+    if (agent.assistCode) {
       info.assistCode = agent.assistCode;
     }
     if (isActive) {
@@ -1766,14 +2006,14 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     return `ws://${formatHostForUrl(host)}:${port}`;
   }
 
-  function getDevices(): DeviceInfo[] {
+  function getDevices(includeOfflineAssist = false): DeviceInfo[] {
     const liveDevices = [...agents.values()].filter((agent) => isOpen(agent.ws)).map(buildDeviceInfo);
     const liveIds = new Set(liveDevices.map((device) => device.deviceId));
     const historyDevices: DeviceInfo[] = [...offlineDevices.values()]
-      .filter((device) => !liveIds.has(device.deviceId))
+      .filter((device) => !liveIds.has(device.deviceId) && (includeOfflineAssist || device.mode !== 'assist'))
       .map((device) => ({
         ...device,
-        mode: 'owned',
+        mode: device.mode ?? 'owned',
         online: false,
         grantedScopes: [],
         ...(device.macAddresses ? { macAddresses: [...device.macAddresses] } : {}),
@@ -1797,6 +2037,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       platform: agent.platform,
       arch: agent.arch,
       osVersion: agent.osVersion,
+      mode: agent.mode,
       ...(agent.macAddresses ? { macAddresses: [...agent.macAddresses] } : {}),
       lastSeenAt: agent.lastSeenAt,
       endpoints: agent.endpoints.map((endpoint) => ({ ...endpoint })),
@@ -1808,10 +2049,11 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     if (!store) return Promise.resolve();
     const devices = new Map<string, PersistedDevice>(offlineDevices);
     for (const agent of agents.values()) {
-      if (agent.mode === 'owned') devices.set(agent.deviceId, toPersistedDevice(agent));
+      if (agent.mode === 'owned' || trustedBindings.has(agent.deviceId)) devices.set(agent.deviceId, toPersistedDevice(agent));
     }
     persistenceTask = store.save({
       devices: [...devices.values()],
+      trustedBindings: [...trustedBindings.values()].flatMap((bindings) => [...bindings.values()]),
       auditEvents: auditEvents.slice(0, DEFAULT_MAX_PERSISTED_AUDIT_EVENTS),
     }).catch((error: unknown) => {
       logger(`[signaling] failed to persist state: ${error instanceof Error ? error.message : String(error)}`);
@@ -1874,6 +2116,11 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
   async function doStart(): Promise<SignalingAddress> {
     if (store && !stateLoaded) {
       const persisted = await store.load();
+      for (const entry of persisted.trustedBindings) {
+        const bindings = trustedBindings.get(entry.deviceId) ?? new Map<string, TrustedBinding>();
+        bindings.set(entry.controllerId, entry);
+        trustedBindings.set(entry.deviceId, bindings);
+      }
       for (const device of persisted.devices) offlineDevices.set(device.deviceId, device);
       auditEvents.push(...persisted.auditEvents.slice(0, maxAuditEvents));
       stateLoaded = true;

@@ -66,6 +66,7 @@ function expandEqualsArgs(argv: string[]): string[] {
 
 function parseArgs(argv: string[]): CliOptions {
   const tokens = expandEqualsArgs(argv);
+  const localApiPort = process.env['NEXDESK_AGENT_API_PORT'] ?? process.env['NEXDESK_LOCAL_API_PORT'];
   const options: CliOptions = {
     mode: (process.env['NEXDESK_MODE'] as AgentMode | undefined) ?? 'assist',
     serverUrl: process.env['NEXDESK_SERVER_URL'] ?? 'ws://127.0.0.1:18790/ws',
@@ -74,8 +75,8 @@ function parseArgs(argv: string[]): CliOptions {
     directPort: process.env['NEXDESK_DIRECT_PORT']
       ? parsePort(process.env['NEXDESK_DIRECT_PORT'] as string, 'NEXDESK_DIRECT_PORT', -1)
       : 18_791,
-    localApiPort: process.env['NEXDESK_LOCAL_API_PORT']
-      ? parsePort(process.env['NEXDESK_LOCAL_API_PORT'] as string, 'NEXDESK_LOCAL_API_PORT')
+    localApiPort: localApiPort
+      ? parsePort(localApiPort, 'NEXDESK_AGENT_API_PORT')
       : 18_794,
     autoApprove: /^(1|true|yes)$/i.test(process.env['NEXDESK_AUTO_APPROVE'] ?? ''),
     help: false,
@@ -162,7 +163,7 @@ function printHelp(): void {
 
 环境变量:
   NEXDESK_MODE, NEXDESK_SERVER_URL, NEXDESK_OWNER_TOKEN, NEXDESK_NAME,
-  NEXDESK_DIRECT_PORT, NEXDESK_LOCAL_API_PORT, NEXDESK_AUTO_APPROVE
+  NEXDESK_DIRECT_PORT, NEXDESK_AGENT_API_PORT, NEXDESK_AGENT_DATA_DIR, NEXDESK_AUTO_APPROVE
 `);
 }
 

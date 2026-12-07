@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import type { AuditEvent, DeviceInfo } from '@nexdesk/protocol';
+import { ALL_PERMISSION_SCOPES, type AuditEvent, type DeviceInfo, type PermissionScope } from '@nexdesk/protocol';
 
 export type PersistedDevice = Pick<
   DeviceInfo,
@@ -14,10 +14,21 @@ export type PersistedDevice = Pick<
   | 'lastSeenAt'
   | 'endpoints'
   | 'stream'
->;
+> & { mode?: DeviceInfo['mode'] };
+
+export interface TrustedBinding {
+  trustId: string;
+  deviceId: string;
+  controllerId: string;
+  tokenHash: string;
+  scopes: PermissionScope[];
+  grantedAt: number;
+  identityHash: string;
+}
 
 export interface PersistedState {
   devices: PersistedDevice[];
+  trustedBindings: TrustedBinding[];
   auditEvents: AuditEvent[];
 }
 
@@ -34,13 +45,14 @@ export function createStateStore(dataDir: string): StateStore {
     async load(): Promise<PersistedState> {
       try {
         const raw: unknown = JSON.parse(await fs.readFile(filePath, 'utf8'));
-        if (!isRecord(raw)) return { devices: [], auditEvents: [] };
+        if (!isRecord(raw)) return { devices: [], auditEvents: [], trustedBindings: [] };
         return {
           devices: Array.isArray(raw.devices) ? raw.devices.filter(isPersistedDevice) : [],
+          trustedBindings: Array.isArray(raw.trustedBindings) ? raw.trustedBindings.filter(isTrustedBinding) : [],
           auditEvents: Array.isArray(raw.auditEvents) ? raw.auditEvents.filter(isAuditEvent).slice(0, 500) : [],
         };
       } catch (error) {
-        if (isNodeError(error) && error.code === 'ENOENT') return { devices: [], auditEvents: [] };
+        if (isNodeError(error) && error.code === 'ENOENT') return { devices: [], auditEvents: [], trustedBindings: [] };
         throw error;
       }
     },
@@ -48,6 +60,7 @@ export function createStateStore(dataDir: string): StateStore {
     save(state: PersistedState): Promise<void> {
       const snapshot = JSON.stringify({
         devices: state.devices,
+        trustedBindings: state.trustedBindings,
         auditEvents: state.auditEvents.slice(0, 500),
       });
       writeQueue = writeQueue.catch(() => undefined).then(async () => {
@@ -76,6 +89,14 @@ function isPersistedDevice(value: unknown): value is PersistedDevice {
     typeof value.hostname === 'string' && typeof value.platform === 'string' &&
     typeof value.arch === 'string' && typeof value.osVersion === 'string' &&
     typeof value.lastSeenAt === 'number' && Array.isArray(value.endpoints) && isRecord(value.stream);
+}
+
+function isTrustedBinding(value: unknown): value is TrustedBinding {
+  return isRecord(value) && typeof value.trustId === 'string' && typeof value.deviceId === 'string' &&
+    typeof value.controllerId === 'string' && typeof value.grantedAt === 'number' &&
+    typeof value.tokenHash === 'string' && /^[0-9a-f]{64}$/.test(value.tokenHash) &&
+    typeof value.identityHash === 'string' && /^[0-9a-f]{64}$/.test(value.identityHash) &&
+    Array.isArray(value.scopes) && value.scopes.every((scope) => ALL_PERMISSION_SCOPES.includes(scope));
 }
 
 function isAuditEvent(value: unknown): value is AuditEvent {

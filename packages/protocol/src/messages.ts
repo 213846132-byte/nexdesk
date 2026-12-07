@@ -10,6 +10,7 @@ import type {
   StreamBootstrapAction,
   StreamCapabilities,
   StreamStatusReport,
+  TrustGrantPayload,
   UiNode,
   WindowInfo,
 } from './types.js';
@@ -366,6 +367,10 @@ export type WireMessage =
       macAddresses?: string[];
       stream: StreamCapabilities;
       directControlPort?: number;
+      allowAssistCode?: boolean;
+      assistPin?: string;
+      trustIdentity?: string;
+      trustedIds?: string[];
     }
   | {
       type: 'agent.registered';
@@ -382,10 +387,13 @@ export type WireMessage =
   | {
       type: 'assist.refresh';
       deviceId: string;
+      pin?: string;
+      requestId?: string;
     }
   | {
       type: 'assist.invite';
       invite: AssistInvite;
+      requestId?: string;
     }
   | {
       type: 'assist.request';
@@ -401,6 +409,8 @@ export type WireMessage =
       sessionId: string;
       approved: boolean;
       grantedScopes: PermissionScope[];
+      trustController?: boolean;
+      trustGrant?: TrustGrantPayload;
       reason?: string;
     }
   | {
@@ -408,7 +418,37 @@ export type WireMessage =
       sessionId: string;
       reason: string;
     }
+  | {
+      type: 'trust.verify';
+      requestId: string;
+      controllerId: string;
+      controllerLabel: string;
+      trustToken: string;
+      requestedScopes: PermissionScope[];
+    }
+  | {
+      type: 'trust.verified';
+      requestId: string;
+      approved: boolean;
+      grantedScopes: PermissionScope[];
+      reason?: string;
+    }
+  | (({ type: 'trust.grant_active' } | { type: 'trust.granted' }) & {
+      sessionId: string;
+      trustGrant: TrustGrantPayload;
+    })
+  | {
+      type: 'trust.revoked';
+      controllerId: string;
+      trustId: string;
+    }
   // Controller lifecycle
+  | {
+      type: 'controller.hello';
+      controllerId?: string;
+      label: string;
+      ownerToken?: string;
+    }
   | {
       type: 'controller.auth';
       controllerId: string;
@@ -444,7 +484,23 @@ export type WireMessage =
       requestedScopes?: PermissionScope[];
     }
   | {
-      type: 'session.ready';
+      type: 'session.connect_trusted';
+      requestId: string;
+      deviceId: string;
+      trustToken: string;
+      requestedScopes?: PermissionScope[];
+    }
+  | {
+      type: 'devices.query_trusted';
+      requestId: string;
+      credentials: Array<{ deviceId: string; trustToken: string }>;
+    }
+  | {
+      type: 'devices.trusted_result';
+      requestId: string;
+      devices: DeviceInfo[];
+    }
+  | (({ type: 'session.ready' } | { type: 'session.established' }) & {
       requestId: string;
       sessionId: string;
       device: DeviceInfo;
@@ -452,7 +508,9 @@ export type WireMessage =
       directControlUrl?: string;
       directEndpoints?: NetworkEndpoint[];
       directToken?: string;
-    }
+      trustGrant?: TrustGrantPayload;
+      trusted?: boolean;
+    })
   | {
       type: 'session.direct_grant';
       sessionId: string;
@@ -461,6 +519,7 @@ export type WireMessage =
       grantedScopes: PermissionScope[];
       directToken: string;
       expiresAt: number;
+      trustedRequestId?: string;
     }
   | {
       type: 'direct.auth';

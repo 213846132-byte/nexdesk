@@ -498,14 +498,19 @@ async function startTestAgent(t: test.TestContext, options: NexDeskAgentConfig =
       void receive(socket, 'agent.register').then((frame) => resolve({ socket, frame }), reject);
     });
   });
+  const dataDir = options.dataDir ?? await fs.mkdtemp(path.join(os.tmpdir(), 'nexdesk-agent-test-'));
   const agent = new NexDeskAgent({
+    dataDir,
     serverUrl: `ws://127.0.0.1:${address.port}/ws`,
     directPort: 0,
     localApiPort: 0,
     bridge: new MockBridge(),
     ...options,
   });
-  t.after(() => agent.stop());
+  t.after(async () => {
+    await agent.stop();
+    if (!options.dataDir) await fs.rm(dataDir, { recursive: true, force: true });
+  });
   await agent.start();
   return { agent, ...await registered };
 }
@@ -782,4 +787,126 @@ test('collectMacAddresses 规范化、去重并跳过回环和无效 MAC', () =>
     ],
   };
   assert.deepEqual(collectMacAddresses(interfaces), ['00:11:22:33:44:55', 'ab:cd:ef:12:34:56']);
+});
+
+test('Agent 固定协助和当前会话，重启后免码验证并可撤销', { timeout: 12_000 }, async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nexdesk-agent-trust-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  let dialogs = 0;
+  let statusBars = 0;
+  class TrustBridge extends MockBridge {
+    override async showAssistDialog(): Promise<AssistDialogResult> {
+      dialogs += 1;
+      return { approved: true, grantedScopes: ['view_screen'], trustController: true };
+    }
+
+    override startStatusBar(label: string, scopes: PermissionScope[], onRevoke: () => void): StatusBarHandle {
+      statusBars += 1;
+      return super.startStatusBar(label, scopes, onRevoke);
+    }
+  }
+  const bridge = new TrustBridge();
+  const host = await startTestAgent(t, { dataDir, bridge, directPort: -1 });
+  const assist = receive(host.socket, 'assist.decision');
+  send(host.socket, {
+    type: 'assist.request',
+    sessionId: 'sess-first',
+    requestId: 'request-first',
+    controllerId: 'ctrl-first',
+    controllerLabel: 'Workstation',
+    requestedScopes: ['view_screen', 'shell_exec'],
+  });
+  const decision = await assist;
+  assert.equal(decision.trustController, true);
+  assert.deepEqual(decision.grantedScopes, ['view_screen']);
+  assert.ok(decision.trustGrant);
+
+  const api = 'http://127.0.0.1:' + host.agent.getStatus().localApiPort + '/api/agent';
+  const startPin = receive(host.socket, 'trust.grant_active');
+  const pinReply = await fetch(api + '/trust/current', { method: 'POST' });
+  assert.equal(pinReply.status, 200);
+  const { trustGrant } = await startPin;
+  assert.notEqual(trustGrant.trustToken, decision.trustGrant.trustToken);
+  assert.equal(host.agent.getStatus().activeSessionPinned, true);
+  const stored = await fs.readFile(path.join(dataDir, 'trusted-controllers.json'), 'utf8');
+  assert.ok(stored.includes(sha256(trustGrant.trustToken)));
+  assert.ok(!stored.includes(trustGrant.trustToken));
+
+  const inviteUpdated = receive(host.socket, 'assist.refresh');
+  const pinUpdate = fetch(api + '/assist/pin', {
+    method: 'POST',
+    body: JSON.stringify({ pin: '012345' }),
+  });
+  const refresh = await inviteUpdated;
+  assert.equal(refresh.pin, '012345');
+  send(host.socket, {
+    type: 'assist.invite',
+    requestId: refresh.requestId,
+    invite: { deviceId: host.frame.deviceId, assistCode: '482-910-374', pin: '012345', expiresAt: Date.now() + 10_000 },
+  });
+  const pinStatus = await (await pinUpdate).json() as { pin: string };
+  assert.equal(pinStatus.pin, '012345');
+  await host.agent.stop();
+
+  const restarted = await startTestAgent(t, { dataDir, bridge, directPort: -1 });
+  assert.equal(restarted.frame.deviceId, host.frame.deviceId);
+  assert.deepEqual(restarted.frame.trustedIds, [trustGrant.trustId]);
+  const verify = receive(restarted.socket, 'trust.verified');
+  send(restarted.socket, {
+    type: 'trust.verify',
+    requestId: 'sess-trusted',
+    controllerId: 'ctrl-first',
+    controllerLabel: 'Unverified label',
+    trustToken: trustGrant.trustToken,
+    requestedScopes: ['view_screen', 'shell_exec'],
+  });
+  const verified = await verify;
+  assert.equal(verified.approved, true);
+  assert.deepEqual(verified.grantedScopes, ['view_screen']);
+  send(restarted.socket, {
+    type: 'session.direct_grant',
+    sessionId: 'sess-trusted',
+    trustedRequestId: 'sess-trusted',
+    controllerId: 'ctrl-first',
+    controllerLabel: 'Unverified label',
+    directToken: crypto.randomBytes(24).toString('hex'),
+    expiresAt: Date.now() + 5_000,
+    grantedScopes: ['view_screen', 'shell_exec'],
+  });
+  const rpc = receive(restarted.socket, 'rpc.response');
+  send(restarted.socket, {
+    type: 'rpc.request',
+    sessionId: 'sess-trusted',
+    requestId: 'display',
+    actor: 'human:test',
+    method: 'screen.displays',
+    params: undefined,
+  });
+  assert.equal((await rpc).ok, true);
+  assert.equal(dialogs, 1);
+  assert.equal(statusBars, 2);
+  assert.equal(restarted.agent.getStatus().activeController?.label, 'Workstation');
+  assert.ok(restarted.agent.getStatus().trustedControllers[0]?.lastUsedAt);
+
+  const revoke = receive(restarted.socket, 'trust.revoked');
+  const apiAfterRestart = 'http://127.0.0.1:' + restarted.agent.getStatus().localApiPort + '/api/agent';
+  const revoked = await fetch(apiAfterRestart + '/trust/revoke', {
+    method: 'POST',
+    body: JSON.stringify({ trustId: trustGrant.trustId }),
+  });
+  assert.deepEqual(await revoked.json(), { ok: true, revoked: true });
+  assert.equal((await revoke).controllerId, 'ctrl-first');
+  assert.equal(restarted.agent.getStatus().activeController, undefined);
+  assert.deepEqual(await (await fetch(apiAfterRestart + '/trusted')).json(), { trustedControllers: [] });
+
+  const bad = receive(restarted.socket, 'trust.verified');
+  send(restarted.socket, {
+    type: 'trust.verify',
+    requestId: 'sess-revoked',
+    controllerId: 'ctrl-first',
+    controllerLabel: 'Workstation',
+    trustToken: trustGrant.trustToken,
+    requestedScopes: ['view_screen'],
+  });
+  assert.equal((await bad).approved, false);
 });

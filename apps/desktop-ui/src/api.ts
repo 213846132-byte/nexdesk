@@ -20,7 +20,6 @@ function resolveDefaultGatewayUrl(): string {
 }
 
 export const DEFAULT_GATEWAY_URL = resolveDefaultGatewayUrl();
-export const DEFAULT_AGENT_API_URL = 'http://127.0.0.1:18794';
 
 export type TransportKind = 'relay' | 'direct-ipv6' | 'direct-lan' | 'direct-mesh';
 
@@ -33,13 +32,37 @@ export interface ActiveSessionView {
   transport?: TransportKind;
   directEndpoint?: string;
   directRttMs?: number;
+  trusted?: boolean;
 }
 
 export interface GatewayStatus {
   connectedToSignaling: boolean;
   serverUrl: string;
   hasOwnerAccess: boolean;
+  controllerId?: string;
+  controllerLabel?: string;
   activeSessions: ActiveSessionView[];
+}
+
+export interface SavedHostView {
+  deviceId: string;
+  name: string;
+  hostname: string;
+  trustId: string;
+  scopes: PermissionScope[];
+  pinnedAt: number;
+  serverUrl?: string;
+  online: boolean;
+  device?: DeviceInfo;
+}
+
+export interface TrustedControllerSummary {
+  trustId: string;
+  controllerId: string;
+  controllerLabel: string;
+  scopes: PermissionScope[];
+  grantedAt: number;
+  lastUsedAt?: number;
 }
 
 export interface MobileConnectInfo {
@@ -73,8 +96,45 @@ export interface MeshPeerInfo {
   natType: string;
 }
 
+export interface MeshRoomSummary {
+  id: string;
+  title: string;
+  networkName: string;
+  isOwner: boolean;
+  createdAt: string;
+  lastUsedAt?: string | null;
+  isActive: boolean;
+}
+
+export interface MeshSettingsDto {
+  nickname: string;
+  relayPeers: string[];
+  subnet: string;
+  fixedIpv4: string;
+  listenPort: number;
+  broadcastRelay: boolean;
+  latencyFirst: boolean;
+  kcpProxy: boolean;
+  multiThread: boolean;
+  tuneInterfaceMetric: boolean;
+  firewallAllow: boolean;
+  magicDns: boolean;
+  shareDirectAddresses: boolean;
+  minimizeToTray: boolean;
+  autoReconnect: boolean;
+}
+
 export interface MeshLocalStatus {
+  embedded?: boolean;
   running: boolean;
+  state?: string;
+  isAdministrator?: boolean;
+  engineInstalled?: boolean;
+  engineVersion?: string;
+  engineDir?: string;
+  isDownloading?: boolean;
+  downloadProgress?: string;
+  roomId?: string;
   roomTitle?: string;
   networkName?: string;
   deviceName?: string;
@@ -82,8 +142,14 @@ export interface MeshLocalStatus {
   natType?: string;
   rpcPortal?: string;
   startedAt?: string;
-  pid?: number;
+  uptimeSec?: number;
+  tuningStatus?: string;
+  routeHint?: string;
+  inviteCode?: string;
+  inviteText?: string;
   peers: MeshPeerInfo[];
+  rooms?: MeshRoomSummary[];
+  settings?: MeshSettingsDto;
   executablePath?: string;
   easyTierPath?: string;
   error?: string;
@@ -96,6 +162,29 @@ export interface MeshLaunchResult {
   message: string;
 }
 
+export interface MeshPingResult {
+  ip: string;
+  reachable: boolean;
+  avgMs: number | null;
+  jitterMs: number | null;
+  lossPct: number;
+  summary: string;
+}
+
+export interface MeshGameGuide {
+  name: string;
+  mode: string;
+  host: string;
+  join: string;
+  ports: string;
+}
+
+export interface MeshCheckResult {
+  title: string;
+  detail: string;
+  level: 'Ok' | 'Info' | 'Warn' | 'Fail' | 'ok' | 'info' | 'warn' | 'fail';
+}
+
 export interface LocalAgentStatus {
   online: boolean;
   mode: 'owned' | 'assist';
@@ -106,6 +195,8 @@ export interface LocalAgentStatus {
   assistCode?: string;
   pin?: string;
   expiresAt?: number;
+  activeSessionPinned?: boolean;
+  trustedControllers?: TrustedControllerSummary[];
   activeController?: {
     sessionId: string;
     controllerId: string;
@@ -169,8 +260,25 @@ export class GatewayApi {
     return requestJson(`${this.baseUrl}/api/devices`);
   }
 
+  listSavedHosts(): Promise<{ hosts: SavedHostView[] }> {
+    return requestJson(`${this.baseUrl}/api/saved-hosts`);
+  }
+
+  removeSavedHost(deviceId: string): Promise<{ ok: boolean }> {
+    return requestJson(`${this.baseUrl}/api/saved-hosts/${encodeURIComponent(deviceId)}`, {
+      method: 'DELETE',
+    });
+  }
+
   connectOwned(deviceId: string, scopes?: PermissionScope[]): Promise<ActiveSessionView> {
     return requestJson(`${this.baseUrl}/api/connect/owned`, {
+      method: 'POST',
+      body: JSON.stringify({ deviceId, scopes }),
+    });
+  }
+
+  connectTrusted(deviceId: string, scopes?: PermissionScope[]): Promise<ActiveSessionView> {
+    return requestJson(`${this.baseUrl}/api/connect/trusted`, {
       method: 'POST',
       body: JSON.stringify({ deviceId, scopes }),
     });
@@ -180,6 +288,15 @@ export class GatewayApi {
     return requestJson(`${this.baseUrl}/api/connect/assist`, {
       method: 'POST',
       body: JSON.stringify({ assistCode, pin, scopes }),
+    });
+  }
+
+  connectQuick(
+    payload: { text?: string; assistCode?: string; pin?: string; scopes?: PermissionScope[] },
+  ): Promise<ActiveSessionView> {
+    return requestJson(`${this.baseUrl}/api/connect/quick`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   }
 
@@ -271,8 +388,131 @@ export class GatewayApi {
     return requestJson(`${this.baseUrl}/api/mcp-config`);
   }
 
+  // ── Local Agent (proxied via Gateway so WebView2 uses a single origin) ──
+  getLocalAgentStatus(): Promise<LocalAgentStatus> {
+    return requestJson(`${this.baseUrl}/api/agent/status`);
+  }
+
+  refreshLocalAssist(): Promise<{ ok: boolean }> {
+    return requestJson(`${this.baseUrl}/api/agent/assist/refresh`, { method: 'POST', body: '{}' });
+  }
+
+  setLocalAssistPin(pin?: string): Promise<{ ok: boolean; pin?: string }> {
+    return requestJson(`${this.baseUrl}/api/agent/assist/pin`, {
+      method: 'POST',
+      body: JSON.stringify({ pin }),
+    });
+  }
+
+  trustCurrentController(): Promise<{ ok: boolean; record?: TrustedControllerSummary }> {
+    return requestJson(`${this.baseUrl}/api/agent/trust/current`, { method: 'POST', body: '{}' });
+  }
+
+  revokeTrustedController(payload: { trustId?: string; controllerId?: string }): Promise<{ ok: boolean }> {
+    return requestJson(`${this.baseUrl}/api/agent/trust/revoke`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  revokeActiveAgentSession(): Promise<{ ok: boolean }> {
+    return requestJson(`${this.baseUrl}/api/agent/revoke`, { method: 'POST', body: '{}' });
+  }
+
+  // ── Embedded Game Mesh (proxied via Gateway -> 127.0.0.1:18795) ──
   getMeshStatus(): Promise<MeshLocalStatus> {
     return requestJson(`${this.baseUrl}/api/mesh/status`);
+  }
+
+  createMeshRoom(title: string): Promise<MeshLocalStatus> {
+    return requestJson(`${this.baseUrl}/api/mesh/rooms/create`, {
+      method: 'POST',
+      body: JSON.stringify({ title }),
+    });
+  }
+
+  joinMeshRoom(code: string): Promise<MeshLocalStatus> {
+    return requestJson(`${this.baseUrl}/api/mesh/rooms/join`, {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    });
+  }
+
+  connectMeshRoom(roomId: string): Promise<MeshLocalStatus> {
+    return requestJson(`${this.baseUrl}/api/mesh/rooms/connect`, {
+      method: 'POST',
+      body: JSON.stringify({ roomId }),
+    });
+  }
+
+  disconnectMeshRoom(): Promise<MeshLocalStatus> {
+    return requestJson(`${this.baseUrl}/api/mesh/rooms/disconnect`, {
+      method: 'POST',
+      body: '{}',
+    });
+  }
+
+  deleteMeshRoom(roomId: string): Promise<MeshLocalStatus> {
+    return requestJson(`${this.baseUrl}/api/mesh/rooms/delete`, {
+      method: 'POST',
+      body: JSON.stringify({ roomId }),
+    });
+  }
+
+  getMeshInvite(roomId?: string): Promise<{ inviteCode: string; inviteText: string }> {
+    return requestJson(`${this.baseUrl}/api/mesh/rooms/invite`, {
+      method: 'POST',
+      body: JSON.stringify(roomId ? { roomId } : {}),
+    });
+  }
+
+  pingMeshPeer(ip: string): Promise<MeshPingResult> {
+    return requestJson(`${this.baseUrl}/api/mesh/ping`, {
+      method: 'POST',
+      body: JSON.stringify({ ip }),
+    });
+  }
+
+  tuneMeshNetwork(): Promise<{ ok: boolean; message: string }> {
+    return requestJson(`${this.baseUrl}/api/mesh/tune`, { method: 'POST', body: '{}' });
+  }
+
+  removeMeshFirewall(): Promise<{ ok: boolean; message: string }> {
+    return requestJson(`${this.baseUrl}/api/mesh/firewall/remove`, { method: 'POST', body: '{}' });
+  }
+
+  updateMeshSettings(patch: Partial<MeshSettingsDto>): Promise<{ ok?: boolean; settings?: MeshSettingsDto }> {
+    return requestJson(`${this.baseUrl}/api/mesh/settings`, {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    });
+  }
+
+  applyRelayPreset(preset: 'official' | 'community' | 'direct'): Promise<{ ok?: boolean; settings?: MeshSettingsDto }> {
+    return requestJson(`${this.baseUrl}/api/mesh/relays/preset`, {
+      method: 'POST',
+      body: JSON.stringify({ preset }),
+    });
+  }
+
+  getMeshGames(): Promise<{ games: MeshGameGuide[] }> {
+    return requestJson(`${this.baseUrl}/api/mesh/games`);
+  }
+
+  runMeshDiagnostics(): Promise<{ checks: MeshCheckResult[] }> {
+    return requestJson(`${this.baseUrl}/api/mesh/diagnostics`, { method: 'POST', body: '{}' });
+  }
+
+  getMeshLogs(): Promise<{ lines: string[] }> {
+    return requestJson(`${this.baseUrl}/api/mesh/logs`);
+  }
+
+  clearMeshLogs(): Promise<{ ok: boolean }> {
+    return requestJson(`${this.baseUrl}/api/mesh/logs/clear`, { method: 'POST', body: '{}' });
+  }
+
+  downloadMeshEngine(): Promise<{ ok: boolean; started?: boolean }> {
+    return requestJson(`${this.baseUrl}/api/mesh/engine/download`, { method: 'POST', body: '{}' });
   }
 
   launchMeshUi(): Promise<MeshLaunchResult> {
@@ -280,21 +520,5 @@ export class GatewayApi {
       method: 'POST',
       body: JSON.stringify({}),
     });
-  }
-}
-
-export class LocalAgentApi {
-  constructor(private readonly baseUrl = DEFAULT_AGENT_API_URL) {}
-
-  getStatus(): Promise<LocalAgentStatus> {
-    return requestJson(`${this.baseUrl}/api/agent/status`);
-  }
-
-  refreshAssist(): Promise<{ ok: boolean }> {
-    return requestJson(`${this.baseUrl}/api/agent/assist/refresh`, { method: 'POST' });
-  }
-
-  revoke(): Promise<{ ok: boolean }> {
-    return requestJson(`${this.baseUrl}/api/agent/revoke`, { method: 'POST' });
   }
 }

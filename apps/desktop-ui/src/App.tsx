@@ -1,19 +1,17 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Bot,
-  Camera,
   Check,
   Copy,
   Cpu,
-  ExternalLink,
-  EyeOff,
   FolderOpen,
   Gamepad2,
   Globe,
+  KeyRound,
   MonitorPlay,
-  Network,
   Package,
+  Pin,
   Power,
   Radio,
   RefreshCw,
@@ -22,6 +20,8 @@ import {
   ShieldCheck,
   Smartphone,
   Terminal,
+  Trash2,
+  UserCheck,
   Wifi,
   Zap,
 } from 'lucide-react';
@@ -29,16 +29,18 @@ import type { AuditEvent, DeviceInfo, FsEntry, StreamStatusReport } from '@nexde
 import {
   DEFAULT_GATEWAY_URL,
   GatewayApi,
-  LocalAgentApi,
   type ActiveSessionView,
   type GatewayStatus,
   type LocalAgentStatus,
   type MeshLocalStatus,
   type MobileConnectInfo,
+  type SavedHostView,
 } from './api';
+import { MeshWorkspace } from './components/MeshWorkspace';
+import { RemoteDesktopCanvas } from './components/RemoteDesktopCanvas';
 
-type NavView = 'console' | 'mesh' | 'assist-host' | 'ai-mcp' | 'mobile-deploy' | 'telemetry';
-type SessionTab = 'stream' | 'terminal' | 'screen' | 'files';
+type NavView = 'remote' | 'mesh' | 'ai-mcp' | 'mobile-deploy' | 'telemetry';
+type SessionTab = 'desktop' | 'stream' | 'terminal' | 'files';
 
 interface StreamPreset {
   id: string;
@@ -97,49 +99,77 @@ const STREAM_PRESETS: StreamPreset[] = [
 ];
 
 const gatewayApi = new GatewayApi();
-const localAgentApi = new LocalAgentApi();
 
 function formatTransportBadge(session: ActiveSessionView): { label: string; tone: 'cyan' | 'blue' | 'amber' } {
   const rtt = typeof session.directRttMs === 'number' ? ` · ${session.directRttMs}ms` : '';
   switch (session.transport) {
     case 'direct-ipv6':
-      return { label: `IPv6 点对点直连${rtt}`, tone: 'cyan' };
+      return { label: `IPv6 直连${rtt}`, tone: 'cyan' };
     case 'direct-lan':
       return { label: `局域网直连${rtt}`, tone: 'cyan' };
     case 'direct-mesh':
       return { label: `组网直连${rtt}`, tone: 'blue' };
     default:
-      return { label: '信令控路中继', tone: 'amber' };
+      return { label: '信令中继', tone: 'amber' };
   }
 }
 
+function previewQuickCode(raw: string): { code: string; pin: string } | null {
+  const text = raw.trim();
+  if (!text) return null;
+  const dashed = text.match(/\b(\d{3}[-\s]?\d{3}[-\s]?\d{3})\b/);
+  const stripped = dashed ? text.replace(dashed[0], ' ') : text;
+  const pinMatch = stripped.match(/\b(\d{6})\b/);
+  if (dashed && pinMatch) {
+    const digits = dashed[1].replace(/\D/g, '');
+    if (digits.length === 9) {
+      return {
+        code: `${digits.slice(0, 3)}-${digits.slice(3, 6)}-${digits.slice(6, 9)}`,
+        pin: pinMatch[1],
+      };
+    }
+  }
+  const allDigits = text.replace(/\D/g, '');
+  if (allDigits.length === 15) {
+    return {
+      code: `${allDigits.slice(0, 3)}-${allDigits.slice(3, 6)}-${allDigits.slice(6, 9)}`,
+      pin: allDigits.slice(9, 15),
+    };
+  }
+  return null;
+}
+
 export function App() {
-  const [view, setView] = useState<NavView>('console');
+  const [view, setView] = useState<NavView>('remote');
   const [gatewayStatus, setGatewayStatus] = useState<GatewayStatus | null>(null);
   const [gatewayError, setGatewayError] = useState<string | null>(null);
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
+  const [savedHosts, setSavedHosts] = useState<SavedHostView[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [localAgent, setLocalAgent] = useState<LocalAgentStatus | null>(null);
   const [meshStatus, setMeshStatus] = useState<MeshLocalStatus | null>(null);
-  const [launchingMesh, setLaunchingMesh] = useState(false);
   const [mcpConfigJson, setMcpConfigJson] = useState<string>('');
   const [mobileInfo, setMobileInfo] = useState<MobileConnectInfo | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  // Signaling config editor
+  // Signaling server config editor
   const [showServerConfig, setShowServerConfig] = useState(false);
   const [serverUrlDraft, setServerUrlDraft] = useState('');
   const [ownerTokenDraft, setOwnerTokenDraft] = useState('');
 
-  // Assist connect form
+  // UU-style single-box quick connect + optional custom host PIN
+  const [quickInput, setQuickInput] = useState('');
+  const [splitMode, setSplitMode] = useState(false);
   const [assistCodeInput, setAssistCodeInput] = useState('');
   const [assistPinInput, setAssistPinInput] = useState('');
+  const [customPinOpen, setCustomPinOpen] = useState(false);
+  const [customPinDraft, setCustomPinDraft] = useState('');
   const [connecting, setConnecting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Active session workspace
+  // Active remote session workspace
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
-  const [sessionTab, setSessionTab] = useState<SessionTab>('stream');
+  const [sessionTab, setSessionTab] = useState<SessionTab>('desktop');
   const [selectedPreset, setSelectedPreset] = useState<string>('code-444');
   const [streamInfo, setStreamInfo] = useState<string>('');
   const [streamReport, setStreamReport] = useState<StreamStatusReport | null>(null);
@@ -150,11 +180,6 @@ export function App() {
   const [cmdInput, setCmdInput] = useState('Get-ComputerInfo | Select-Object CsName, OsName, OsVersion');
   const [terminalLog, setTerminalLog] = useState<string>('');
   const [runningCmd, setRunningCmd] = useState(false);
-
-  // Screen preview
-  const [screenShotSrc, setScreenShotSrc] = useState<string | null>(null);
-  const [screenMeta, setScreenMeta] = useState<string>('');
-  const [capturing, setCapturing] = useState(false);
 
   // File explorer
   const [remoteDir, setRemoteDir] = useState('C:\\Users');
@@ -167,34 +192,38 @@ export function App() {
     [activeSessions, selectedSessionId],
   );
 
-  async function refreshAll() {
+  const quickParsed = useMemo(() => previewQuickCode(quickInput), [quickInput]);
+
+  const showNotice = useCallback((msg: string) => {
+    setNotice(msg);
+  }, []);
+
+  const refreshAll = useCallback(async () => {
     try {
-      const [status, devRes, audRes, meshRes] = await Promise.all([
+      const [status, devRes, savedRes, audRes, meshRes, agentRes] = await Promise.all([
         gatewayApi.getStatus(),
         gatewayApi.listDevices().catch(() => ({ devices: [] })),
+        gatewayApi.listSavedHosts().catch(() => ({ hosts: [] })),
         gatewayApi.getAudit().catch(() => ({ events: [] })),
         gatewayApi.getMeshStatus().catch(() => null),
+        gatewayApi.getLocalAgentStatus().catch(() => null),
       ]);
       setGatewayStatus(status);
-      if (!serverUrlDraft && status.serverUrl) setServerUrlDraft(status.serverUrl);
+      setServerUrlDraft((prev) => prev || status.serverUrl || '');
       setDevices(devRes.devices);
+      setSavedHosts(savedRes.hosts);
       setAuditEvents(audRes.events);
       if (meshRes) setMeshStatus(meshRes);
+      setLocalAgent(agentRes);
       setGatewayError(null);
-      if (!selectedSessionId && status.activeSessions.length > 0) {
-        setSelectedSessionId(status.activeSessions[0].sessionId);
-      }
+      setSelectedSessionId((prev) => {
+        if (prev && status.activeSessions.some((s) => s.sessionId === prev)) return prev;
+        return status.activeSessions[0]?.sessionId ?? null;
+      });
     } catch (err) {
       setGatewayError(err instanceof Error ? err.message : String(err));
     }
-
-    try {
-      const agentStatus = await localAgentApi.getStatus();
-      setLocalAgent(agentStatus);
-    } catch {
-      setLocalAgent(null);
-    }
-  }
+  }, []);
 
   useEffect(() => {
     void refreshAll();
@@ -216,9 +245,18 @@ export function App() {
       es = new EventSource(`${DEFAULT_GATEWAY_URL}/api/events`);
       es.onmessage = (ev) => {
         try {
-          const payload = JSON.parse(ev.data) as { type?: string; event?: AuditEvent };
+          const payload = JSON.parse(ev.data) as {
+            type?: string;
+            event?: AuditEvent;
+            trustGrant?: { deviceName?: string };
+          };
           if (payload.type === 'audit' && payload.event) {
             setAuditEvents((prev) => [payload.event!, ...prev].slice(0, 200));
+          } else if (payload.type === 'trust.granted') {
+            setNotice(
+              `对方已将本次连接固定为长期信任（${payload.trustGrant?.deviceName ?? '远端主机'}），后续可免发码一键直连！`,
+            );
+            void refreshAll();
           } else if (
             payload.type === 'session.closed' ||
             payload.type === 'transport' ||
@@ -227,7 +265,7 @@ export function App() {
             void refreshAll();
           }
         } catch {
-          // ignore malformed event
+          // ignore malformed SSE
         }
       };
     } catch {
@@ -238,12 +276,13 @@ export function App() {
       window.clearInterval(timer);
       es?.close();
     };
-  }, []);
+  }, [refreshAll]);
 
-  function copyText(key: string, text: string) {
+  function copyText(key: string, text: string, toastMsg?: string) {
     void navigator.clipboard.writeText(text);
     setCopiedKey(key);
-    window.setTimeout(() => setCopiedKey(null), 1600);
+    if (toastMsg) setNotice(toastMsg);
+    window.setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1600);
   }
 
   async function handleSaveServerConfig(e: React.FormEvent) {
@@ -259,18 +298,116 @@ export function App() {
     }
   }
 
+  async function handleQuickConnect(e: React.FormEvent) {
+    e.preventDefault();
+    setConnecting(true);
+    setNotice('已发起连接，等待对方确认授权（如对方勾选「固定为长期信任」，以后将免发码直连）...');
+    try {
+      const session = splitMode
+        ? await gatewayApi.connectQuick({
+            assistCode: assistCodeInput.trim(),
+            pin: assistPinInput.trim(),
+          })
+        : await gatewayApi.connectQuick({ text: quickInput.trim() });
+      setSelectedSessionId(session.sessionId);
+      setSessionTab('desktop');
+      setQuickInput('');
+      setAssistCodeInput('');
+      setAssistPinInput('');
+      setNotice(
+        session.trusted
+          ? `已连接 ${session.device.name}（对方已固定长期信任，后续免发码一键直连）`
+          : `已连接 ${session.device.name}，实时画面已开启`,
+      );
+      await refreshAll();
+    } catch (err) {
+      setNotice(`连接失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setConnecting(false);
+    }
+  }
+
+  async function handleConnectTrusted(host: SavedHostView) {
+    setConnecting(true);
+    setNotice(`正在免发码直连固定设备 ${host.name}...`);
+    try {
+      const session = await gatewayApi.connectTrusted(host.deviceId);
+      setSelectedSessionId(session.sessionId);
+      setSessionTab('desktop');
+      setNotice(`已通过长期信任连接 ${session.device.name}，实时画面已开启`);
+      await refreshAll();
+    } catch (err) {
+      setNotice(`固定连接失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setConnecting(false);
+    }
+  }
+
   async function handleConnectOwned(deviceId: string) {
     setConnecting(true);
     setNotice(null);
     try {
       const session = await gatewayApi.connectOwned(deviceId);
       setSelectedSessionId(session.sessionId);
-      setNotice(`已连接自有设备 ${session.device.name}`);
+      setSessionTab('desktop');
+      setNotice(`已连接自有设备 ${session.device.name}，实时画面已开启`);
       await refreshAll();
     } catch (err) {
       setNotice(`连接失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setConnecting(false);
+    }
+  }
+
+  async function handleRemoveSavedHost(host: SavedHostView) {
+    try {
+      await gatewayApi.removeSavedHost(host.deviceId);
+      setNotice(`已从本机移除固定设备「${host.name}」`);
+      await refreshAll();
+    } catch (err) {
+      setNotice(`移除失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function handlePinCurrentIncoming() {
+    try {
+      const res = await gatewayApi.trustCurrentController();
+      if (res.ok) {
+        setNotice(
+          `已将当前主控端（${res.record?.controllerLabel ?? localAgent?.activeController?.label ?? '对方'}）固定为长期信任，后续对方可免发码直连本机，你随时可在此撤销。`,
+        );
+        await refreshAll();
+      }
+    } catch (err) {
+      setNotice(`固定信任失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function handleRevokeTrusted(trustId: string, label: string) {
+    try {
+      await gatewayApi.revokeTrustedController({ trustId });
+      setNotice(`已撤销「${label}」的长期免码远控权限`);
+      await refreshAll();
+    } catch (err) {
+      setNotice(`撤销失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function handleSaveCustomPin(e: React.FormEvent) {
+    e.preventDefault();
+    const cleaned = customPinDraft.replace(/\D/g, '');
+    if (cleaned.length !== 6) {
+      setNotice('验证码必须是 6 位数字');
+      return;
+    }
+    try {
+      await gatewayApi.setLocalAssistPin(cleaned);
+      setCustomPinOpen(false);
+      setCustomPinDraft('');
+      setNotice(`本机验证码已更新为 ${cleaned}`);
+      await refreshAll();
+    } catch (err) {
+      setNotice(`更新验证码失败：${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -287,28 +424,9 @@ export function App() {
     }
     try {
       const res = await gatewayApi.sendWol(relaySession.sessionId, mac);
-      setNotice(`已通过 ${relaySession.device.name} 向 ${dev.name} (${res.mac}) 发送 WOL 唤醒包 (${res.broadcast}:${res.port})`);
+      setNotice(`已通过 ${relaySession.device.name} 向 ${dev.name} (${res.mac}) 发送 WOL 唤醒包`);
     } catch (err) {
       setNotice(`WOL 发送失败：${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
-  async function handleConnectAssist(e: React.FormEvent) {
-    e.preventDefault();
-    if (!assistCodeInput.trim() || !assistPinInput.trim()) return;
-    setConnecting(true);
-    setNotice('已发送临时协助请求，等待对方在屏幕上勾选权限并点同意...');
-    try {
-      const session = await gatewayApi.connectAssist(assistCodeInput.trim(), assistPinInput.trim());
-      setSelectedSessionId(session.sessionId);
-      setNotice(`协助已获批准：${session.device.name}（授权：${session.grantedScopes.join(', ')}）`);
-      setAssistCodeInput('');
-      setAssistPinInput('');
-      await refreshAll();
-    } catch (err) {
-      setNotice(`协助连接被拒或失败：${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setConnecting(false);
     }
   }
 
@@ -326,7 +444,7 @@ export function App() {
   async function handleLaunchStream() {
     if (!activeSession) return;
     const preset = STREAM_PRESETS.find((p) => p.id === selectedPreset) ?? STREAM_PRESETS[0];
-    setStreamInfo('正在探测 IPv6 候选路径与 Apollo 虚拟屏...');
+    setStreamInfo('正在探测 IPv6 / 虚拟局域网路径与 Apollo 虚拟屏...');
     try {
       const res = await gatewayApi.launchStream(activeSession.sessionId, {
         width: preset.width,
@@ -344,9 +462,8 @@ export function App() {
       setStreamInfo(
         [
           `状态: ${res.launched ? '已拉起本机 Moonlight-QT' : '已生成最优连接方案（本机未检测到 Moonlight-QT，可手动执行以下命令）'}`,
-          `优选通道: ${res.prepare.recommendedEndpoint ? `${res.prepare.recommendedEndpoint.kind.toUpperCase()} -> ${res.prepare.recommendedEndpoint.host}:${res.prepare.recommendedEndpoint.port}` : '未发现直连端点（需 EasyTier/中继）'}`,
+          `优选通道: ${res.prepare.recommendedEndpoint ? `${res.prepare.recommendedEndpoint.kind.toUpperCase()} -> ${res.prepare.recommendedEndpoint.host}:${res.prepare.recommendedEndpoint.port}` : '未发现直连端点（建议开启异地联机房间）'}`,
           `Apollo 服务: ${res.prepare.stream.apolloRunning ? '运行中' : res.prepare.stream.apolloInstalled ? '已安装未启动' : '未安装'}`,
-          `虚拟屏驱动: ${res.prepare.stream.virtualDisplayAvailable ? '就绪' : '待安装 Apollo / SudoVDA'}`,
           `Moonlight 启动命令:\n${res.command}`,
           artemisLine,
         ]
@@ -403,24 +520,6 @@ export function App() {
     }
   }
 
-  async function handleCaptureScreen() {
-    if (!activeSession) return;
-    setCapturing(true);
-    try {
-      const shot = await gatewayApi.rpc(activeSession.sessionId, 'screen.capture', {
-        format: 'jpeg',
-        quality: 80,
-        maxWidth: 1600,
-      });
-      setScreenShotSrc(`data:${shot.mimeType};base64,${shot.base64}`);
-      setScreenMeta(`Display #${shot.displayIndex} · ${shot.width}×${shot.height} · ${shot.mimeType}`);
-    } catch (err) {
-      setScreenMeta(`截屏失败：${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setCapturing(false);
-    }
-  }
-
   async function handleListFiles(targetPath = remoteDir) {
     if (!activeSession) return;
     setLoadingFiles(true);
@@ -435,28 +534,25 @@ export function App() {
     }
   }
 
-  async function handleLaunchMeshUi() {
-    setLaunchingMesh(true);
-    setNotice(null);
-    try {
-      const res = await gatewayApi.launchMeshUi();
-      setNotice(res.message);
-      window.setTimeout(() => void refreshAll(), 1500);
-    } catch (err) {
-      setNotice(`启动 NexDesk 联机桌面客户端失败：${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setLaunchingMesh(false);
-    }
-  }
+  // Avoid duplicating a device in "自有设备" if it is already shown in "固定信任设备"
+  const savedDeviceIds = useMemo(() => new Set(savedHosts.map((h) => h.deviceId)), [savedHosts]);
+  const ownedOnlyDevices = useMemo(
+    () => devices.filter((d) => !savedDeviceIds.has(d.deviceId)),
+    [devices, savedDeviceIds],
+  );
 
   const navItems: Array<{ id: NavView; label: string; short: string; icon: React.ReactNode }> = [
-    { id: 'console', label: '远程控制台', short: '远控', icon: <MonitorPlay size={16} /> },
-    { id: 'mesh', label: '异地联机 / 组网', short: '联机', icon: <Gamepad2 size={16} /> },
-    { id: 'assist-host', label: '本机被控 / 协助码', short: '协助', icon: <ShieldCheck size={16} /> },
-    { id: 'ai-mcp', label: 'AI / MCP 接入', short: 'AI', icon: <Bot size={16} /> },
-    { id: 'mobile-deploy', label: '移动联动 / 分发', short: '分发', icon: <Smartphone size={16} /> },
-    { id: 'telemetry', label: '操控审计流', short: '审计', icon: <Activity size={16} /> },
+    { id: 'remote', label: '远程控制', short: '远控', icon: <MonitorPlay size={16} /> },
+    { id: 'mesh', label: '异地游戏联机', short: '联机', icon: <Gamepad2 size={16} /> },
+    { id: 'ai-mcp', label: 'AI / MCP 接管', short: 'AI', icon: <Bot size={16} /> },
+    { id: 'mobile-deploy', label: '移动与打包', short: '分发', icon: <Smartphone size={16} /> },
+    { id: 'telemetry', label: '安全审计流', short: '审计', icon: <Activity size={16} /> },
   ];
+
+  const shareText =
+    localAgent?.assistCode && localAgent?.pin
+      ? `NexDesk 识别码：${localAgent.assistCode}  验证码：${localAgent.pin}`
+      : '';
 
   return (
     <div className="shell">
@@ -467,7 +563,7 @@ export function App() {
           </div>
           <div>
             <div className="brand-title">NEXDESK</div>
-            <div className="brand-sub">IPv6 串流 · AI 远控台</div>
+            <div className="brand-sub">远控 · 固定直连 · 异地联机</div>
           </div>
         </div>
 
@@ -480,6 +576,14 @@ export function App() {
             >
               {item.icon}
               {item.label}
+              {item.id === 'mesh' && meshStatus?.running && (
+                <span className="nav-dot-online" title="虚拟局域网在线" />
+              )}
+              {item.id === 'remote' && activeSessions.length > 0 && (
+                <span className="pill cyan mono" style={{ marginLeft: 'auto', padding: '1px 6px', fontSize: 10 }}>
+                  {activeSessions.length}
+                </span>
+              )}
             </button>
           ))}
         </nav>
@@ -488,16 +592,16 @@ export function App() {
           <div className="health-row">
             <span>
               <span className={`dot ${gatewayStatus?.connectedToSignaling ? 'ok' : 'off'}`} />
-              信令网关
+              信令中心
             </span>
             <span className="mono">{gatewayStatus?.connectedToSignaling ? 'ONLINE' : 'OFFLINE'}</span>
           </div>
           <div className="health-row">
             <span>
               <span className={`dot ${localAgent?.online ? 'ok' : 'off'}`} />
-              本机 Agent
+              本机识别码
             </span>
-            <span className="mono">{localAgent ? localAgent.mode.toUpperCase() : 'STOPPED'}</span>
+            <span className="mono">{localAgent?.online ? 'READY' : 'OFF'}</span>
           </div>
           <div className="health-row">
             <span>
@@ -508,7 +612,7 @@ export function App() {
           </div>
           <button className="btn" onClick={() => void refreshAll()}>
             <RefreshCw size={13} />
-            刷新遥测
+            刷新状态
           </button>
         </div>
       </aside>
@@ -517,11 +621,10 @@ export function App() {
         <header className="topbar">
           <div className="topbar-left">
             <span className="topbar-title">
-              {view === 'console' && '远程控制与双平面作业台'}
-              {view === 'mesh' && '异地游戏联机与虚拟局域网 (EasyTier)'}
-              {view === 'assist-host' && '本机被控状态与临时协助授权'}
+              {view === 'remote' && '远程控制与固定信任设备'}
+              {view === 'mesh' && '异地游戏联机 · 虚拟局域网 (EasyTier)'}
               {view === 'ai-mcp' && '本机 AI 命令行与 MCP 桥接'}
-              {view === 'mobile-deploy' && 'Android 联动 · 绿色协助包 · 自有域名部署'}
+              {view === 'mobile-deploy' && 'Android 联动 · 统一便携包分发'}
               {view === 'telemetry' && '实时操作审计与安全护栏日志'}
             </span>
             <button
@@ -535,8 +638,18 @@ export function App() {
             </button>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            {meshStatus?.running && meshStatus.virtualIpv4 && (
+              <button
+                className="pill cyan mono clickable"
+                onClick={() => copyText('top-mesh-ip', meshStatus.virtualIpv4!, `已复制虚拟 IP：${meshStatus.virtualIpv4}`)}
+                title="点击复制本机游戏联机虚拟 IP"
+              >
+                <Gamepad2 size={11} />
+                {meshStatus.virtualIpv4}
+              </button>
+            )}
+            <span className="pill blue mono">固定 {savedHosts.length}</span>
             <span className="pill cyan mono">在线 {devices.filter((d) => d.online).length}/{devices.length}</span>
-            <span className="pill blue mono">会话 {activeSessions.length}</span>
           </div>
         </header>
 
@@ -576,131 +689,518 @@ export function App() {
 
           {gatewayError && (
             <div className="banner-error">
-              未连接到本机控制网关（<span className="mono">{DEFAULT_GATEWAY_URL}</span>）：{gatewayError}。请先运行{' '}
+              未连接到本机控制网关（<span className="mono">{DEFAULT_GATEWAY_URL}</span>）：{gatewayError}。请使用统一桌面客户端{' '}
+              <span className="mono">NexDesk.exe</span> 启动，或手动运行{' '}
               <span className="mono">pnpm --filter @nexdesk/cli-mcp cli -- gateway</span>
             </div>
           )}
-          {notice && <div className="banner-info">{notice}</div>}
+          {notice && (
+            <div className="banner-info" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span>{notice}</span>
+              <button className="pill clickable" onClick={() => setNotice(null)}>
+                关闭
+              </button>
+            </div>
+          )}
 
-          {view === 'console' && (
+          {/* ══════════════════ VIEW 1: UNIFIED REMOTE CONTROL ══════════════════ */}
+          {view === 'remote' && (
             <>
-              <section className="panel">
-                <div className="panel-head">
-                  <div className="panel-title">
-                    <Radio size={15} color="#34e8c6" />
-                    快速接入他人电脑（临时协助模式）
+              {/* UU-Remote style Dual Hero: Left = This PC Code, Right = Paste & Connect */}
+              <div className="uu-hero-grid">
+                {/* Left: This PC Identity & Incoming Control */}
+                <section className="panel uu-code-card">
+                  <div className="panel-head" style={{ marginBottom: 10 }}>
+                    <div className="panel-title">
+                      <ShieldCheck size={16} color="#34e8c6" />
+                      本机识别码（让别人远控我）
+                    </div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      {localAgent?.online && (
+                        <>
+                          <button
+                            className="btn"
+                            style={{ padding: '5px 9px', fontSize: 11.5 }}
+                            onClick={() => setCustomPinOpen((v) => !v)}
+                            title="自定义 6 位固定验证码"
+                          >
+                            <KeyRound size={12} />
+                            改码
+                          </button>
+                          <button
+                            className="btn"
+                            style={{ padding: '5px 9px', fontSize: 11.5 }}
+                            onClick={() =>
+                              void gatewayApi.refreshLocalAssist().then(() => {
+                                setNotice('已刷新本机识别码与验证码');
+                                void refreshAll();
+                              })
+                            }
+                          >
+                            <RefreshCw size={12} />
+                            刷新
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
-                  <span className="muted">对方解压双击绿色协助包后，输入 9 位协助码与 6 位 PIN，经屏幕弹窗勾选同意即可人控 + AI 控</span>
-                </div>
-                <form className="assist-connect-bar" onSubmit={handleConnectAssist}>
-                  <input
-                    className="input mono"
-                    placeholder="9 位协助码，例如 482-910-374"
-                    value={assistCodeInput}
-                    onChange={(e) => setAssistCodeInput(e.target.value)}
-                  />
-                  <input
-                    className="input mono"
-                    placeholder="6 位动态 PIN"
-                    value={assistPinInput}
-                    onChange={(e) => setAssistPinInput(e.target.value)}
-                  />
-                  <button className="btn primary" type="submit" disabled={connecting}>
-                    <ShieldCheck size={15} />
-                    {connecting ? '等待对方授权...' : '发起协助连接'}
-                  </button>
-                </form>
-              </section>
 
+                  {localAgent?.online ? (
+                    <>
+                      <div className="uu-code-row">
+                        <div>
+                          <div className="code-label">本机 9 位识别码</div>
+                          <div className="uu-code-digits mono">{localAgent.assistCode || '--- --- ---'}</div>
+                        </div>
+                        <div className="uu-pin-box">
+                          <div className="code-label">6 位验证码</div>
+                          <div className="uu-pin-digits mono">{localAgent.pin || '------'}</div>
+                        </div>
+                      </div>
+
+                      {customPinOpen && (
+                        <form className="inline-form" style={{ marginTop: 10 }} onSubmit={handleSaveCustomPin}>
+                          <input
+                            className="input mono"
+                            maxLength={6}
+                            placeholder="输入 6 位数字验证码"
+                            value={customPinDraft}
+                            onChange={(e) => setCustomPinDraft(e.target.value)}
+                          />
+                          <button className="btn primary" type="submit">
+                            保存
+                          </button>
+                        </form>
+                      )}
+
+                      <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
+                        <button
+                          className="btn primary"
+                          style={{ flex: 1 }}
+                          disabled={!shareText}
+                          onClick={() => copyText('self-code', shareText, '已复制本机识别码与验证码，发给对方粘贴即可')}
+                        >
+                          {copiedKey === 'self-code' ? <Check size={14} /> : <Copy size={14} />}
+                          {copiedKey === 'self-code' ? '已复制识别码与验证码' : '一键复制发给对方'}
+                        </button>
+                      </div>
+
+                      {/* Live incoming controller banner with 1-click "固定为长期有效" */}
+                      {localAgent.activeController && (
+                        <div className="incoming-banner">
+                          <div>
+                            <div style={{ fontWeight: 600, fontSize: 13 }}>
+                              正在被 <strong>{localAgent.activeController.label}</strong> 远程控制
+                            </div>
+                            <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
+                              {localAgent.activeSessionPinned
+                                ? '已固定为长期信任设备 · 后续对方可免发码直连'
+                                : '当前为单次授权 · 点击右侧可固定为长期免码连接'}
+                            </div>
+                          </div>
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            {!localAgent.activeSessionPinned && (
+                              <button className="btn primary" onClick={() => void handlePinCurrentIncoming()}>
+                                <Pin size={13} />
+                                固定为长期有效
+                              </button>
+                            )}
+                            <button
+                              className="btn danger"
+                              onClick={() =>
+                                void gatewayApi.revokeActiveAgentSession().then(() => {
+                                  setNotice('已急停断开当前远控连接');
+                                  void refreshAll();
+                                })
+                              }
+                            >
+                              <ShieldAlert size={13} />
+                              急停断开
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="muted" style={{ lineHeight: 1.6, fontSize: 12.5 }}>
+                      本机被控服务未运行。通过统一桌面客户端 <span className="mono">NexDesk.exe</span>{' '}
+                      启动时会自动拉起并生成本机识别码与验证码。
+                    </div>
+                  )}
+                </section>
+
+                {/* Right: UU-Style Single-Box Copy/Paste Quick Connect */}
+                <section className="panel uu-connect-card">
+                  <div className="panel-head" style={{ marginBottom: 10 }}>
+                    <div className="panel-title">
+                      <Radio size={16} color="#4ea1ff" />
+                      控制远程电脑（粘贴码即连）
+                    </div>
+                    <button
+                      className="pill clickable"
+                      type="button"
+                      onClick={() => setSplitMode((v) => !v)}
+                    >
+                      {splitMode ? '切回单框粘贴' : '分开输入'}
+                    </button>
+                  </div>
+
+                  <p className="muted" style={{ margin: '0 0 12px', fontSize: 12.5, lineHeight: 1.55 }}>
+                    直接粘贴对方发来的整段文字（如 <span className="mono">NexDesk 识别码：482-910-374 验证码：123456</span>），
+                    连接后自动进入<strong>实时互动桌面</strong>；对方勾选「长期信任」后，下次直接免发码秒连。
+                  </p>
+
+                  <form onSubmit={handleQuickConnect} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    {!splitMode ? (
+                      <>
+                        <div className="inline-form">
+                          <input
+                            className="input mono"
+                            placeholder="直接粘贴识别码 + 验证码，如 482-910-374 123456"
+                            value={quickInput}
+                            onChange={(e) => setQuickInput(e.target.value)}
+                          />
+                          <button
+                            className="btn primary"
+                            type="submit"
+                            disabled={connecting || !quickInput.trim()}
+                          >
+                            <MonitorPlay size={14} />
+                            {connecting ? '连接中…' : '立即连接'}
+                          </button>
+                        </div>
+                        {quickParsed && (
+                          <div className="badge-row">
+                            <span className="pill cyan mono">已识别：{quickParsed.code}</span>
+                            <span className="pill amber mono">验证码：{quickParsed.pin}</span>
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div className="assist-connect-bar">
+                        <input
+                          className="input mono"
+                          placeholder="9 位识别码，如 482-910-374"
+                          value={assistCodeInput}
+                          onChange={(e) => setAssistCodeInput(e.target.value)}
+                        />
+                        <input
+                          className="input mono"
+                          placeholder="6 位验证码"
+                          value={assistPinInput}
+                          onChange={(e) => setAssistPinInput(e.target.value)}
+                        />
+                        <button
+                          className="btn primary"
+                          type="submit"
+                          disabled={connecting || !assistCodeInput.trim() || !assistPinInput.trim()}
+                        >
+                          {connecting ? '等待授权…' : '立即连接'}
+                        </button>
+                      </div>
+                    )}
+                  </form>
+                </section>
+              </div>
+
+              {/* Active Remote Desktop Session Workspace (Auto-opens on connect!) */}
+              {activeSession && (
+                <section className="panel session-stage-panel">
+                  <div className="panel-head" style={{ marginBottom: 10 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      {activeSessions.length > 1 && (
+                        <select
+                          className="select"
+                          value={activeSession.sessionId}
+                          onChange={(e) => setSelectedSessionId(e.target.value)}
+                        >
+                          {activeSessions.map((s) => (
+                            <option key={s.sessionId} value={s.sessionId}>
+                              {s.device.name}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      <div className="panel-title">
+                        <MonitorPlay size={16} color="#34e8c6" />
+                        正在控制：{activeSession.device.name}
+                      </div>
+                      <span className={`pill ${formatTransportBadge(activeSession).tone} mono`}>
+                        <Wifi size={11} />
+                        {formatTransportBadge(activeSession).label}
+                      </span>
+                      {activeSession.trusted && (
+                        <span className="pill cyan">
+                          <Pin size={11} />
+                          固定长期信任
+                        </span>
+                      )}
+                    </div>
+
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                      <div className="tabs" style={{ marginBottom: 0 }}>
+                        <button
+                          className={`tab ${sessionTab === 'desktop' ? 'active' : ''}`}
+                          onClick={() => setSessionTab('desktop')}
+                        >
+                          <MonitorPlay size={13} />
+                          实时桌面
+                        </button>
+                        <button
+                          className={`tab ${sessionTab === 'stream' ? 'active' : ''}`}
+                          onClick={() => setSessionTab('stream')}
+                        >
+                          <Zap size={13} />
+                          144Hz 串流
+                        </button>
+                        <button
+                          className={`tab ${sessionTab === 'terminal' ? 'active' : ''}`}
+                          onClick={() => setSessionTab('terminal')}
+                        >
+                          <Terminal size={13} />
+                          远程终端
+                        </button>
+                        <button
+                          className={`tab ${sessionTab === 'files' ? 'active' : ''}`}
+                          onClick={() => {
+                            setSessionTab('files');
+                            void handleListFiles();
+                          }}
+                        >
+                          <FolderOpen size={13} />
+                          文件管理
+                        </button>
+                      </div>
+                      <button
+                        className="btn danger"
+                        onClick={() => void handleDisconnect(activeSession.sessionId)}
+                      >
+                        <Power size={13} />
+                        断开
+                      </button>
+                    </div>
+                  </div>
+
+                  {sessionTab === 'desktop' && (
+                    <RemoteDesktopCanvas
+                      api={gatewayApi}
+                      session={activeSession}
+                      privacyEnabled={privacyEnabled}
+                      onTogglePrivacy={() => void handleTogglePrivacy()}
+                      onOpenHighRefresh={() => setSessionTab('stream')}
+                      onNotice={showNotice}
+                    />
+                  )}
+
+                  {sessionTab === 'stream' && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                      <div className="preset-grid">
+                        {STREAM_PRESETS.map((preset) => (
+                          <div
+                            key={preset.id}
+                            className={`preset-card ${selectedPreset === preset.id ? 'selected' : ''}`}
+                            onClick={() => setSelectedPreset(preset.id)}
+                          >
+                            <div className="preset-title">{preset.title}</div>
+                            <div className="preset-desc">{preset.desc}</div>
+                          </div>
+                        ))}
+                      </div>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        <button className="btn primary" onClick={() => void handleLaunchStream()}>
+                          <MonitorPlay size={15} />
+                          拉起 Moonlight / 生成 Artemis 串流方案
+                        </button>
+                        <button className="btn" onClick={() => void handleInspectStreamStatus()}>
+                          <RefreshCw size={14} />
+                          远端串流体检
+                        </button>
+                        <button className="btn" onClick={() => void handleTogglePrivacy()}>
+                          {privacyEnabled ? '恢复远端显示器' : '开启隐私黑屏'}
+                        </button>
+                      </div>
+                      {streamReport && (
+                        <div className="status-grid">
+                          <div className="status-item">
+                            <span className="muted">Apollo 宿主</span>
+                            <strong className="mono">
+                              {streamReport.stream.apolloRunning
+                                ? '运行中'
+                                : streamReport.stream.apolloInstalled
+                                  ? '已安装未启动'
+                                  : '未安装'}
+                            </strong>
+                          </div>
+                          <div className="status-item">
+                            <span className="muted">虚拟屏 / 防火墙</span>
+                            <strong className="mono">
+                              {streamReport.stream.virtualDisplayAvailable ? '虚拟屏就绪' : '待装'} ·{' '}
+                              {streamReport.firewallReady ? '防火墙已放行' : '未确认'}
+                            </strong>
+                          </div>
+                          <div className="status-item">
+                            <span className="muted">可用直连端点</span>
+                            <strong className="mono">{streamReport.endpoints.length} 条</strong>
+                          </div>
+                        </div>
+                      )}
+                      {streamInfo && <pre className="code-block mono">{streamInfo}</pre>}
+                    </div>
+                  )}
+
+                  {sessionTab === 'terminal' && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <form className="terminal-bar" onSubmit={handleExec}>
+                        <select
+                          className="select mono"
+                          value={shellKind}
+                          onChange={(e) => setShellKind(e.target.value as 'pwsh' | 'powershell' | 'cmd')}
+                        >
+                          <option value="pwsh">pwsh</option>
+                          <option value="powershell">powershell</option>
+                          <option value="cmd">cmd</option>
+                        </select>
+                        <input
+                          className="input mono"
+                          value={cmdInput}
+                          onChange={(e) => setCmdInput(e.target.value)}
+                          placeholder="输入远端命令..."
+                        />
+                        <button className="btn primary" type="submit" disabled={runningCmd}>
+                          {runningCmd ? '执行中...' : '执行'}
+                        </button>
+                      </form>
+                      <pre className="terminal-output mono">
+                        {terminalLog || '输入 PowerShell / CMD 命令后在此实时回显（默认启用安全护栏）。'}
+                      </pre>
+                    </div>
+                  )}
+
+                  {sessionTab === 'files' && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <div className="inline-form">
+                        <input
+                          className="input mono"
+                          value={remoteDir}
+                          onChange={(e) => setRemoteDir(e.target.value)}
+                        />
+                        <button className="btn primary" onClick={() => void handleListFiles()} disabled={loadingFiles}>
+                          {loadingFiles ? '读取中...' : '打开目录'}
+                        </button>
+                      </div>
+                      <div className="file-list">
+                        {remoteEntries.map((entry) => (
+                          <div
+                            key={entry.path}
+                            className="file-row mono"
+                            style={{ cursor: entry.isDir ? 'pointer' : 'default' }}
+                            onClick={() => entry.isDir && void handleListFiles(entry.path)}
+                          >
+                            <span>{entry.isDir ? `📁 ${entry.name}` : `📄 ${entry.name}`}</span>
+                            <span className="muted">
+                              {entry.isDir ? 'DIR' : `${Math.max(1, Math.round(entry.size / 1024))} KB`}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {/* Pinned Trusted Hosts + Owned Devices Matrix */}
               <div className="console-split">
+                {/* Left: Persistent Trusted Hosts ("固定设备，免发码一键直连") */}
                 <section className="panel">
                   <div className="panel-head">
                     <div className="panel-title">
-                      <Cpu size={15} color="#4ea1ff" />
-                      设备矩阵（在线 & 可 WOL 离线主机）
+                      <Pin size={15} color="#34e8c6" />
+                      固定长期设备（免发码一键远控）
                     </div>
-                    <span className="muted mono">{devices.length} 台</span>
+                    <span className="muted mono">{savedHosts.length} 台</span>
                   </div>
                   <div className="device-list">
-                    {devices.length === 0 && (
-                      <div className="muted" style={{ padding: '20px 6px' }}>
-                        暂无已注册设备。可在本机运行{' '}
-                        <span className="mono">pnpm --filter @nexdesk/agent dev -- --mode owned</span> 测试直连。
+                    {savedHosts.length === 0 && (
+                      <div className="muted" style={{ padding: '18px 6px', lineHeight: 1.6 }}>
+                        暂无固定设备。让对方在授权弹窗勾选<strong>「将此次连接固定为长期信任」</strong>
+                        ，或在连接后点击对方界面上的<strong>「固定为长期有效」</strong>，该电脑就会自动出现在这里，之后随时免发码一键远控。
                       </div>
                     )}
-                    {devices.map((dev) => {
-                      const ipv6 = dev.endpoints.find((e) => e.kind === 'ipv6');
-                      const existingSession = activeSessions.find((s) => s.device.deviceId === dev.deviceId);
-                      const hasMac = Boolean(dev.macAddresses && dev.macAddresses.length > 0);
+                    {savedHosts.map((host) => {
+                      const existing = activeSessions.find((s) => s.device.deviceId === host.deviceId);
                       return (
-                        <div
-                          key={dev.deviceId}
-                          className={`device-card ${existingSession ? 'connected' : ''}`}
-                        >
+                        <div key={host.deviceId} className={`device-card ${existing ? 'connected' : ''}`}>
                           <div className="device-card-top">
                             <div>
-                              <div className="device-name">{dev.name}</div>
+                              <div className="device-name">{host.name}</div>
                               <div className="device-meta mono">
-                                {dev.hostname} · {dev.platform}/{dev.arch} · {dev.mode}
+                                {host.hostname} · 固定于 {new Date(host.pinnedAt).toLocaleDateString()}
                               </div>
                             </div>
-                            <span className={`pill ${dev.online ? 'cyan' : ''}`}>
-                              {dev.online ? 'ONLINE' : 'OFFLINE'}
+                            <span className={`pill ${host.online ? 'cyan' : ''}`}>
+                              {host.online ? 'ONLINE' : 'OFFLINE'}
                             </span>
                           </div>
                           <div className="badge-row">
-                            {ipv6 && <span className="pill cyan mono">IPv6 直连就绪</span>}
-                            {dev.stream.apolloRunning ? (
-                              <span className="pill blue">Apollo 4K/144Hz</span>
-                            ) : (
-                              <span className="pill">控路 Agent</span>
+                            <span className="pill cyan">长期免发码</span>
+                            {host.device?.endpoints.some((e) => e.kind === 'ipv6') && (
+                              <span className="pill blue mono">IPv6 直连</span>
                             )}
-                            {dev.stream.virtualDisplayAvailable && <span className="pill amber">虚拟屏</span>}
-                            {dev.stream.easyTierRunning && <span className="pill blue">EasyTier</span>}
-                            {existingSession && (
-                              <span className={`pill ${formatTransportBadge(existingSession).tone} mono`}>
-                                <Wifi size={11} />
-                                {formatTransportBadge(existingSession).label}
-                              </span>
+                            {host.device?.endpoints.some((e) => e.kind === 'easytier') && (
+                              <span className="pill blue mono">异地组网</span>
                             )}
                           </div>
                           <div style={{ display: 'flex', gap: 8 }}>
-                            {existingSession ? (
+                            {existing ? (
                               <>
                                 <button
                                   className="btn primary"
                                   style={{ flex: 1 }}
-                                  onClick={() => setSelectedSessionId(existingSession.sessionId)}
+                                  onClick={() => {
+                                    setSelectedSessionId(existing.sessionId);
+                                    setSessionTab('desktop');
+                                  }}
                                 >
-                                  进入工作台
+                                  切到实时画面
                                 </button>
                                 <button
                                   className="btn danger"
-                                  onClick={() => void handleDisconnect(existingSession.sessionId)}
+                                  onClick={() => void handleDisconnect(existing.sessionId)}
                                 >
                                   <Power size={14} />
-                                  断开
                                 </button>
                               </>
-                            ) : !dev.online && dev.mode === 'owned' && hasMac ? (
+                            ) : host.online ? (
                               <button
-                                className="btn amber"
+                                className="btn primary"
                                 style={{ flex: 1 }}
-                                onClick={() => void handleWakeOfflineDevice(dev)}
+                                disabled={connecting}
+                                onClick={() => void handleConnectTrusted(host)}
                               >
-                                <Power size={14} />
-                                WOL 一键远程开机 ({dev.macAddresses?.[0]})
+                                <MonitorPlay size={14} />
+                                一键免码远控
                               </button>
-                            ) : (
+                            ) : host.device?.macAddresses?.length ? (
                               <button
                                 className="btn"
                                 style={{ flex: 1 }}
-                                disabled={!dev.online || connecting || dev.mode !== 'owned'}
-                                onClick={() => void handleConnectOwned(dev.deviceId)}
+                                onClick={() => void handleWakeOfflineDevice(host.device!)}
                               >
-                                {dev.mode === 'owned' ? '连接此自有设备' : '临时协助设备（请用协助码接入）'}
+                                <Power size={14} />
+                                WOL 远程开机
+                              </button>
+                            ) : (
+                              <button className="btn" style={{ flex: 1 }} disabled>
+                                对方当前离线
                               </button>
                             )}
+                            <button
+                              className="btn"
+                              title="从本机列表移除"
+                              onClick={() => void handleRemoveSavedHost(host)}
+                            >
+                              <Trash2 size={14} />
+                            </button>
                           </div>
                         </div>
                       );
@@ -708,524 +1208,146 @@ export function App() {
                   </div>
                 </section>
 
-                <section className="panel">
-                  <div className="panel-head">
-                    <div className="panel-title">
-                      <Terminal size={15} color="#34e8c6" />
-                      {activeSession ? `会话工作台 · ${activeSession.device.name}` : '会话工作台'}
-                    </div>
-                    {activeSession && (
-                      <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                        <span className={`pill ${formatTransportBadge(activeSession).tone} mono`}>
-                          <Wifi size={11} />
-                          {formatTransportBadge(activeSession).label}
-                        </span>
-                        <span className="pill mono">{activeSession.sessionId.slice(0, 8)}</span>
-                        <button
-                          className="btn danger"
-                          onClick={() => void handleDisconnect(activeSession.sessionId)}
-                        >
-                          <Power size={13} />
-                          断开会话
-                        </button>
+                {/* Right: Owned Devices + Incoming Trust Revocation Management */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                  <section className="panel">
+                    <div className="panel-head">
+                      <div className="panel-title">
+                        <Cpu size={15} color="#4ea1ff" />
+                        自有设备矩阵
                       </div>
-                    )}
-                  </div>
-
-                  {!activeSession ? (
-                    <div className="muted" style={{ padding: '44px 12px', textAlign: 'center' }}>
-                      从左侧连接一台自有设备，或在上方输入对方 9 位临时协助码建立会话。建立后将自动尝试升级至 IPv6 点对点直连控路，并支持一键拉起 4K/144Hz/4:4:4 虚拟屏画面、远端终端与 AI 自动化接管。
+                      <span className="muted mono">{ownedOnlyDevices.length} 台</span>
                     </div>
-                  ) : (
-                    <>
-                      <div className="badge-row" style={{ marginBottom: 14 }}>
-                        {activeSession.grantedScopes.map((s) => (
-                          <span key={s} className="pill blue mono">
-                            {s}
-                          </span>
-                        ))}
-                      </div>
-
-                      <div className="workspace-tabs">
-                        <button
-                          className={`tab-btn ${sessionTab === 'stream' ? 'active' : ''}`}
-                          onClick={() => setSessionTab('stream')}
-                        >
-                          <MonitorPlay size={14} />
-                          高刷串流 & 虚拟屏
-                        </button>
-                        <button
-                          className={`tab-btn ${sessionTab === 'terminal' ? 'active' : ''}`}
-                          onClick={() => setSessionTab('terminal')}
-                        >
-                          <Terminal size={14} />
-                          远程命令行
-                        </button>
-                        <button
-                          className={`tab-btn ${sessionTab === 'screen' ? 'active' : ''}`}
-                          onClick={() => setSessionTab('screen')}
-                        >
-                          <Camera size={14} />
-                          低开销截屏
-                        </button>
-                        <button
-                          className={`tab-btn ${sessionTab === 'files' ? 'active' : ''}`}
-                          onClick={() => {
-                            setSessionTab('files');
-                            if (remoteEntries.length === 0) void handleListFiles();
-                          }}
-                        >
-                          <FolderOpen size={14} />
-                          文件浏览
-                        </button>
-                      </div>
-
-                      {sessionTab === 'stream' && (
-                        <div>
-                          <div className="preset-grid">
-                            {STREAM_PRESETS.map((p) => (
-                              <button
-                                key={p.id}
-                                className={`preset-card ${selectedPreset === p.id ? 'selected' : ''}`}
-                                onClick={() => setSelectedPreset(p.id)}
-                              >
-                                <div style={{ fontSize: 13, fontWeight: 600 }}>{p.title}</div>
-                                <div className="muted" style={{ marginTop: 6 }}>
-                                  {p.desc}
-                                </div>
-                              </button>
-                            ))}
-                          </div>
-                          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                            <button className="btn primary" onClick={() => void handleLaunchStream()}>
-                              <MonitorPlay size={15} />
-                              优选 IPv6 直连并拉起高刷画面
-                            </button>
-                            <button className="btn" onClick={() => void handleInspectStreamStatus()}>
-                              <Activity size={14} />
-                              远端串流体检
-                            </button>
-                            <button
-                              className={`btn ${privacyEnabled ? 'amber' : ''}`}
-                              onClick={() => void handleTogglePrivacy()}
-                            >
-                              <EyeOff size={14} />
-                              {privacyEnabled ? '关闭隐私黑屏' : '开启隐私黑屏'}
-                            </button>
-                          </div>
-
-                          {streamReport && (
-                            <div className="status-grid">
-                              <div className="status-tile">
-                                <div className="code-label">串流底座与虚拟屏</div>
-                                <div className="badge-row" style={{ marginTop: 8 }}>
-                                  <span className={`pill ${streamReport.stream.apolloRunning ? 'cyan' : 'amber'}`}>
-                                    Apollo: {streamReport.stream.apolloRunning ? '运行中' : streamReport.stream.apolloInstalled ? '已装未启' : '未装'}
-                                  </span>
-                                  <span className={`pill ${streamReport.stream.virtualDisplayAvailable ? 'cyan' : 'amber'}`}>
-                                    虚拟屏: {streamReport.stream.virtualDisplayAvailable ? '就绪' : '待装'}
-                                  </span>
-                                  <span className={`pill ${streamReport.firewallReady ? 'cyan' : 'amber'}`}>
-                                    防火墙: {streamReport.firewallReady ? '已放行' : '待配置'}
-                                  </span>
-                                </div>
-                              </div>
-                              <div className="status-tile">
-                                <div className="code-label">建议操作</div>
-                                <ul style={{ margin: '8px 0 0 16px', padding: 0, fontSize: 12, color: '#cfe4ff' }}>
-                                  {streamReport.recommendations.length > 0 ? (
-                                    streamReport.recommendations.map((r, i) => <li key={i}>{r}</li>)
-                                  ) : (
-                                    <li>串流与直连环境全部就绪，可直接开 4K/144Hz！</li>
-                                  )}
-                                </ul>
-                              </div>
-                            </div>
-                          )}
-
-                          {streamInfo && (
-                            <pre className="code-block mono" style={{ marginTop: 14 }}>
-                              {streamInfo}
-                            </pre>
-                          )}
+                    <div className="device-list">
+                      {ownedOnlyDevices.length === 0 && (
+                        <div className="muted" style={{ padding: '14px 6px' }}>
+                          暂无其他自有在线设备。所有使用同一 Owner Token 上线的自有电脑会自动出现在这里。
                         </div>
                       )}
-
-                      {sessionTab === 'terminal' && (
-                        <div>
-                          <div className="terminal-box mono">
-                            {terminalLog || '已接入远端受控 Shell（经 NexDesk 安全护栏与审计记录）。在下方输入命令回车执行。'}
-                          </div>
-                          <form className="cmd-row" onSubmit={handleExec}>
-                            <select
-                              className="input mono"
-                              value={shellKind}
-                              onChange={(e) => setShellKind(e.target.value as 'pwsh' | 'powershell' | 'cmd')}
-                            >
-                              <option value="pwsh">pwsh</option>
-                              <option value="powershell">powershell</option>
-                              <option value="cmd">cmd</option>
-                            </select>
-                            <input
-                              className="input mono"
-                              value={cmdInput}
-                              onChange={(e) => setCmdInput(e.target.value)}
-                              placeholder="输入 PowerShell 或 CMD 命令..."
-                            />
-                            <button className="btn primary" type="submit" disabled={runningCmd}>
-                              {runningCmd ? '执行中...' : '执行'}
-                            </button>
-                          </form>
-                        </div>
-                      )}
-
-                      {sessionTab === 'screen' && (
-                        <div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 12 }}>
-                            <button className="btn primary" onClick={() => void handleCaptureScreen()} disabled={capturing}>
-                              <Camera size={14} />
-                              {capturing ? '抓取中...' : '抓取远端实时画面'}
-                            </button>
-                            <span className="muted mono">{screenMeta}</span>
-                          </div>
-                          <div className="screen-frame">
-                            {screenShotSrc ? (
-                              <img src={screenShotSrc} alt="Remote screen capture" />
-                            ) : (
-                              <span className="muted">点击上方按钮通过 NexDesk.WinBridge 抓取高清屏幕快照</span>
-                            )}
-                          </div>
-                        </div>
-                      )}
-
-                      {sessionTab === 'files' && (
-                        <div>
-                          <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
-                            <input
-                              className="input mono"
-                              value={remoteDir}
-                              onChange={(e) => setRemoteDir(e.target.value)}
-                            />
-                            <button className="btn primary" onClick={() => void handleListFiles()} disabled={loadingFiles}>
-                              {loadingFiles ? '读取中...' : '打开目录'}
-                            </button>
-                          </div>
-                          <table className="audit-table mono">
-                            <thead>
-                              <tr>
-                                <th>名称</th>
-                                <th>类型</th>
-                                <th>大小</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {remoteEntries.map((entry) => (
-                                <tr
-                                  key={entry.path}
-                                  style={{ cursor: entry.isDir ? 'pointer' : 'default' }}
-                                  onClick={() => entry.isDir && void handleListFiles(entry.path)}
-                                >
-                                  <td style={{ color: entry.isDir ? '#4ea1ff' : '#edf3fb' }}>{entry.name}</td>
-                                  <td>{entry.isDir ? 'DIR' : 'FILE'}</td>
-                                  <td>{entry.isDir ? '-' : `${(entry.size / 1024).toFixed(1)} KB`}</td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      )}
-                    </>
-                  )}
-                </section>
-              </div>
-            </>
-          )}
-
-          {view === 'mesh' && (
-            <>
-              <section className="panel mesh-hero-panel">
-                <div className="mesh-hero-top">
-                  <div>
-                    <div className="mesh-hero-kicker">
-                      <span className={`pill ${meshStatus?.running ? 'cyan' : ''}`}>
-                        {meshStatus?.running ? '虚拟局域网在线' : '待命 · 未加入房间'}
-                      </span>
-                      {meshStatus?.roomTitle && (
-                        <span className="pill blue">房间：{meshStatus.roomTitle}</span>
-                      )}
-                      {meshStatus?.natType && (
-                        <span className="pill mono">NAT: {meshStatus.natType}</span>
-                      )}
-                    </div>
-                    <h2 className="mesh-hero-title">
-                      {meshStatus?.running
-                        ? `本机虚拟 IP：${meshStatus.virtualIpv4 || '分配中...'}`
-                        : 'NexDesk 联机 — 专为异地游戏打造的低延迟虚拟局域网'}
-                    </h2>
-                    <p className="muted" style={{ margin: '6px 0 0', lineHeight: 1.6 }}>
-                      {meshStatus?.running
-                        ? `虚拟网卡 ${meshStatus.deviceName ?? 'NexDeskMesh'} 已就绪；NexDesk 串流与局域网游戏（Minecraft / 泰拉瑞亚 / 饥荒 / 魔兽 / 帕鲁）均可直接通过虚拟 IP 互通。`
-                        : '底层集成 EasyTier + WinDivert 局域网广播转发 + KCP 抗丢包 + 自动网卡跃点/防火墙放行；支持一键生成 NXM1- 邀请码，好友粘贴即可直连开黑。'}
-                    </p>
-                  </div>
-                  <div className="mesh-hero-actions">
-                    <button
-                      className="btn primary"
-                      disabled={launchingMesh}
-                      onClick={() => void handleLaunchMeshUi()}
-                    >
-                      <ExternalLink size={15} />
-                      {launchingMesh ? '正在拉起桌面端...' : '打开桌面联机客户端 (NexDesk.Mesh)'}
-                    </button>
-                    {meshStatus?.running && meshStatus.virtualIpv4 && (
-                      <button
-                        className="btn"
-                        onClick={() => copyText('mesh-ip', meshStatus.virtualIpv4!)}
-                      >
-                        {copiedKey === 'mesh-ip' ? <Check size={14} /> : <Copy size={14} />}
-                        {copiedKey === 'mesh-ip' ? '已复制虚拟 IP' : `复制 ${meshStatus.virtualIpv4}`}
-                      </button>
-                    )}
-                    <button className="btn" onClick={() => void refreshAll()}>
-                      <RefreshCw size={14} />
-                      刷新状态
-                    </button>
-                  </div>
-                </div>
-
-                <div className="mesh-stat-grid">
-                  <div className="mesh-stat-card">
-                    <div className="mesh-stat-label">桌面客户端 (NexDesk.Mesh)</div>
-                    <div className="mesh-stat-value mono">
-                      {meshStatus?.executablePath ? '已构建就绪' : '待构建 (pnpm build:mesh)'}
-                    </div>
-                  </div>
-                  <div className="mesh-stat-card">
-                    <div className="mesh-stat-label">EasyTier 核心引擎</div>
-                    <div className="mesh-stat-value mono">
-                      {meshStatus?.easyTierPath ? '已就绪' : '客户端首次启动自动下载'}
-                    </div>
-                  </div>
-                  <div className="mesh-stat-card">
-                    <div className="mesh-stat-label">当前房间成员</div>
-                    <div className="mesh-stat-value mono">
-                      {meshStatus?.running
-                        ? `${meshStatus.peers.length} 人（${meshStatus.peers.filter((p) => !p.isLocal && p.isP2P).length} 直连）`
-                        : '未连接'}
-                    </div>
-                  </div>
-                </div>
-              </section>
-
-              {meshStatus?.running ? (
-                <section className="panel">
-                  <div className="panel-head">
-                    <div className="panel-title">
-                      <Network size={16} color="#34e8c6" />
-                      房间成员实时路由与延迟
-                    </div>
-                    <span className="muted mono">
-                      网络 {meshStatus.networkName} · RPC {meshStatus.rpcPortal}
-                    </span>
-                  </div>
-                  <table className="audit-table">
-                    <thead>
-                      <tr>
-                        <th>玩家 / 设备</th>
-                        <th>虚拟局域网 IP</th>
-                        <th>连接方式</th>
-                        <th>延迟</th>
-                        <th>丢包</th>
-                        <th>协议</th>
-                        <th>流量</th>
-                      </tr>
-                    </thead>
-                    <tbody className="mono">
-                      {meshStatus.peers.map((peer) => {
-                        const latClass =
-                          peer.latencyMs == null
-                            ? ''
-                            : peer.latencyMs < 40
-                              ? 'cyan'
-                              : peer.latencyMs < 90
-                                ? 'amber'
-                                : 'danger';
+                      {ownedOnlyDevices.map((dev) => {
+                        const existing = activeSessions.find((s) => s.device.deviceId === dev.deviceId);
+                        const hasMac = Boolean(dev.macAddresses && dev.macAddresses.length > 0);
                         return (
-                          <tr key={peer.id || `${peer.hostname}-${peer.ipv4}`}>
-                            <td>
-                              <strong>{peer.hostname}</strong>{' '}
-                              {peer.isLocal && <span className="pill blue">本机</span>}
-                            </td>
-                            <td>
-                              {peer.ipv4 ? (
+                          <div key={dev.deviceId} className={`device-card ${existing ? 'connected' : ''}`}>
+                            <div className="device-card-top">
+                              <div>
+                                <div className="device-name">{dev.name}</div>
+                                <div className="device-meta mono">
+                                  {dev.hostname} · {dev.platform}/{dev.arch}
+                                </div>
+                              </div>
+                              <span className={`pill ${dev.online ? 'cyan' : ''}`}>
+                                {dev.online ? 'ONLINE' : 'OFFLINE'}
+                              </span>
+                            </div>
+                            <div className="badge-row">
+                              {dev.endpoints.some((e) => e.kind === 'ipv6') && (
+                                <span className="pill cyan mono">IPv6</span>
+                              )}
+                              {dev.endpoints.some((e) => e.kind === 'easytier') && (
+                                <span className="pill blue mono">Mesh</span>
+                              )}
+                              {dev.stream.apolloRunning && <span className="pill blue">Apollo 144Hz</span>}
+                            </div>
+                            <div style={{ display: 'flex', gap: 8 }}>
+                              {existing ? (
+                                <>
+                                  <button
+                                    className="btn primary"
+                                    style={{ flex: 1 }}
+                                    onClick={() => setSelectedSessionId(existing.sessionId)}
+                                  >
+                                    进入实时画面
+                                  </button>
+                                  <button
+                                    className="btn danger"
+                                    onClick={() => void handleDisconnect(existing.sessionId)}
+                                  >
+                                    <Power size={14} />
+                                  </button>
+                                </>
+                              ) : dev.online ? (
                                 <button
-                                  className="pill clickable mono"
-                                  onClick={() => copyText(`peer-${peer.id}`, peer.ipv4)}
-                                  title="点击复制该成员虚拟 IP"
+                                  className="btn primary"
+                                  style={{ flex: 1 }}
+                                  disabled={connecting}
+                                  onClick={() => void handleConnectOwned(dev.deviceId)}
                                 >
-                                  {peer.ipv4}
-                                  {copiedKey === `peer-${peer.id}` ? <Check size={11} /> : <Copy size={11} />}
+                                  一键远控
                                 </button>
                               ) : (
-                                <span className="muted">分配中...</span>
+                                <button
+                                  className="btn"
+                                  style={{ flex: 1 }}
+                                  disabled={!hasMac}
+                                  onClick={() => void handleWakeOfflineDevice(dev)}
+                                >
+                                  <Power size={14} />
+                                  {hasMac ? 'WOL 远程开机' : '设备离线'}
+                                </button>
                               )}
-                            </td>
-                            <td>
-                              <span className={`pill ${peer.isLocal ? 'blue' : peer.isP2P ? 'cyan' : 'amber'}`}>
-                                {peer.isLocal ? '本机' : peer.isP2P ? 'P2P 直连' : peer.cost || '中继'}
-                              </span>
-                            </td>
-                            <td>
-                              <span className={`pill ${latClass}`}>
-                                {peer.latencyMs == null ? (peer.isLocal ? '—' : '-') : `${peer.latencyMs.toFixed(1)} ms`}
-                              </span>
-                            </td>
-                            <td>{peer.lossRate}</td>
-                            <td>{peer.tunnel.toUpperCase()}</td>
-                            <td className="muted">
-                              {peer.rxBytes === '-' ? '-' : `↓ ${peer.rxBytes} / ↑ ${peer.txBytes}`}
-                            </td>
-                          </tr>
+                            </div>
+                          </div>
                         );
                       })}
-                    </tbody>
-                  </table>
-                </section>
-              ) : (
-                <section className="panel">
-                  <div className="panel-head">
-                    <div className="panel-title">
-                      <Gamepad2 size={16} color="#4ea1ff" />
-                      3 步开始异地局域网游戏开黑
                     </div>
-                  </div>
-                  <div className="mesh-steps-grid">
-                    <div className="mesh-step-card">
-                      <div className="mesh-step-num mono">01</div>
-                      <div className="mesh-step-title">启动 NexDesk 联机桌面端</div>
-                      <p className="muted">
-                        点击上方「打开桌面联机客户端」（需管理员权限创建 WinTun 虚拟网卡与 WinDivert 局域网广播转发）。
-                      </p>
-                    </div>
-                    <div className="mesh-step-card">
-                      <div className="mesh-step-num mono">02</div>
-                      <div className="mesh-step-title">开房并把 NXM1 邀请码发好友</div>
-                      <p className="muted">
-                        房主一键创建房间并复制邀请文字，好友打开便携联机包粘贴整段即可自动加入并尝试 P2P 直连。
-                      </p>
-                    </div>
-                    <div className="mesh-step-card">
-                      <div className="mesh-step-num mono">03</div>
-                      <div className="mesh-step-title">游戏内搜房或直连虚拟 IP</div>
-                      <p className="muted">
-                        客户端会自动拉高虚拟网卡优先级并放行防火墙，局域网广播自动透传；也可直接输入房主 10.144.x.x 地址连接。
-                      </p>
-                    </div>
-                  </div>
-                  <pre className="code-block mono" style={{ marginTop: 14 }}>
-{`# 本机直接启动图形桌面端
-powershell -ExecutionPolicy Bypass -File scripts/start-mesh.ps1
+                  </section>
 
-# 打包发给好友解压即用的独立游戏联机包（含 EasyTier 引擎 + WinTun + WinDivert）
-powershell -ExecutionPolicy Bypass -File scripts/package-mesh.ps1 -SelfContained
-
-# 命令行查询当前虚拟局域网与成员延迟
-pnpm --filter @nexdesk/cli-mcp cli -- mesh status`}
-                  </pre>
-                </section>
-              )}
+                  {/* Host-side Trusted Controllers Revocation List */}
+                  <section className="panel">
+                    <div className="panel-head">
+                      <div className="panel-title">
+                        <UserCheck size={15} color="#f5b947" />
+                        已获本机长期信任的主控端
+                      </div>
+                      <span className="muted mono">{localAgent?.trustedControllers?.length ?? 0} 台</span>
+                    </div>
+                    {(!localAgent?.trustedControllers || localAgent.trustedControllers.length === 0) ? (
+                      <div className="muted" style={{ fontSize: 12.5 }}>
+                        当前没有任何外部电脑拥有本机免发码权限。你在授权弹窗勾选「长期信任」后，对应主控端会显示在这里，随时可一键撤销。
+                      </div>
+                    ) : (
+                      <div className="device-list">
+                        {localAgent.trustedControllers.map((tc) => (
+                          <div key={tc.trustId} className="device-card">
+                            <div className="device-card-top">
+                              <div>
+                                <div className="device-name">{tc.controllerLabel}</div>
+                                <div className="device-meta mono">
+                                  授权于 {new Date(tc.grantedAt).toLocaleString()}
+                                </div>
+                              </div>
+                              <button
+                                className="btn danger"
+                                style={{ padding: '6px 10px', fontSize: 12 }}
+                                onClick={() => void handleRevokeTrusted(tc.trustId, tc.controllerLabel)}
+                              >
+                                撤销信任
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                </div>
+              </div>
             </>
           )}
 
-          {view === 'assist-host' && (
-            <section className="panel">
-              <div className="panel-head">
-                <div className="panel-title">
-                  <ShieldAlert size={16} color="#f5b947" />
-                  本机被控端 / 临时协助凭据
-                </div>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  {localAgent?.mode === 'assist' && (
-                    <button className="btn" onClick={() => void localAgentApi.refreshAssist().then(refreshAll)}>
-                      <RefreshCw size={13} />
-                      刷新一次性协助码
-                    </button>
-                  )}
-                  {localAgent?.activeController && (
-                    <button className="btn danger" onClick={() => void localAgentApi.revoke().then(refreshAll)}>
-                      <Power size={13} />
-                      立即急停断开
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {!localAgent ? (
-                <div className="muted">
-                  本机 Agent 尚未运行。如需把本机作为协助被控端分享给主控/AI，请运行：
-                  <pre className="code-block mono" style={{ marginTop: 10 }}>
-                    pnpm --filter @nexdesk/agent dev -- --mode assist
-                  </pre>
-                </div>
-              ) : (
-                <>
-                  <div className="badge-row">
-                    <span className="pill cyan mono">MODE: {localAgent.mode.toUpperCase()}</span>
-                    <span className="pill mono">ID: {localAgent.deviceId}</span>
-                    {localAgent.directPort && (
-                      <span className="pill blue mono">直连端口 :{localAgent.directPort}</span>
-                    )}
-                    {localAgent.endpoints.some((e) => e.kind === 'ipv6') && (
-                      <span className="pill cyan">公网 IPv6 已探测</span>
-                    )}
-                  </div>
-
-                  {localAgent.assistCode && (
-                    <div className="assist-code-hero">
-                      <div className="code-vault">
-                        <div className="code-label">9 位临时协助码（发给对方即可）</div>
-                        <div className="code-value mono">{localAgent.assistCode}</div>
-                      </div>
-                      <div className="code-vault">
-                        <div className="code-label">6 位动态 PIN</div>
-                        <div className="code-value pin mono">{localAgent.pin ?? '------'}</div>
-                      </div>
-                    </div>
-                  )}
-
-                  {localAgent.assistCode && localAgent.pin && (
-                    <button
-                      className="btn primary"
-                      onClick={() =>
-                        copyText(
-                          'assist-share',
-                          `NexDesk 临时协助码：${localAgent.assistCode}  PIN：${localAgent.pin}`,
-                        )
-                      }
-                    >
-                      {copiedKey === 'assist-share' ? <Check size={14} /> : <Copy size={14} />}
-                      {copiedKey === 'assist-share' ? '已复制分享信息' : '一键复制协助码和 PIN 发给协助方'}
-                    </button>
-                  )}
-
-                  <div style={{ marginTop: 18 }}>
-                    <div className="panel-title" style={{ marginBottom: 8 }}>
-                      当前接入状态
-                    </div>
-                    {localAgent.activeController ? (
-                      <div className="banner-info">
-                        正在被 <strong>{localAgent.activeController.label}</strong> 协助 · 授权范围：
-                        <span className="mono"> {localAgent.activeController.scopes.join(', ')}</span>
-                      </div>
-                    ) : (
-                      <div className="muted">当前无外部主控接入，处于安全待命状态。</div>
-                    )}
-                  </div>
-                </>
-              )}
-            </section>
+          {/* ══════════════════ VIEW 2: EMBEDDED GAME MESH ══════════════════ */}
+          {view === 'mesh' && (
+            <MeshWorkspace
+              api={gatewayApi}
+              status={meshStatus}
+              copiedKey={copiedKey}
+              onCopy={copyText}
+              onRefresh={refreshAll}
+              onNotice={showNotice}
+            />
           )}
 
+          {/* ══════════════════ VIEW 3: AI / MCP ══════════════════ */}
           {view === 'ai-mcp' && (
             <section className="panel">
               <div className="panel-head">
@@ -1234,50 +1356,48 @@ pnpm --filter @nexdesk/cli-mcp cli -- mesh status`}
                   让本机 AI 直接操控另一台电脑（25 个 MCP 工具 + CLI）
                 </div>
                 {mcpConfigJson && (
-                  <button className="btn primary" onClick={() => copyText('mcp', mcpConfigJson)}>
+                  <button className="btn primary" onClick={() => copyText('mcp', mcpConfigJson, '已复制 MCP 配置 JSON')}>
                     {copiedKey === 'mcp' ? <Check size={14} /> : <Copy size={14} />}
                     {copiedKey === 'mcp' ? '已复制 MCP 配置' : '复制 MCP 配置 JSON'}
                   </button>
                 )}
               </div>
               <p className="muted" style={{ marginTop: 0, lineHeight: 1.65 }}>
-                将下方配置加入你的 T3 Code / Antigravity / Claude Code / Codex 的 MCP 设置后，你只需告诉 AI：
-                「用 nexdesk 连上协助码 482-910-374（PIN 123456），看一眼对方屏幕并用命令行帮他修好网络/装好环境」，AI
-                就会在对方点击屏幕弹窗同意后自动接管执行（并自动尝试升级至 IPv6 点对点直连），全程受高危命令护栏保护。
+                将下方配置加入你的 T3 Code / Antigravity / Claude Code / Codex 的 MCP 设置后，AI 即可通过临时识别码或长期固定信任连接操控远端电脑，并查询本机异地游戏联机状态。
               </p>
               <pre className="code-block mono">
-                {mcpConfigJson || '启动本机控制网关 (nexdesk gateway) 后自动生成精确到当前本机路径的 MCP 配置。'}
-              </pre>
-              <div className="panel-title" style={{ marginTop: 18, marginBottom: 8 }}>
-                命令行直控与体检速查
-              </div>
-              <pre className="code-block mono">
-{`# 一键体检本机 IPv6、信令服、Apollo/Moonlight/EasyTier 与 WinBridge
-pnpm --filter @nexdesk/cli-mcp cli -- doctor
-
-# 查看自有在线/离线设备、MAC 与 IPv6 状态
-pnpm --filter @nexdesk/cli-mcp cli -- devices
-
-# 用临时协助码执行远端 PowerShell 命令
-pnpm --filter @nexdesk/cli-mcp cli -- exec 482-910-374 "ipconfig /all" --pin 123456
-
-# 通过同网在线节点唤醒关机主机 (WOL)
-pnpm --filter @nexdesk/cli-mcp cli -- wol AA:BB:CC:DD:EE:FF --via <onlineDeviceId>
-
-# 准备 4K/120Hz/4:4:4 虚拟屏串流参数或开关隐私黑屏
-pnpm --filter @nexdesk/cli-mcp cli -- stream status <deviceId>
-pnpm --filter @nexdesk/cli-mcp cli -- stream privacy <deviceId> --on`}
+                {mcpConfigJson || '启动 NexDesk 后自动生成精确到当前本机路径的 MCP 配置。'}
               </pre>
             </section>
           )}
 
+          {/* ══════════════════ VIEW 4: MOBILE & PACKAGING ══════════════════ */}
           {view === 'mobile-deploy' && (
             <>
               <section className="panel">
                 <div className="panel-head">
                   <div className="panel-title">
-                    <Smartphone size={16} color="#34e8c6" />
-                    Android 主控端（Artemis 联动 + 手机浏览器直控）
+                    <Package size={16} color="#34e8c6" />
+                    一键打包发给好友（远控 + 异地联机合二为一绿色包）
+                  </div>
+                </div>
+                <pre className="code-block mono">
+{`# 1. 启动统一桌面客户端 NexDesk.exe（可加 -CreateDesktopShortcut 建桌面图标）
+powershell -ExecutionPolicy Bypass -File scripts/start-nexdesk.ps1 -CreateDesktopShortcut
+
+# 2. 打包零依赖统一绿色包发给好友（含 NexDesk.exe + EasyTier + WinBridge + Node 运行时）
+powershell -ExecutionPolicy Bypass -File scripts/package-nexdesk.ps1 -SelfContained -BundleNode
+
+# 3. 挂载自有域名信令中心（详见 deploy/DEPLOY.md，外网免局域网直接互控）
+powershell -ExecutionPolicy Bypass -File deploy/start-signaling-detached.ps1`}
+                </pre>
+              </section>
+
+              <section className="panel">
+                <div className="panel-head">
+                  <div className="panel-title">
+                    <Smartphone size={16} color="#4ea1ff" />
+                    Android 联动信息（Artemis + 手机浏览器直控）
                   </div>
                   <button
                     className="btn"
@@ -1289,40 +1409,17 @@ pnpm --filter @nexdesk/cli-mcp cli -- stream privacy <deviceId> --on`}
                     }
                   >
                     <RefreshCw size={13} />
-                    刷新移动接入信息
+                    刷新
                   </button>
                 </div>
-                <p className="muted" style={{ marginTop: 0, lineHeight: 1.65 }}>
-                  支持两种 Android 使用方式：① 在手机安装配套工程 <span className="mono">apps/android-companion</span> +{' '}
-                  <strong>Artemis</strong>（一键 IPv6 直连 120Hz 虚拟屏串流 + WOL + 发 AI 指令）；② 运行{' '}
-                  <span className="mono">nexdesk gateway --host :: --mobile-access --access-pin 8899</span>，手机浏览器直接打开本控制台。
-                </p>
                 <pre className="code-block mono">
                   {mobileInfo ? JSON.stringify(mobileInfo, null, 2) : '网关离线或尚未获取到移动端接入信息。'}
-                </pre>
-              </section>
-
-              <section className="panel">
-                <div className="panel-head">
-                  <div className="panel-title">
-                    <Package size={16} color="#4ea1ff" />
-                    发给别人用：绿色便携协助包 & 串流环境一键引导
-                  </div>
-                </div>
-                <pre className="code-block mono">
-{`# 1. 一键打包发给朋友的绿色免配置协助包 (附 SHA256SUMS.txt；加 -BundleNode 可实现目标机零 Node 依赖)
-powershell -ExecutionPolicy Bypass -File scripts/package-portable.ps1 -BundleNode
-
-# 2. 高刷串流环境体检（只读检查 GPU / IPv6 / Apollo / SudoVDA 虚拟屏 / Moonlight / EasyTier / 防火墙）
-powershell -ExecutionPolicy Bypass -File scripts/setup-streaming.ps1 -CheckOnly
-
-# 3. 挂载自有域名信令中心（详见 deploy/DEPLOY.md，支持 Lucky / Caddy / Docker / Windows WMI 常驻）
-powershell -ExecutionPolicy Bypass -File deploy/start-signaling-detached.ps1`}
                 </pre>
               </section>
             </>
           )}
 
+          {/* ══════════════════ VIEW 5: AUDIT TELEMETRY ══════════════════ */}
           {view === 'telemetry' && (
             <section className="panel">
               <div className="panel-head">
@@ -1371,7 +1468,7 @@ powershell -ExecutionPolicy Bypass -File deploy/start-signaling-detached.ps1`}
                   {auditEvents.length === 0 && (
                     <tr>
                       <td colSpan={6} className="muted" style={{ textAlign: 'center', padding: 24 }}>
-                        暂无审计记录。发起任意命令行、文件或截屏操控后将实时显示在这里。
+                        暂无审计记录。发起任意远控、文件或命令行操作后将实时显示在这里。
                       </td>
                     </tr>
                   )}

@@ -89,6 +89,36 @@ export interface ActiveControllerSummary {
   scopes: PermissionScope[];
 }
 
+export interface TrustedControllerSummary {
+  trustId: string;
+  controllerId: string;
+  controllerLabel: string;
+  scopes: PermissionScope[];
+  grantedAt: number;
+  lastUsedAt?: number;
+}
+
+export interface TrustGrantPayload {
+  trustId: string;
+  trustToken: string;
+  deviceId: string;
+  deviceName: string;
+  hostname: string;
+  scopes: PermissionScope[];
+  grantedAt: number;
+}
+
+export interface SavedHostRecord {
+  deviceId: string;
+  name: string;
+  hostname: string;
+  trustId: string;
+  trustToken: string;
+  scopes: PermissionScope[];
+  pinnedAt: number;
+  serverUrl?: string;
+}
+
 export interface DeviceInfo {
   deviceId: string;
   name: string;

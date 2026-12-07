@@ -11,11 +11,12 @@ namespace NexDesk.WinBridge.Ui
 {
     internal sealed class AssistDialogResult
     {
-        public AssistDialogResult(bool approved, string[] grantedScopes, string reason)
+        public AssistDialogResult(bool approved, string[] grantedScopes, string reason, bool trustController = false)
         {
             Approved = approved;
             GrantedScopes = grantedScopes;
             Reason = reason;
+            TrustController = trustController;
         }
 
         public bool Approved { get; }
@@ -23,6 +24,7 @@ namespace NexDesk.WinBridge.Ui
         public string[] GrantedScopes { get; }
 
         public string Reason { get; }
+        public bool TrustController { get; }
     }
 
     /// <summary>
@@ -32,12 +34,13 @@ namespace NexDesk.WinBridge.Ui
     internal sealed class AssistDialogForm : Form
     {
         private const int DesignWidth = 560;
-        private const int DesignHeight = 600;
+        private const int DesignHeight = 642;
 
         private readonly string _controller;
         private readonly int _requestedCount;
         private readonly int _timeoutSeconds;
         private readonly List<ScopeRow> _rows = new List<ScopeRow>();
+        private readonly CheckBox _trustController;
         private readonly ModernButton _approveButton;
         private readonly ModernButton _denyButton;
         private readonly ModernButton _closeButton;
@@ -89,6 +92,22 @@ namespace NexDesk.WinBridge.Ui
                 Controls.Add(row);
             }
 
+            _trustController = new CheckBox
+            {
+                Text = "将此次连接固定为长期信任（后续该主控端免发码直连，随时可撤销）",
+                Checked = false,
+                BackColor = Theme.PanelHover,
+                ForeColor = Theme.Text,
+                Font = Theme.BodySmall,
+                FlatStyle = FlatStyle.Flat,
+                TextAlign = ContentAlignment.MiddleLeft,
+                TabIndex = 5,
+                UseVisualStyleBackColor = false
+            };
+            _trustController.FlatAppearance.BorderColor = Theme.Border;
+            _trustController.FlatAppearance.CheckedBackColor = Theme.Cyan;
+            Controls.Add(_trustController);
+
             _approveButton = new ModernButton
             {
                 Text = "同意协助",
@@ -98,7 +117,7 @@ namespace NexDesk.WinBridge.Ui
                 PressedColor = Theme.GreenPressed,
                 TextColor = Color.White,
                 CornerRadius = 10,
-                TabIndex = 6
+                TabIndex = 7
             };
             _approveButton.Click += (_, __) => Approve();
 
@@ -113,7 +132,7 @@ namespace NexDesk.WinBridge.Ui
                 BorderWidth = 1f,
                 TextColor = ColorTranslator.FromHtml("#FCA5A5"),
                 CornerRadius = 10,
-                TabIndex = 5
+                TabIndex = 6
             };
             _denyButton.Click += (_, __) => Deny();
 
@@ -175,11 +194,14 @@ namespace NexDesk.WinBridge.Ui
             _closeButton.CornerRadius = Px(8);
             _closeButton.Bounds = new Rectangle(Px(504), Px(20), Px(32), Px(32));
 
+            _trustController.Bounds = new Rectangle(Px(24), Px(514), Px(512), Px(34));
+            _trustController.Padding = new Padding(Px(10), 0, Px(8), 0);
+
             _denyButton.CornerRadius = Px(10);
-            _denyButton.Bounds = new Rectangle(Px(272), Px(526), Px(104), Px(42));
+            _denyButton.Bounds = new Rectangle(Px(272), Px(568), Px(104), Px(42));
 
             _approveButton.CornerRadius = Px(10);
-            _approveButton.Bounds = new Rectangle(Px(388), Px(526), Px(148), Px(42));
+            _approveButton.Bounds = new Rectangle(Px(388), Px(568), Px(148), Px(42));
 
             UpdateWindowRegion();
             CenterOnPrimaryScreen();
@@ -341,7 +363,7 @@ namespace NexDesk.WinBridge.Ui
 
             TextRenderer.DrawText(
                 graphics,
-                "仅授权给您信任的控制端。权限仅对本次会话有效，可随时断开。",
+                "仅授权给您信任的控制端，可在被控端随时断开会话。",
                 Theme.BodySmall,
                 new Rectangle(S(62), S(118), S(512) - S(62) - S(12), S(46)),
                 Theme.TextMuted,
@@ -393,12 +415,12 @@ namespace NexDesk.WinBridge.Ui
 
             using (var footerPen = new Pen(Theme.BorderSoft, 1f))
             {
-                graphics.DrawLine(footerPen, S(24), S(514), Width - S(24), S(514));
+                graphics.DrawLine(footerPen, S(24), S(556), Width - S(24), S(556));
             }
 
             // Countdown: "将在 60 秒 后自动拒绝" with the number highlighted.
             int x = S(24);
-            int countdownTop = S(526);
+            int countdownTop = S(568);
             int countdownHeight = S(42);
             Color numberColor = _remainingSeconds <= 10 ? Theme.Red : Theme.Cyan;
 
@@ -443,7 +465,7 @@ namespace NexDesk.WinBridge.Ui
             if (remaining != _remainingSeconds)
             {
                 _remainingSeconds = remaining;
-                Invalidate(new Rectangle(0, Px(514), Width, Height - Px(514)));
+                Invalidate(new Rectangle(0, Px(556), Width, Height - Px(556)));
             }
 
             if (remaining <= 0)
@@ -484,7 +506,8 @@ namespace NexDesk.WinBridge.Ui
             Result = new AssistDialogResult(
                 approved,
                 grantedScopes ?? Array.Empty<string>(),
-                reason);
+                reason,
+                approved && _trustController.Checked);
 
             Close();
         }

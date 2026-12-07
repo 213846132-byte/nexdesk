@@ -28,6 +28,7 @@ export interface AssistDialogRequest {
 export interface AssistDialogResult {
   approved: boolean;
   grantedScopes: PermissionScope[];
+  trustController?: boolean;
   reason?: string;
 }
 
@@ -487,6 +488,7 @@ export class ProcessDesktopBridge implements DesktopBridge {
     return {
       approved,
       grantedScopes: approved ? granted : [],
+      trustController: approved && raw.trustController === true,
       ...(typeof raw.reason === 'string' ? { reason: raw.reason } : {}),
     };
   }

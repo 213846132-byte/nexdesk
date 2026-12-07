@@ -14,6 +14,9 @@ native/NexDesk.WinBridge/publish-sc/
 native/NexDesk.Mesh/bin/
 native/NexDesk.Mesh/obj/
 native/NexDesk.Mesh/publish-sc/
+native/NexDesk.App/bin/
+native/NexDesk.App/obj/
+native/NexDesk.App/publish-sc/
 vendor/
 apps/desktop-ui/dist/
 .nexdesk/

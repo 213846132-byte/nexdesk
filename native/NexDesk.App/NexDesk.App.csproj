@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>NexDesk</AssemblyName>
+    <RootNamespace>NexDesk.App</RootNamespace>
+    <TargetFramework>net6.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>..\NexDesk.Mesh\Assets\nexdesk-mesh.ico</ApplicationIcon>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3719.77" />
+    <Compile Include="..\NexDesk.Mesh\Core\*.cs" Link="Core\%(Filename)%(Extension)" />
+    <Resource Include="..\NexDesk.Mesh\Assets\nexdesk-mesh.ico" Link="Assets\nexdesk-mesh.ico" />
+  </ItemGroup>
+</Project>

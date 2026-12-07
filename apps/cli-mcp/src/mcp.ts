@@ -32,6 +32,7 @@ function createClient(): NexDeskClient {
     serverUrl: config.serverUrl,
     ownerToken: config.ownerToken,
     controllerLabel: config.controllerLabel,
+    controllerId: config.controllerId,
     defaultActor: AI_ACTOR,
   });
 

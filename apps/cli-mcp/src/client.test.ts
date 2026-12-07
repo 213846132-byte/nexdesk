@@ -1,20 +1,21 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { once } from 'node:events';
 import test from 'node:test';
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer } from 'ws';
-import type { AuditEvent, DeviceInfo } from '@nexdesk/protocol';
+import type { AuditEvent, DeviceInfo, SavedHostRecord, TrustGrantPayload } from '@nexdesk/protocol';
 import {
   DEFAULT_OWNER_TOKEN,
   DEFAULT_SERVER_URL,
   loadConfig,
   saveConfig,
 } from './config.js';
-import { FILE_CHUNK_SIZE, NexDeskClient } from './client.js';
+import { FILE_CHUNK_SIZE, NexDeskClient, parseQuickConnectInput } from './client.js';
 import { createLocalGateway } from './gateway.js';
 import { CliUsageError, parseCliArgs } from './cli.js';
 import { getMeshStatus, parseEasyTierPeers, type MeshLocalStatus } from './mesh.js';
@@ -77,7 +78,7 @@ interface MockServer {
   close(): Promise<void>;
 }
 
-async function startMockServer(): Promise<MockServer> {
+async function startMockServer(trustGrant?: TrustGrantPayload): Promise<MockServer> {
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await once(wss, 'listening');
   const address = wss.address() as AddressInfo;
@@ -115,7 +116,7 @@ async function startMockServer(): Promise<MockServer> {
       };
 
       switch (message.type) {
-        case 'controller.auth': {
+        case 'controller.hello': {
           reply({
             type: 'controller.authed',
             controllerId: message.controllerId,
@@ -146,12 +147,33 @@ async function startMockServer(): Promise<MockServer> {
         }
         case 'session.connect_assist': {
           reply({
-            type: 'session.ready',
+            type: 'session.established',
             requestId: message.requestId,
             sessionId: 'sess-assist',
             device: DEVICE_FIXTURE,
             grantedScopes: message.requestedScopes ?? [...ALL_SCOPES],
+            ...(trustGrant ? { trustGrant, trusted: true } : {}),
           });
+          return;
+        }
+        case 'session.connect_trusted': {
+          reply({
+            type: 'session.established',
+            requestId: message.requestId,
+            sessionId: 'sess-trusted',
+            device: DEVICE_FIXTURE,
+            grantedScopes: message.requestedScopes ?? trustGrant?.scopes ?? [],
+            trusted: true,
+          });
+          if (trustGrant) {
+            reply({ type: 'trust.granted', sessionId: 'sess-trusted', trustGrant });
+          }
+          return;
+        }
+        case 'devices.query_trusted': {
+          const matches = message.credentials.some((entry: { deviceId: string; trustToken: string }) =>
+            entry.deviceId === trustGrant?.deviceId && entry.trustToken === trustGrant?.trustToken);
+          reply({ type: 'devices.trusted_result', requestId: message.requestId, devices: matches ? [DEVICE_FIXTURE] : [] });
           return;
         }
         case 'session.close': {
@@ -287,6 +309,8 @@ test('loadConfig merges defaults, config file and environment with correct prece
       await fs.promises.readFile(path.join(directory, 'config.json'), 'utf8'),
     ) as Record<string, unknown>;
     assert.deepEqual(stored, {
+      controllerId: defaults.controllerId,
+      savedHosts: [],
       serverUrl: 'ws://file.test:18790/ws',
       ownerToken: 'file-token',
       controllerLabel: 'file-label',
@@ -311,6 +335,7 @@ test('loadConfig merges defaults, config file and environment with correct prece
     assert.equal(overridden.serverUrl, 'wss://override.test/ws');
     assert.equal(overridden.ownerToken, 'env-token');
     assert.equal(overridden.controllerLabel, 'override-label');
+    assert.equal(overridden.controllerId, defaults.controllerId);
   } finally {
     for (const key of keys) {
       const value = original.get(key);
@@ -491,7 +516,7 @@ test('local gateway exposes MCP config, status and CORS preflight', async () => 
 
     const preflight = await fetch(`${gateway.url}/api/config`, { method: 'OPTIONS' });
     assert.equal(preflight.status, 204);
-    assert.equal(preflight.headers.get('access-control-allow-methods'), 'GET,POST,OPTIONS');
+    assert.equal(preflight.headers.get('access-control-allow-methods'), 'GET,POST,DELETE,OPTIONS');
     assert.equal(preflight.headers.get('access-control-allow-origin'), '*');
 
     const badRequest = await fetch(`${gateway.url}/api/disconnect`, {
@@ -862,7 +887,7 @@ test('NexDeskClient upgrades to direct transport, routes RPC directly and falls 
   signaling.on('connection', (socket) => socket.on('message', (raw: Buffer) => {
     const message = JSON.parse(raw.toString()) as Record<string, any>;
     relayRequests.push(message);
-    if (message.type === 'controller.auth') socket.send(JSON.stringify({ type: 'controller.authed', controllerId: message.controllerId, hasOwnerAccess: true, serverTime: Date.now() }));
+    if (message.type === 'controller.hello') socket.send(JSON.stringify({ type: 'controller.authed', controllerId: message.controllerId, hasOwnerAccess: true, serverTime: Date.now() }));
     if (message.type === 'session.connect_owned') socket.send(JSON.stringify({ type: 'session.ready', requestId: message.requestId, sessionId: 'direct-session', device: DEVICE_FIXTURE, grantedScopes: [...ALL_SCOPES], directToken: 'one-time-direct-token', directEndpoints: [{ kind: 'ipv4_lan', host: '127.0.0.1', port: directPort, priority: 1 }] }));
     if (message.type === 'rpc.request') socket.send(JSON.stringify({ type: 'rpc.response', requestId: message.requestId, sessionId: message.sessionId, ok: true, result: { direct: false }, durationMs: 1 }));
   }));
@@ -894,5 +919,141 @@ test('NexDeskClient upgrades to direct transport, routes RPC directly and falls 
       new Promise<void>((resolve) => signaling.close(() => resolve())),
       new Promise<void>((resolve) => directServer.close(() => resolve())),
     ]);
+  }
+});
+
+test('parseQuickConnectInput accepts formatted, compact and pasted Chinese invites', () => {
+  const expected = { assistCode: '482-910-374', pin: '012345' };
+  for (const input of [
+    '482-910-374 012345',
+    '482910374 / 012345',
+    'NexDesk 识别码：482-910-374\n验证码：012345',
+    'ＮｅｘＤｅｓｋ 识别码：４８２－９１０－３７４　验证码：０１２３４５',
+    '验证码：012345，识别码：482 910 374',
+  ]) {
+    assert.deepEqual(parseQuickConnectInput(input), expected);
+  }
+  for (const input of ['482-910-374', '482910374012345', '482-910-374 0123457', '482-910-374 012345 123456']) {
+    assert.equal(parseQuickConnectInput(input), null);
+  }
+});
+
+test('gateway saves assist grants, lists and connects saved hosts, and removes local credentials', { timeout: 10_000 }, async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'nexdesk-gateway-trust-'));
+  const previousDirectory = process.env.NEXDESK_CONFIG_DIR;
+  process.env.NEXDESK_CONFIG_DIR = directory;
+  const trustGrant = {
+    trustId: 'trust-saved',
+    trustToken: 'test-persistent-token',
+    deviceId: DEVICE_FIXTURE.deviceId,
+    deviceName: DEVICE_FIXTURE.name,
+    hostname: DEVICE_FIXTURE.hostname,
+    scopes: ['view_screen'],
+    grantedAt: Date.now(),
+  } satisfies TrustGrantPayload;
+  const backend = await startMockServer(trustGrant);
+  const serverUrl = 'ws://127.0.0.1:' + backend.port + '/ws';
+  const gateway = await createLocalGateway({ config: { serverUrl }, port: 0, autoConnect: false });
+  try {
+    const request = (route: string, method = 'GET', body?: unknown) =>
+      fetch(gateway.url + route, {
+        method,
+        ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+      });
+    assert.deepEqual(await (await request('/api/saved-hosts')).json(), { hosts: [] });
+    const events = await request('/api/events');
+    const reader = events.body!.getReader();
+    try {
+      const assist = await request('/api/connect/quick', 'POST', { text: '482-910-374 / 012345' });
+      assert.equal(assist.status, 200);
+      const assistSession = await assist.json() as { trusted: boolean };
+      assert.equal(assistSession.trusted, true);
+      let eventText = '';
+      const decoder = new TextDecoder();
+      while (!eventText.includes('"type":"trust.granted"')) {
+        const { done, value } = await reader.read();
+        assert.equal(done, false);
+        eventText += decoder.decode(value, { stream: true });
+      }
+      assert.ok(eventText.includes('"trustId":"trust-saved"'));
+    } finally {
+      await reader.cancel();
+    }
+    const hello = backend.messages.find((message) => message.type === 'controller.hello');
+    assert.equal(hello?.controllerId, loadConfig().controllerId);
+
+    const { hosts } = await (await request('/api/saved-hosts')).json() as {
+      hosts: Array<SavedHostRecord & { online: boolean; device: DeviceInfo }>;
+    };
+    assert.equal(hosts.length, 1);
+    assert.equal(hosts[0].online, true);
+    assert.equal(hosts[0].device.deviceId, DEVICE_FIXTURE.deviceId);
+    assert.equal(hosts[0].trustId, trustGrant.trustId);
+    assert.equal(hosts[0].serverUrl, serverUrl);
+    const grantEvent = new Promise<TrustGrantPayload>((resolve) => {
+      gateway.client.on('trust.granted', resolve);
+    });
+    const trusted = await request('/api/connect/trusted', 'POST', { deviceId: DEVICE_FIXTURE.deviceId, scopes: [] });
+    assert.equal(trusted.status, 200);
+    const session = await trusted.json() as { trusted: boolean; grantedScopes: string[] };
+    assert.equal(session.trusted, true);
+    assert.deepEqual(session.grantedScopes, []);
+    assert.deepEqual(await grantEvent, trustGrant);
+    const connect = backend.messages.find((message) => message.type === 'session.connect_trusted');
+    assert.equal(connect?.trustToken, trustGrant.trustToken);
+    assert.deepEqual(await (await request('/api/saved-hosts/dev-1', 'DELETE')).json(), { ok: true, removed: true });
+    assert.deepEqual(await (await request('/api/saved-hosts')).json(), { hosts: [] });
+    assert.equal((await request('/api/connect/trusted', 'POST', { deviceId: DEVICE_FIXTURE.deviceId })).status, 404);
+    const external = await fetch(gateway.url + '/api/saved-hosts', { headers: { Origin: 'https://example.test' } });
+    assert.equal(external.status, 403);
+  } finally {
+    await gateway.close();
+    await backend.close();
+    if (previousDirectory === undefined) delete process.env.NEXDESK_CONFIG_DIR;
+    else process.env.NEXDESK_CONFIG_DIR = previousDirectory;
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('gateway forwards agent and mesh requests and reports unavailable loopback services', async () => {
+  const daemon = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    response.writeHead(202, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ method: request.method, url: request.url, body: Buffer.concat(chunks).toString() }));
+  });
+  daemon.listen(0, '127.0.0.1');
+  await once(daemon, 'listening');
+  const port = (daemon.address() as AddressInfo).port;
+  const previousAgent = process.env.NEXDESK_AGENT_API_PORT;
+  const previousMesh = process.env.NEXDESK_MESH_API_PORT;
+  process.env.NEXDESK_AGENT_API_PORT = String(port);
+  process.env.NEXDESK_MESH_API_PORT = String(port);
+  const gateway = await createLocalGateway({ port: 0, autoConnect: false });
+  const closeDaemon = async () => {
+    if (daemon.listening) await new Promise<void>((resolve) => daemon.close(() => resolve()));
+  };
+  try {
+    const agent = await fetch(gateway.url + '/api/agent/status?full=1');
+    assert.equal(agent.status, 202);
+    const forwarded = await agent.json() as { url: string };
+    assert.equal(forwarded.url, '/api/agent/status?full=1');
+    const mesh = await fetch(gateway.url + '/api/mesh/rooms/join?auto=1', { method: 'POST', body: '{"code":"test"}' });
+    assert.equal(mesh.status, 202);
+    assert.deepEqual(await mesh.json(), { method: 'POST', url: '/rooms/join?auto=1', body: '{"code":"test"}' });
+    await closeDaemon();
+    const unavailable = await fetch(gateway.url + '/api/agent/status');
+    assert.equal(unavailable.status, 503);
+    const error = await unavailable.json() as { code: string };
+    assert.equal(error.code, 'AGENT_UNAVAILABLE');
+    assert.equal((await fetch(gateway.url + '/api/mesh/rooms/join')).status, 503);
+    assert.equal((await fetch(gateway.url + '/api/mesh/status')).status, 200);
+  } finally {
+    await gateway.close();
+    await closeDaemon();
+    if (previousAgent === undefined) delete process.env.NEXDESK_AGENT_API_PORT;
+    else process.env.NEXDESK_AGENT_API_PORT = previousAgent;
+    if (previousMesh === undefined) delete process.env.NEXDESK_MESH_API_PORT;
+    else process.env.NEXDESK_MESH_API_PORT = previousMesh;
   }
 });

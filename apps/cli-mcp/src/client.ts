@@ -15,9 +15,21 @@ import {
   type RpcMethod,
   type RpcMethodMap,
   type RpcRequestFrame,
+  type TrustGrantPayload,
   type WireMessage,
 } from '@nexdesk/protocol';
-import { deriveControllerId } from './config.js';
+import { loadConfig } from './config.js';
+
+export function parseQuickConnectInput(raw: string): { assistCode: string; pin: string } | null {
+  const text = raw.normalize('NFKC').replace(/[‐‑‒–—−]/g, '-');
+  const codes = [...text.matchAll(/(?<![\d-])(?:\d{9}|\d{3}[ -]\d{3}[ -]\d{3})(?![\d-])/g)];
+  if (codes.length !== 1) return null;
+
+  const code = codes[0]!;
+  const remaining = text.slice(0, code.index) + ' ' + text.slice(code.index + code[0].length);
+  const pins = [...remaining.matchAll(/(?<!\d)\d{6}(?!\d)/g)];
+  return pins.length === 1 ? { assistCode: normalizeAssistCode(code[0]), pin: pins[0]![0] } : null;
+}
 
 /** 文件分片大小：256 KiB（与协议建议一致）。 */
 export const FILE_CHUNK_SIZE = 256 * 1024;
@@ -29,7 +41,7 @@ export interface NexDeskClientOptions {
   ownerToken?: string;
   /** 本机主控标签，默认主机名。 */
   controllerLabel?: string;
-  /** 覆盖自动派生的 controllerId。 */
+  /** 覆盖本机配置保存的 controllerId。 */
   controllerId?: string;
   /** 建立 WebSocket + 认证超时，默认 10s。 */
   connectTimeoutMs?: number;
@@ -53,6 +65,8 @@ export interface ActiveSession {
   directEndpoint?: string;
   directRttMs?: number;
   connectedAt: number;
+  trustGrant?: TrustGrantPayload;
+  trusted?: boolean;
 }
 
 export interface SessionClosedEvent {
@@ -65,6 +79,7 @@ export interface NexDeskClientEvents {
   disconnected: { code: number; reason: string };
   audit: AuditEvent;
   sessionOpened: ActiveSession;
+  'trust.granted': TrustGrantPayload;
   sessionClosed: SessionClosedEvent;
   transportChanged: { sessionId: string; transport: ActiveSession['transport']; directEndpoint?: string; directRttMs?: number };
   error: Error;
@@ -121,6 +136,7 @@ interface DirectAuthWaiter {
 }
 
 interface AuthWaiter {
+  fallBack?: () => void;
   resolve: (message: Extract<WireMessage, { type: 'controller.authed' }>) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
@@ -182,7 +198,7 @@ export class NexDeskClient {
     this.serverUrl = options.serverUrl;
     this.ownerToken = options.ownerToken;
     this.controllerLabel = options.controllerLabel?.trim() || 'NexDesk Controller';
-    this.controllerId = options.controllerId?.trim() || deriveControllerId(this.controllerLabel);
+    this.controllerId = options.controllerId?.trim() || loadConfig().controllerId;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 10_000;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
     this.transferTimeoutMs = options.transferTimeoutMs ?? 120_000;
@@ -236,7 +252,7 @@ export class NexDeskClient {
     }
   }
 
-  /** 连接信令服并完成 controller.auth。重复调用会复用进行中的连接。 */
+  /** 连接信令服并完成 controller.hello。重复调用会复用进行中的连接。 */
   async connect(): Promise<void> {
     if (this.connected) {
       return;
@@ -345,13 +361,28 @@ export class NexDeskClient {
         reject(
           new NexDeskClientError(
             'AUTH_TIMEOUT',
-            `等待信令服 controller.auth 响应超时（${this.connectTimeoutMs}ms）`,
+            `等待信令服 controller.hello 响应超时（${this.connectTimeoutMs}ms）`,
           ),
         );
       }, this.connectTimeoutMs);
       timer.unref?.();
 
+      const sendAuth = (type: 'controller.hello' | 'controller.auth'): void => {
+        const frame = {
+          type,
+          controllerId: this.controllerId,
+          label: this.controllerLabel,
+          ...(this.ownerToken ? { ownerToken: this.ownerToken } : {}),
+        };
+        socket.send(JSON.stringify(frame), (error) => {
+          if (error) {
+            this.authWaiter?.reject(new NexDeskClientError('SEND_FAILED', error.message, { cause: error }));
+          }
+        });
+      };
+
       this.authWaiter = {
+        fallBack: () => sendAuth('controller.auth'),
         resolve: (message) => {
           clearTimeout(timer);
           this.authWaiter = null;
@@ -364,22 +395,7 @@ export class NexDeskClient {
         },
         timer,
       };
-
-      const frame = {
-        type: 'controller.auth' as const,
-        controllerId: this.controllerId,
-        label: this.controllerLabel,
-        ...(this.ownerToken ? { ownerToken: this.ownerToken } : {}),
-      };
-      socket.send(JSON.stringify(frame), (error) => {
-        if (error) {
-          this.authWaiter?.reject(
-            new NexDeskClientError('SEND_FAILED', `发送 controller.auth 失败: ${error.message}`, {
-              cause: error,
-            }),
-          );
-        }
-      });
+      sendAuth('controller.hello');
     });
   }
 
@@ -448,6 +464,7 @@ export class NexDeskClient {
       case 'session.closed': {
         const existing = this.sessions.get(message.sessionId);
         this.sessions.delete(message.sessionId);
+        this.closeDirect(message.sessionId);
         if (existing) {
           this.emit('sessionClosed', {
             sessionId: message.sessionId,
@@ -456,7 +473,18 @@ export class NexDeskClient {
         }
         return;
       }
+      case 'trust.granted': {
+        const session = this.sessions.get(message.sessionId);
+        if (session && message.trustGrant.deviceId === session.device.deviceId) {
+          session.trustGrant = message.trustGrant;
+          session.trusted = true;
+          this.emit('trust.granted', message.trustGrant);
+        }
+        return;
+      }
       case 'devices.list.result':
+      case 'devices.trusted_result':
+      case 'session.established':
       case 'session.ready':
       case 'session.rejected':
       case 'rpc.response': {
@@ -465,6 +493,12 @@ export class NexDeskClient {
       }
       case 'error': {
         if (!message.requestId && this.authWaiter) {
+          const retry = this.authWaiter.fallBack;
+          if (retry && message.code === 'UNKNOWN_MESSAGE' && message.message.includes('controller.hello')) {
+            delete this.authWaiter.fallBack;
+            retry();
+            return;
+          }
           this.authWaiter.reject(new NexDeskClientError(message.code, message.message));
           return;
         }
@@ -517,7 +551,12 @@ export class NexDeskClient {
     pending.resolve(message);
   }
 
-  private dispatch(frame: WireMessage, requestId: string, timeoutMs: number): Promise<WireMessage> {
+  private dispatch(
+    frame: WireMessage,
+    requestId: string,
+    timeoutMs: number,
+    onReply?: (message: WireMessage) => void,
+  ): Promise<WireMessage> {
     const response = new Promise<WireMessage>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(requestId);
@@ -528,7 +567,19 @@ export class NexDeskClient {
         );
       }, timeoutMs);
       timer.unref?.();
-      this.pending.set(requestId, { resolve, reject, timer, frame });
+      this.pending.set(requestId, {
+        resolve: (message) => {
+          try {
+            onReply?.(message);
+            resolve(message);
+          } catch (error) {
+            reject(error);
+          }
+        },
+        reject,
+        timer,
+        frame,
+      });
     });
 
     try {
@@ -813,8 +864,7 @@ export class NexDeskClient {
       deviceId,
       ...(requestedScopes ? { requestedScopes } : {}),
     };
-    const message = await this.dispatch(frame, requestId, this.requestTimeoutMs);
-    return this.recordSession(message, 'owned');
+    return this.requestSession(frame, this.requestTimeoutMs, 'owned');
   }
 
   async connectAssist(
@@ -831,12 +881,46 @@ export class NexDeskClient {
       pin: pin.trim(),
       ...(requestedScopes ? { requestedScopes } : {}),
     };
-    const message = await this.dispatch(frame, requestId, this.assistTimeoutMs);
-    return this.recordSession(message, 'assist');
+    return this.requestSession(frame, this.assistTimeoutMs, 'assist');
   }
 
-  private recordSession(message: WireMessage, mode: AgentMode): ActiveSession {
-    if (message.type !== 'session.ready') {
+  async queryTrustedDevices(credentials: Array<{ deviceId: string; trustToken: string }>): Promise<DeviceInfo[]> {
+    const requestId = crypto.randomUUID();
+    const message = await this.dispatch({ type: 'devices.query_trusted', requestId, credentials }, requestId, this.requestTimeoutMs);
+    if (message.type !== 'devices.trusted_result') {
+      throw new NexDeskClientError('UNEXPECTED_RESPONSE', '信令服未返回长期信任设备列表');
+    }
+    return message.devices;
+  }
+
+  async connectTrusted(deviceId: string, trustToken: string, scopes?: readonly PermissionScope[]): Promise<ActiveSession> {
+    const requestId = crypto.randomUUID();
+    const requestedScopes = scopes?.length === 0 ? [] : coercePermissionScopes(scopes);
+    return this.requestSession({
+      type: 'session.connect_trusted',
+      requestId,
+      deviceId,
+      trustToken,
+      requestedScopes,
+    }, this.requestTimeoutMs);
+  }
+
+  private async requestSession(
+    frame: Extract<WireMessage, { type: 'session.connect_owned' | 'session.connect_assist' | 'session.connect_trusted' }>,
+    timeoutMs: number,
+    mode?: AgentMode,
+  ): Promise<ActiveSession> {
+    let session: ActiveSession | undefined;
+    await this.dispatch(frame, frame.requestId, timeoutMs, (message) => {
+      // Register before processing any following frames in the same WebSocket batch.
+      session = this.recordSession(message, mode);
+    });
+    if (!session) throw new NexDeskClientError('UNEXPECTED_RESPONSE', '信令服未建立会话');
+    return session;
+  }
+
+  private recordSession(message: WireMessage, mode?: AgentMode): ActiveSession {
+    if (message.type !== 'session.ready' && message.type !== 'session.established') {
       throw new NexDeskClientError(
         'UNEXPECTED_RESPONSE',
         `建立会话收到意外响应: ${message.type}`,
@@ -844,14 +928,17 @@ export class NexDeskClient {
     }
     const session: ActiveSession = {
       sessionId: message.sessionId,
-      mode,
+      mode: mode ?? message.device.mode,
       device: message.device,
       grantedScopes: message.grantedScopes,
       ...(message.directControlUrl ? { directControlUrl: message.directControlUrl } : {}),
       transport: 'relay',
       connectedAt: Date.now(),
+      ...(message.trusted ? { trusted: true } : {}),
+      ...(message.trustGrant ? { trustGrant: message.trustGrant } : {}),
     };
     this.sessions.set(session.sessionId, session);
+    if (session.trustGrant) this.emit('trust.granted', session.trustGrant);
     this.emit('sessionOpened', session);
     if (message.directToken) {
       const endpoints = [...(message.directEndpoints ?? [])];

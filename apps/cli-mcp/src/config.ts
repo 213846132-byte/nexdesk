@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { ALL_PERMISSION_SCOPES, type SavedHostRecord } from '@nexdesk/protocol';
 
 /** 默认信令服地址（本机开发模式）。 */
 export const DEFAULT_SERVER_URL = 'ws://127.0.0.1:18790/ws';
@@ -17,6 +18,8 @@ export interface NexDeskConfig {
   ownerToken: string;
   /** 本机主控显示名称，默认使用主机名。 */
   controllerLabel: string;
+  controllerId: string;
+  savedHosts: SavedHostRecord[];
 }
 
 export class NexDeskConfigError extends Error {
@@ -49,6 +52,17 @@ function cleanString(value: unknown): string | undefined {
   }
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function isSavedHost(value: unknown): value is SavedHostRecord {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const host = value as Partial<SavedHostRecord>;
+  return typeof host.deviceId === 'string' && Boolean(host.deviceId) &&
+    typeof host.name === 'string' && typeof host.hostname === 'string' &&
+    typeof host.trustId === 'string' && Boolean(host.trustId) &&
+    typeof host.trustToken === 'string' && Boolean(host.trustToken) &&
+    Array.isArray(host.scopes) && host.scopes.every((scope) => ALL_PERMISSION_SCOPES.includes(scope)) &&
+    Number.isFinite(host.pinnedAt) && (host.serverUrl === undefined || typeof host.serverUrl === 'string');
 }
 
 function firstDefined(...values: Array<string | undefined>): string | undefined {
@@ -99,6 +113,9 @@ export function readConfigFile(): Partial<NexDeskConfig> {
   if (controllerLabel) {
     result.controllerLabel = controllerLabel;
   }
+  const controllerId = cleanString(record.controllerId);
+  if (controllerId && controllerId.length <= 128) result.controllerId = controllerId;
+  if (Array.isArray(record.savedHosts)) result.savedHosts = record.savedHosts.filter(isSavedHost);
   return result;
 }
 
@@ -135,7 +152,12 @@ export function loadConfig(overrides: Partial<NexDeskConfig> = {}): NexDeskConfi
       'NexDesk Controller',
     ) ?? 'NexDesk Controller';
 
-  return { serverUrl, ownerToken, controllerLabel };
+  const controllerId = cleanString(overrides.controllerId) ?? fileConfig.controllerId ?? ('ctl_' + crypto.randomUUID());
+  const savedHosts = overrides.savedHosts ?? fileConfig.savedHosts ?? [];
+  if (!fileConfig.controllerId && !overrides.controllerId) {
+    writeConfigFile({ ...fileConfig, controllerId, savedHosts: fileConfig.savedHosts ?? [] });
+  }
+  return { serverUrl, ownerToken, controllerLabel, controllerId, savedHosts };
 }
 
 /**
@@ -146,7 +168,7 @@ export function loadConfig(overrides: Partial<NexDeskConfig> = {}): NexDeskConfi
 export function saveConfig(patch: Partial<NexDeskConfig>): NexDeskConfig {
   const next: Partial<NexDeskConfig> = { ...readConfigFile() };
 
-  for (const key of ['serverUrl', 'ownerToken', 'controllerLabel'] as const) {
+  for (const key of ['serverUrl', 'ownerToken', 'controllerLabel', 'controllerId'] as const) {
     if (!(key in patch)) {
       continue;
     }
@@ -158,9 +180,16 @@ export function saveConfig(patch: Partial<NexDeskConfig>): NexDeskConfig {
     }
   }
 
+  next.controllerId ??= 'ctl_' + crypto.randomUUID();
+  next.savedHosts = patch.savedHosts ?? next.savedHosts ?? [];
+  writeConfigFile(next);
+  return loadConfig();
+}
+
+function writeConfigFile(next: Partial<NexDeskConfig>): void {
   const directory = configDir();
   const target = configPath();
-  fs.mkdirSync(directory, { recursive: true });
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
 
   const tempPath = path.join(directory, `.config.${process.pid}.${Date.now()}.tmp`);
   const payload = `${JSON.stringify(next, null, 2)}\n`;
@@ -178,7 +207,22 @@ export function saveConfig(patch: Partial<NexDeskConfig>): NexDeskConfig {
     });
   }
 
-  return loadConfig();
+}
+
+export function listSavedHosts(): SavedHostRecord[] {
+  return readConfigFile().savedHosts ?? [];
+}
+
+export function upsertSavedHost(host: SavedHostRecord): void {
+  saveConfig({ savedHosts: [...listSavedHosts().filter((entry) => entry.deviceId !== host.deviceId), host] });
+}
+
+export function removeSavedHost(deviceId: string): boolean {
+  const hosts = listSavedHosts();
+  const remaining = hosts.filter((host) => host.deviceId !== deviceId);
+  if (remaining.length === hosts.length) return false;
+  saveConfig({ savedHosts: remaining });
+  return true;
 }
 
 /**

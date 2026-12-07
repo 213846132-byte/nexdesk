@@ -6,6 +6,9 @@ export {
   configPath,
   deriveControllerId,
   loadConfig,
+  listSavedHosts,
+  removeSavedHost,
+  upsertSavedHost,
   maskToken,
   saveConfig,
 } from './config.js';
@@ -16,6 +19,7 @@ export {
   NexDeskClient,
   NexDeskClientError,
   coercePermissionScopes,
+  parseQuickConnectInput,
 } from './client.js';
 export type {
   ActiveSession,

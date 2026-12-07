@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import type { PermissionScope, ShellExecParams } from '@nexdesk/protocol';
 import {
   DEFAULT_GATEWAY_PORT,
+  listSavedHosts,
   loadConfig,
   maskToken,
   saveConfig,
@@ -15,10 +16,13 @@ import {
   NexDeskClient,
   NexDeskClientError,
   coercePermissionScopes,
+  parseQuickConnectInput,
   type ActiveSession,
 } from './client.js';
 import { createLocalGateway, findMoonlightExecutable } from './gateway.js';
 import { findLocalEasyTierCore, findMeshExecutable, getMeshStatus, launchMeshUi } from './mesh.js';
+
+export { parseQuickConnectInput } from './client.js';
 
 const CLI_VERSION = '0.1.0';
 const CLI_ACTOR = 'human:cli';
@@ -795,7 +799,7 @@ export function renderHelp(): string {
   nexdesk gateway [--port 18792] [--host 127.0.0.1] [--mobile-access] [--access-pin <pin>]
 
 说明:
-  · 传 --pin 时，<target> 会被当作 9 位 assistCode，走临时协助会话（connectAssist）。
+  · 临时协助可传 --pin，也可以粘贴带引号的“识别码 验证码”。已固定的设备可直接使用 deviceId。
   · 否则 <target> 视为自有设备 deviceId，走自有会话（connectOwned）。
   · 所有命令结束会自动优雅断开会话并关闭连接。
   · 环境变量: NEXDESK_SERVER / NEXDESK_OWNER_TOKEN / NEXDESK_CONTROLLER_LABEL / NEXDESK_CONFIG_DIR`;
@@ -834,6 +838,7 @@ async function createClient(): Promise<NexDeskClient> {
     serverUrl: config.serverUrl,
     ownerToken: config.ownerToken,
     controllerLabel: config.controllerLabel,
+    controllerId: config.controllerId,
     defaultActor: CLI_ACTOR,
   });
   try {
@@ -878,9 +883,18 @@ async function withSession<T>(
   let session: ActiveSession | undefined;
   try {
     const scopes = command.scopes ?? SCOPES_BY_COMMAND[command.kind];
-    session = command.pin
-      ? await client.connectAssist(command.target, command.pin, scopes)
-      : await client.connectOwned(command.target, scopes);
+    const quick = command.pin
+      ? { assistCode: command.target, pin: command.pin }
+      : parseQuickConnectInput(command.target);
+    const host = listSavedHosts().find((entry) => entry.deviceId === command.target &&
+      (!entry.serverUrl || entry.serverUrl === client.serverUrl));
+    if (quick) {
+      session = await client.connectAssist(quick.assistCode, quick.pin, scopes);
+    } else if (host) {
+      session = await client.connectTrusted(host.deviceId, host.trustToken, scopes);
+    } else {
+      session = await client.connectOwned(command.target, scopes);
+    }
     return await action(client, session);
   } finally {
     if (session) {
