@@ -34,6 +34,6 @@ test('scope checking enforces ai_automation for non-readonly AI calls', () => {
 });
 
 test('formatHostForUrl wraps IPv6', () => {
-  assert.equal(formatHostForUrl('2409:8a2c::1'), '[2409:8a2c::1]');
+  assert.equal(formatHostForUrl('2001:db8::1'), '[2001:db8::1]');
   assert.equal(formatHostForUrl('127.0.0.1'), '127.0.0.1');
 });
