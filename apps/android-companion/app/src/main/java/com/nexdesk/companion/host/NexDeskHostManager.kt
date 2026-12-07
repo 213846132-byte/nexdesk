@@ -1,0 +1,676 @@
+package com.nexdesk.companion.host
+
+import android.app.Activity
+import android.app.ActivityManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.os.Build
+import android.os.SystemClock
+import android.util.Base64
+import android.util.Size
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+private const val DESKTOP_UI_ACTOR = "human:desktop-ui"
+
+object NexDeskHostManager {
+    private val main = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mutableState = MutableStateFlow(HostState())
+    val state: StateFlow<HostState> = mutableState.asStateFlow()
+    private val http = OkHttpClient.Builder().pingInterval(25, TimeUnit.SECONDS).build()
+
+    // The service, UI and WebSocket callbacks update host state on Main.
+    private var context: Context? = null
+    private var prefs: SharedPreferences? = null
+    private var trustIdentity = ""
+    private var runToken: String? = null
+    private var capture: ScreenCaptureManager? = null
+    private var configuration: Connection? = null
+    private var socket: WebSocket? = null
+    private var reconnectDelay = 1_000L
+    private var reconnectJob: Job? = null
+    private var registrationJob: Job? = null
+    private var heartbeatJob: Job? = null
+    private var approvalJob: Job? = null
+    private var awaiting: AuthorizedSession? = null
+    private var rpcJob: Job? = null
+    private var desktopDisplaySize: Size? = null
+    private val inputMutex = Mutex()
+
+    private data class Connection(val request: Request, val device: HostDevice, val ownerToken: String?)
+    private data class AuthorizedSession(val session: IncomingSession, val trust: TrustedController? = null)
+    private class HostRpcError(val code: String, message: String) : Exception(message)
+
+    fun refreshPermissions(context: Context) {
+        main.launch {
+            initialize(context)
+            mutableState.update { it.copy(accessibilityReady = NexDeskAccessibilityService.isEnabled(context)) }
+        }
+    }
+
+    private fun initialize(context: Context) {
+        if (prefs != null) return
+        val app = context.applicationContext
+        this.context = app
+        val preferences = app.getSharedPreferences("nexdesk_host_prefs", Context.MODE_PRIVATE)
+        prefs = preferences
+        val deviceId = preferences.getString("deviceId", null) ?: "android-host:${UUID.randomUUID()}"
+        trustIdentity = preferences.getString("trustIdentity", null) ?: HostProtocol.newToken()
+        preferences.edit().putString("deviceId", deviceId).putString("trustIdentity", trustIdentity).apply()
+
+        val raw = runCatching { JSONArray(preferences.getString("trustedControllers", "[]")) }
+            .getOrDefault(JSONArray())
+        val entries = (0 until raw.length()).mapNotNull { index ->
+            runCatching {
+                val item = raw.getJSONObject(index)
+                TrustedController(
+                    item.getString("trustId"), item.getString("controllerId"), item.getString("controllerLabel"),
+                    item.getString("trustToken"), HostProtocol.scopes(item.getJSONArray("scopes").strings()),
+                    item.getLong("createdAt"),
+                )
+            }.getOrNull()
+        }
+        mutableState.update { it.copy(deviceId = deviceId, trustedControllers = entries) }
+    }
+
+    private fun saveTrustedControllers(entries: List<TrustedController>) {
+        val encoded = JSONArray()
+        for (entry in entries) {
+            encoded.put(JSONObject()
+                .put("trustId", entry.trustId).put("controllerId", entry.controllerId)
+                .put("controllerLabel", entry.controllerLabel).put("trustToken", entry.trustToken)
+                .put("scopes", JSONArray(entry.scopes)).put("createdAt", entry.createdAt))
+        }
+        prefs?.edit()?.putString("trustedControllers", encoded.toString())?.apply()
+        mutableState.update { it.copy(trustedControllers = entries) }
+    }
+
+    fun startHost(
+        context: Context,
+        resultCode: Int,
+        projectionData: Intent,
+        serverUrl: String,
+        ownerToken: String?,
+        deviceName: String,
+    ) {
+        main.launch {
+            if (runToken != null) return@launch
+            initialize(context)
+            val app = context.applicationContext
+            if (resultCode != Activity.RESULT_OK || signalRequest(serverUrl) == null) {
+                event("屏幕共享授权或信令地址无效")
+                return@launch
+            }
+            val token = UUID.randomUUID().toString()
+            runToken = token
+            mutableState.update { it.copy(running = true, statusText = "正在启动屏幕共享…", lastEvent = null) }
+            try {
+                ContextCompat.startForegroundService(app, NexDeskHostService.startIntent(
+                    app, token, resultCode, projectionData, serverUrl, ownerToken, deviceName,
+                ))
+            } catch (_: RuntimeException) {
+                failRun(token, "无法启动被控服务，请在 NexDesk 前台重新授权")
+            }
+        }
+    }
+
+    fun stopHost(context: Context) {
+        main.launch {
+            stop("被控端用户停止共享")
+            context.stopService(Intent(context, NexDeskHostService::class.java))
+        }
+    }
+
+    internal fun ownsRun(token: String): Boolean = runToken == token
+
+    internal fun failRun(token: String, reason: String) {
+        if (!ownsRun(token)) return
+        stop(reason)
+        context?.let { it.stopService(Intent(it, NexDeskHostService::class.java)) }
+    }
+
+    internal fun serviceDestroyed(token: String) {
+        if (ownsRun(token)) stop("屏幕共享服务已停止")
+    }
+
+    internal fun projectionStarted(
+        token: String,
+        manager: ScreenCaptureManager,
+        serverUrl: String,
+        ownerToken: String?,
+        deviceName: String,
+    ) {
+        if (!ownsRun(token)) {
+            manager.close()
+            return
+        }
+        val request = signalRequest(serverUrl) ?: run {
+            failRun(token, "信令地址无效")
+            return
+        }
+        val model = Build.MODEL.orEmpty().ifBlank { "Android" }
+        val device = HostDevice(state.value.deviceId, deviceName.trim().ifBlank { model }, model,
+            Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown", Build.VERSION.RELEASE)
+        configuration = Connection(request, device, ownerToken?.trim()?.takeIf(String::isNotEmpty))
+        capture = manager
+        reconnectDelay = 1_000L
+        mutableState.update { it.copy(projectionReady = true, statusText = "正在连接信令…") }
+        connect(token)
+    }
+
+    private fun signalRequest(serverUrl: String): Request? {
+        val url = serverUrl.trim()
+        if (!url.startsWith("ws://", true) && !url.startsWith("wss://", true)) return null
+        return runCatching {
+            val request = Request.Builder().url(url).build()
+            if (request.url.encodedPath == "/") {
+                request.newBuilder().url(request.url.newBuilder().encodedPath("/ws").build()).build()
+            } else request
+        }.getOrNull()
+    }
+
+    private fun connect(token: String) {
+        val config = configuration ?: return
+        if (!ownsRun(token)) return
+        socket = http.newWebSocket(config.request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                main.launch {
+                    if (socket !== webSocket) return@launch
+                    val pin = HostProtocol.newPin()
+                    send(HostProtocol.registration(
+                        config.device, config.ownerToken, trustIdentity,
+                        state.value.trustedControllers.map { it.trustId }, pin,
+                    ))
+                }
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                main.launch {
+                    if (socket !== webSocket) return@launch
+                    val frame = try { JSONObject(text) } catch (_: JSONException) { return@launch }
+                    handleFrame(token, frame)
+                }
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                main.launch { socketLost(webSocket, token) }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                main.launch { socketLost(webSocket, token) }
+            }
+        })
+        val connecting = socket
+        registrationJob = main.launch {
+            delay(15_000L)
+            if (!state.value.connected && socket === connecting && connecting != null) {
+                connecting.cancel()
+                socketLost(connecting, token)
+            }
+        }
+    }
+
+    private fun socketLost(webSocket: WebSocket, token: String) {
+        if (socket !== webSocket || !ownsRun(token)) return
+        socket = null
+        clearConnection("信令已断开，正在重连…")
+        reconnectJob = main.launch {
+            delay(reconnectDelay)
+            reconnectDelay = (reconnectDelay * 2).coerceAtMost(30_000L)
+            connect(token)
+        }
+    }
+
+    private fun stop(reason: String) {
+        if (runToken == null) return
+        runToken = null
+        val activeId = state.value.activeSession?.sessionId ?: awaiting?.session?.sessionId
+        if (activeId != null) sendRevoke(activeId, reason)
+        socket?.close(1000, null)
+        socket = null
+        reconnectJob?.cancel()
+        clearConnection("未启动")
+        capture?.close()
+        capture = null
+        configuration = null
+        mutableState.update { it.copy(running = false, projectionReady = false, lastEvent = reason) }
+    }
+
+    private fun clearConnection(status: String) {
+        registrationJob?.cancel()
+        heartbeatJob?.cancel()
+        clearSession()
+        mutableState.update { it.copy(connected = false, statusText = status) }
+        clearInvite()
+    }
+
+    private fun send(frame: JSONObject): Boolean = socket?.send(frame.toString()) == true
+    private fun event(message: String) = mutableState.update { it.copy(lastEvent = message) }
+
+    fun clearEvent() {
+        main.launch { mutableState.update { it.copy(lastEvent = null) } }
+    }
+
+    private fun handleFrame(token: String, frame: JSONObject) {
+        val type = frame.optString("type")
+        if (type == "error") {
+            val code = frame.optString("code")
+            val message = frame.optString("message").ifBlank { "信令服务错误" }
+            when (code) {
+                "UNAUTHORIZED", "DEVICE_REPLACED" -> failRun(token, message)
+                else -> {
+                    if (code == "ASSIST_CODE_LOCKED") clearInvite()
+                    if (code == "SESSION_NOT_FOUND" && awaiting != null) clearSession()
+                    event(message)
+                }
+            }
+            return
+        }
+
+        if (type == "agent.registered") {
+            if (state.value.connected || frame.optString("deviceId") != state.value.deviceId) return
+            registrationJob?.cancel()
+            reconnectDelay = 1_000L
+            mutableState.update { it.copy(connected = true, statusText = "已连接信令，等待协助") }
+            setInvite(frame.optJSONObject("assistInvite"))
+            heartbeatJob = main.launch {
+                while (true) {
+                    delay(25_000L)
+                    if (!send(HostProtocol.frame("agent.heartbeat").put("deviceId", state.value.deviceId))) break
+                }
+            }
+            return
+        }
+
+        if (!state.value.connected) return
+        when (type) {
+            "assist.invite" -> setInvite(frame.optJSONObject("invite"))
+            "assist.request" -> receiveAssist(frame)
+            "trust.verify" -> verifyTrust(frame)
+            "session.direct_grant", "session.open" -> confirmSession(frame)
+            "session.closed" -> sessionClosed(frame)
+            "rpc.request" -> receiveRpc(frame)
+        }
+    }
+
+    private fun setInvite(frame: JSONObject?) {
+        val invite = HostProtocol.readInvite(frame, state.value.deviceId) ?: return
+        mutableState.update {
+            it.copy(assistCode = invite.code, assistPin = invite.pin, assistExpiresAt = invite.expiresAt)
+        }
+    }
+
+    private fun clearInvite() = mutableState.update {
+        it.copy(assistCode = "", assistPin = "", assistExpiresAt = 0L)
+    }
+
+    fun refreshAssistCode() {
+        main.launch {
+            if (!state.value.connected) return@launch
+            if (!send(HostProtocol.frame("assist.refresh")
+                    .put("deviceId", state.value.deviceId).put("pin", HostProtocol.newPin())
+                    .put("requestId", UUID.randomUUID().toString()))
+            ) event("无法刷新协助码，信令连接已断开")
+        }
+    }
+
+    private fun isBusy(): Boolean =
+        state.value.activeSession != null || state.value.pendingRequest != null || awaiting != null
+
+    private fun receiveAssist(frame: JSONObject) {
+        val request = PendingAssistRequest(
+            frame.optString("requestId"), frame.optString("sessionId"), frame.optString("controllerId"),
+            frame.optString("controllerLabel"), frame.optJSONArray("requestedScopes")?.strings().orEmpty(),
+        )
+        if (request.requestId.isBlank() || request.sessionId.isBlank() || request.controllerId.isBlank()) return
+        if (isBusy()) {
+            sendDecision(request, false, reason = "本机已有进行中的协助会话")
+            return
+        }
+        if (HostProtocol.scopes(request.requestedScopes).isEmpty()) {
+            sendDecision(request, false, reason = "Android 被控端不支持请求的权限")
+            return
+        }
+        mutableState.update { it.copy(pendingRequest = request) }
+        approvalJob = main.launch {
+            // The signaling server expires unapproved assist requests after 60 seconds.
+            delay(59_000L)
+            if (state.value.pendingRequest == request) {
+                mutableState.update { it.copy(pendingRequest = null, lastEvent = "协助请求已超时") }
+                sendDecision(request, false, reason = "协助请求已超时")
+            }
+        }
+    }
+
+    private fun sendDecision(
+        request: PendingAssistRequest,
+        approved: Boolean,
+        scopes: List<String> = emptyList(),
+        trust: JSONObject? = null,
+        reason: String? = null,
+    ): Boolean = send(HostProtocol.frame("assist.decision")
+        .put("requestId", request.requestId).put("sessionId", request.sessionId)
+        .put("approved", approved).put("grantedScopes", JSONArray(scopes))
+        .put("trustGrant", trust).put("trustController", if (trust == null) null else true)
+        .put("reason", reason))
+
+    fun approvePending(rememberController: Boolean) {
+        main.launch {
+            val request = state.value.pendingRequest ?: return@launch
+            val config = configuration ?: return@launch
+            clearSession()
+            val now = System.currentTimeMillis()
+            val scopes = HostProtocol.scopes(request.requestedScopes)
+            val trust = if (rememberController) TrustedController(
+                "trust_${UUID.randomUUID()}", request.controllerId, request.controllerLabel,
+                HostProtocol.newToken(), scopes, now,
+            ) else null
+            val session = IncomingSession(request.sessionId, request.controllerId, request.controllerLabel, scopes, now)
+            if (sendDecision(request, true, scopes, trust?.let { HostProtocol.trustGrant(config.device, it) })) {
+                waitForSession(AuthorizedSession(session, trust))
+            } else event("无法发送协助授权，信令连接已断开")
+        }
+    }
+
+    fun rejectPending() {
+        main.launch {
+            val request = state.value.pendingRequest ?: return@launch
+            clearSession()
+            sendDecision(request, false, reason = "被控端用户拒绝协助请求")
+        }
+    }
+
+    private fun verifyTrust(frame: JSONObject) {
+        val id = frame.optString("requestId")
+        val controller = frame.optString("controllerId")
+        if (id.isBlank()) return
+        val busy = isBusy()
+        val entries = state.value.trustedControllers
+        val scopes = if (busy) null else HostProtocol.verifyTrust(
+            entries, controller, frame.optString("trustToken"),
+            frame.optJSONArray("requestedScopes")?.strings().orEmpty(),
+        )?.takeUnless { it.isEmpty() }
+        val reason = if (busy) "本机已有进行中的会话" else "长期信任凭据无效、已撤销或权限不足"
+        val response = HostProtocol.frame("trust.verified")
+            .put("requestId", id).put("approved", scopes != null)
+            .put("grantedScopes", JSONArray(scopes.orEmpty()))
+        if (scopes == null) response.put("reason", reason)
+        if (send(response) && scopes != null) {
+            val label = entries.first { it.controllerId == controller }.controllerLabel
+            waitForSession(AuthorizedSession(IncomingSession(id, controller, label, scopes, System.currentTimeMillis())))
+        }
+    }
+
+    private fun waitForSession(authorized: AuthorizedSession) {
+        awaiting = authorized
+        approvalJob = main.launch {
+            delay(12_000L)
+            if (awaiting === authorized) {
+                clearSession()
+                sendRevoke(authorized.session.sessionId, "被控端等待会话建立超时")
+                event("协助会话建立超时")
+            }
+        }
+    }
+
+    private fun confirmSession(frame: JSONObject) {
+        val authorized = awaiting ?: return
+        val session = authorized.session
+        if (frame.optString("sessionId") != session.sessionId ||
+            frame.optString("controllerId") != session.controllerId
+        ) return
+        val scopes = frame.optJSONArray("grantedScopes")?.strings()?.filter(session.grantedScopes::contains) ?: return
+        approvalJob?.cancel()
+        awaiting = null
+        if (scopes.isEmpty()) {
+            sendRevoke(session.sessionId, "会话没有已批准的权限")
+            return
+        }
+        authorized.trust?.let { record ->
+            saveTrustedControllers(state.value.trustedControllers.filterNot { it.controllerId == record.controllerId } +
+                record.copy(scopes = record.scopes.filter(scopes::contains)))
+        }
+        rpcJob = SupervisorJob(main.coroutineContext[Job])
+        mutableState.update { it.copy(activeSession = session.copy(grantedScopes = scopes)) }
+    }
+
+    private fun clearSession() {
+        approvalJob?.cancel()
+        awaiting = null
+        rpcJob?.cancel()
+        rpcJob = null
+        desktopDisplaySize = null
+        mutableState.update { it.copy(pendingRequest = null, activeSession = null) }
+    }
+
+    private fun sessionClosed(frame: JSONObject) {
+        val id = frame.optString("sessionId")
+        val active = state.value.activeSession?.sessionId == id || awaiting?.session?.sessionId == id
+        if (!active && state.value.pendingRequest?.sessionId != id) return
+        clearSession()
+        if (active) refreshAssistCode()
+    }
+
+    private fun sendRevoke(sessionId: String, reason: String) {
+        send(HostProtocol.frame("assist.revoke").put("sessionId", sessionId).put("reason", reason))
+    }
+
+    fun disconnectActiveSession() {
+        main.launch {
+            val id = state.value.activeSession?.sessionId ?: awaiting?.session?.sessionId ?: return@launch
+            clearSession()
+            sendRevoke(id, "被控端用户断开会话")
+            refreshAssistCode()
+        }
+    }
+
+    fun revokeTrustedController(trustId: String) {
+        main.launch {
+            val entries = state.value.trustedControllers
+            val record = entries.firstOrNull { it.trustId == trustId } ?: return@launch
+            saveTrustedControllers(entries.filterNot { it.trustId == trustId })
+            send(HostProtocol.frame("trust.revoked").put("controllerId", record.controllerId).put("trustId", trustId))
+            val current = state.value.activeSession ?: awaiting?.session
+            if (current?.controllerId == record.controllerId) disconnectActiveSession()
+        }
+    }
+
+    private fun receiveRpc(frame: JSONObject) {
+        val requestId = frame.optString("requestId")
+        val sessionId = frame.optString("sessionId")
+        if (requestId.isBlank() || sessionId.isBlank()) return
+        val response = HostProtocol.frame("rpc.response").put("requestId", requestId).put("sessionId", sessionId)
+        val session = state.value.activeSession
+        val job = rpcJob
+        if (session == null || session.sessionId != sessionId || job == null) {
+            send(rpcFailure(response, "no_active_session", "当前没有匹配的会话，请重新连接"))
+            return
+        }
+
+        main.launch(job) {
+            val start = SystemClock.elapsedRealtime()
+            val method = frame.optString("method")
+            val actor = frame.optString("actor")
+            val required = when (method) {
+                "sys.info", "screen.displays", "screen.capture", "ui.windows", "ui.tree" -> "view_screen"
+                "input.click", "input.scroll", "input.type", "input.hotkey", "clipboard.get", "clipboard.set" -> "input_control"
+                else -> null
+            }
+            val params = frame.optJSONObject("params") ?: JSONObject()
+            val reply = try {
+                if (required == null) throw HostRpcError("method_not_allowed", "Android 被控端不支持该方法")
+                val isAi = actor.startsWith("ai:", ignoreCase = true)
+                if (required !in session.grantedScopes ||
+                    (isAi && required == "input_control" && "ai_automation" !in session.grantedScopes)
+                ) throw HostRpcError("forbidden", "当前会话没有请求的权限")
+                val result = if (required == "input_control") {
+                    inputMutex.withLock {
+                        requireFullDisplay()
+                        val reference = if (actor == DESKTOP_UI_ACTOR) desktopDisplaySize else null
+                        executeRpc(method, params, reference)
+                    }
+                } else executeRpc(method, params)
+                if (actor == DESKTOP_UI_ACTOR && (method == "sys.info" || method == "screen.displays")) {
+                    // The Windows canvas maps input using the last display dimensions it requested.
+                    val display = result.getJSONArray("displays").getJSONObject(0)
+                    desktopDisplaySize = Size(display.getInt("width"), display.getInt("height"))
+                }
+                response.put("ok", true).put("result", result)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: HostRpcError) {
+                rpcFailure(response, error.code, error.message.orEmpty())
+            } catch (_: JSONException) {
+                rpcFailure(response, "invalid_params", "远程操作参数无效")
+            } catch (_: Exception) {
+                rpcFailure(response, "internal_error", "Android 无法执行该远程操作")
+            }
+            if (state.value.activeSession === session) {
+                send(reply.put("durationMs", SystemClock.elapsedRealtime() - start))
+            }
+        }
+    }
+
+    private fun rpcFailure(response: JSONObject, code: String, message: String) =
+        response.put("ok", false).put("error", JSONObject().put("code", code).put("message", message))
+
+    private suspend fun executeRpc(method: String, params: JSONObject, reference: Size? = null): JSONObject {
+        val app = requireNotNull(context)
+        val screen = requireNotNull(capture)
+        return when (method) {
+            "sys.info" -> systemInfo(app)
+            "screen.displays" -> JSONObject().put("displays", displays(app))
+            "screen.capture" -> captureFrame(screen, params)
+            "ui.windows" -> JSONObject().put("windows", accessibility().dumpWindows())
+            "ui.tree" -> accessibility().dumpUiTree(params.optInt("maxDepth", 8), params.opt("windowHandle") as? String)
+            "input.click" -> {
+                val metrics = physicalDisplayMetrics(app)
+                val x = coordinate(params.getDouble("x"), metrics.widthPixels, reference?.width)
+                val y = coordinate(params.getDouble("y"), metrics.heightPixels, reference?.height)
+                inputResult(accessibility().tap(x, y, params.optBoolean("doubleClick"), params.optString("button") == "right"))
+            }
+            "input.scroll" -> {
+                val metrics = physicalDisplayMetrics(app)
+                val x = coordinate(params.optDouble("x", (reference?.width ?: metrics.widthPixels) / 2.0), metrics.widthPixels, reference?.width)
+                val y = coordinate(params.optDouble("y", (reference?.height ?: metrics.heightPixels) / 2.0), metrics.heightPixels, reference?.height)
+                inputResult(accessibility().scroll(x, y, params.getInt("deltaY")))
+            }
+            "input.type" -> inputResult(accessibility().inputText(params.getString("text"), params.optBoolean("pressEnter")))
+            "input.hotkey" -> inputResult(accessibility().performHotkey(params.getJSONArray("keys").strings()))
+            "clipboard.get" -> {
+                val clip = clipboard(app).primaryClip
+                if (clip == null && Build.VERSION.SDK_INT >= 29 &&
+                    NexDeskAccessibilityService.instance?.isHostWindowFocused() != true
+                ) throw HostRpcError("clipboard_unavailable", "Android 仅允许前台应用读取剪贴板，请先打开 NexDesk")
+                val text = if (clip != null && clip.itemCount > 0) clip.getItemAt(0).text?.toString().orEmpty() else ""
+                JSONObject().put("text", text)
+            }
+            "clipboard.set" -> {
+                clipboard(app).setPrimaryClip(ClipData.newPlainText("NexDesk", params.getString("text")))
+                inputResult(true)
+            }
+            else -> throw HostRpcError("method_not_allowed", "Android 被控端不支持该方法")
+        }
+    }
+
+    private fun clipboard(context: Context) = requireNotNull(context.getSystemService(ClipboardManager::class.java))
+
+    private fun requireFullDisplay() {
+        val app = requireNotNull(context)
+        val metrics = physicalDisplayMetrics(app)
+        if (capture?.captureSize != Size(metrics.widthPixels, metrics.heightPixels)) {
+            throw HostRpcError("full_display_required", "远程操作需要共享整个屏幕")
+        }
+    }
+
+    private fun accessibility(): NexDeskAccessibilityService {
+        requireFullDisplay()
+        return NexDeskAccessibilityService.instance
+            ?: throw HostRpcError("accessibility_unavailable", "请启用 NexDesk 远程控制无障碍服务")
+    }
+
+    private fun coordinate(value: Double, size: Int, referenceSize: Int?): Float {
+        if (!value.isFinite()) throw HostRpcError("invalid_params", "无效的屏幕坐标")
+        return scaleDisplayCoordinate(value, size, referenceSize)
+    }
+
+    private fun inputResult(ok: Boolean): JSONObject {
+        if (!ok) throw HostRpcError("input_failed", "当前 Android 界面不支持此操作")
+        return JSONObject().put("ok", true)
+    }
+
+    private suspend fun captureFrame(screen: ScreenCaptureManager, params: JSONObject): JSONObject {
+        if (params.optInt("displayIndex", 0) != 0) throw HostRpcError("invalid_params", "Android 仅提供主屏幕")
+        val maxWidth = params.optInt("maxWidth", Int.MAX_VALUE).coerceAtLeast(1)
+        val quality = params.optInt("quality", 80).coerceIn(1, 100)
+        val format = params.optString("format", "png")
+        val result = when (format) {
+            "jpeg" -> screen.capture(maxWidth, quality)?.let {
+                imageResult(it.width, it.height, "image/jpeg", it.jpegBytes)
+            }
+            "png" -> screen.capturePng(maxWidth)?.let {
+                imageResult(it.width, it.height, "image/png", it.bytes)
+            }
+            else -> throw HostRpcError("invalid_params", "不支持请求的截图格式")
+        }
+        return result ?: throw HostRpcError("screen_not_ready", "屏幕共享画面尚未就绪，请重试")
+    }
+
+    private suspend fun imageResult(width: Int, height: Int, mime: String, bytes: ByteArray) =
+        withContext(Dispatchers.Default) {
+            JSONObject().put("displayIndex", 0).put("width", width).put("height", height)
+                .put("mimeType", mime).put("base64", Base64.encodeToString(bytes, Base64.NO_WRAP))
+        }
+
+    private fun systemInfo(context: Context): JSONObject {
+        val config = requireNotNull(configuration)
+        val memory = ActivityManager.MemoryInfo()
+        requireNotNull(context.getSystemService(ActivityManager::class.java)).getMemoryInfo(memory)
+        val device = HostProtocol.device(config.device)
+            .put("online", state.value.connected).put("lastSeenAt", System.currentTimeMillis())
+            .put("grantedScopes", JSONArray(state.value.activeSession?.grantedScopes.orEmpty()))
+        return JSONObject()
+            .put("device", device).put("uptimeSec", SystemClock.elapsedRealtime() / 1_000)
+            .put("cpuModel", if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else Build.HARDWARE)
+            .put("cpuCores", Runtime.getRuntime().availableProcessors())
+            .put("totalMemMb", memory.totalMem / (1024 * 1024)).put("freeMemMb", memory.availMem / (1024 * 1024))
+            .put("displays", displays(context))
+    }
+
+    private fun displays(context: Context): JSONArray {
+        val metrics = physicalDisplayMetrics(context)
+        return JSONArray().put(JSONObject().put("index", 0).put("name", "Android")
+            .put("primary", true).put("x", 0).put("y", 0)
+            .put("width", metrics.widthPixels).put("height", metrics.heightPixels).put("isVirtual", false))
+    }
+}

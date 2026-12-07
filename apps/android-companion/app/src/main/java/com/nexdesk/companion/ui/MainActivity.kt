@@ -27,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
@@ -76,6 +77,7 @@ import kotlinx.coroutines.launch
 
 private enum class MainTab(val label: String) {
     REMOTE("远程控制"),
+    HOST("被控共享"),
     MESH("异地联机"),
     SETTINGS("设置"),
 }
@@ -323,6 +325,13 @@ private fun NexDeskApp() {
                     colors = navBarColors(),
                 )
                 NavigationBarItem(
+                    selected = currentTab == MainTab.HOST,
+                    onClick = { currentTab = MainTab.HOST },
+                    icon = { Icon(Icons.Rounded.PlayArrow, contentDescription = null) },
+                    label = { Text(MainTab.HOST.label, fontSize = 11.sp) },
+                    colors = navBarColors(),
+                )
+                NavigationBarItem(
                     selected = currentTab == MainTab.MESH,
                     onClick = { currentTab = MainTab.MESH },
                     icon = { Icon(Icons.Rounded.Share, contentDescription = null) },
@@ -348,6 +357,11 @@ private fun NexDeskApp() {
                 MainTab.REMOTE -> RemoteTab(
                     client = client,
                     onOpenSettings = { currentTab = MainTab.SETTINGS },
+                )
+                MainTab.HOST -> HostTab(
+                    client = client,
+                    onOpenSettings = { currentTab = MainTab.SETTINGS },
+                    onToast = { localToast = it },
                 )
                 MainTab.MESH -> MeshTab(
                     client = client,
