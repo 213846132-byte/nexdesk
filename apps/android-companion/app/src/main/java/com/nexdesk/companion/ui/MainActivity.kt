@@ -1,189 +1,754 @@
 package com.nexdesk.companion.ui
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Bolt
-import androidx.compose.material.icons.filled.Cast
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Send
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.nexdesk.companion.data.Device
 import com.nexdesk.companion.data.NexDeskSignalingClient
-import com.nexdesk.companion.stream.ArtemisLauncher
-import kotlinx.coroutines.launch
-import org.json.JSONObject
+import com.nexdesk.companion.data.QuickParsers
+import com.nexdesk.companion.data.SavedHost
+import kotlinx.coroutines.delay
 
-private val Ink = Color(0xFF0A0F16)
-private val Panel = Color(0xFF121B26)
-private val Line = Color(0xFF273647)
-private val Mint = Color(0xFF66E0BF)
-private val Blue = Color(0xFF82B9FF)
-private val Muted = Color(0xFF91A2B5)
+private enum class MainTab(val label: String) {
+    REMOTE("远程控制"),
+    MESH("异地联机"),
+    SETTINGS("设置"),
+}
 
 class MainActivity : ComponentActivity() {
-    private lateinit var signaling: NexDeskSignalingClient
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        signaling = NexDeskSignalingClient(this)
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme(background = Ink, surface = Panel, primary = Mint, secondary = Blue)) {
-                CompanionScreen(signaling, this)
+            NexDeskTheme {
+                NexDeskApp()
             }
         }
     }
-    override fun onDestroy() { if (::signaling.isInitialized) signaling.disconnect(); super.onDestroy() }
 }
 
 @Composable
-private fun CompanionScreen(client: NexDeskSignalingClient, context: Context) {
-    val devices by client.devices.collectAsState()
+private fun NexDeskApp() {
+    val context = LocalContext.current.applicationContext
+    val client = remember { NexDeskSignalingClient(context) }
+
     val connected by client.connected.collectAsState()
-    val status by client.events.collectAsState()
+    val statusText by client.statusText.collectAsState()
+    val lastNotice by client.lastNotice.collectAsState()
     val session by client.session.collectAsState()
-    var url by remember { mutableStateOf("wss://") }
-    var token by remember { mutableStateOf("") }
-    var assistCode by remember { mutableStateOf("") }
-    var pin by remember { mutableStateOf("") }
-    var command by remember { mutableStateOf("Get-ComputerInfo | Select-Object CsName,WindowsVersion") }
-    val scope = rememberCoroutineScope()
-    LaunchedEffect(client) {
-        client.onStreamPrepared = { result ->
-            val launch = ArtemisLauncher.launch(context, result)
-            if (!launch.launched) client.rpc("stream.status")
+
+    var currentTab by remember { mutableStateOf(MainTab.REMOTE) }
+    var localToast by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        val url = client.store.serverUrl.trim()
+        if (url.isNotEmpty()) {
+            client.connect(
+                serverUrl = url,
+                token = client.store.ownerToken.trim().ifEmpty { null },
+                label = client.store.controllerLabel.trim().ifEmpty { null },
+            )
         }
     }
 
-    LazyColumn(Modifier.fillMaxSize().background(Ink).padding(horizontal = 18.dp), contentPadding = PaddingValues(top = 24.dp, bottom = 36.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        item {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                Column {
-                    Text("NEXDESK", color = Mint, fontSize = 13.sp, fontWeight = FontWeight.Bold, letterSpacing = 3.sp)
-                    Text("Remote Operations", color = Color.White, fontSize = 25.sp, fontWeight = FontWeight.SemiBold)
-                }
-                Surface(color = if (connected) Color(0xFF14382F) else Color(0xFF30232A), shape = RoundedCornerShape(18.dp)) {
-                    Text(if (connected) "● ONLINE" else "● OFFLINE", Modifier.padding(horizontal = 12.dp, vertical = 8.dp), color = if (connected) Mint else Color(0xFFFF8A8A), fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                }
-            }
+    DisposableEffect(Unit) {
+        onDispose { client.disconnect() }
+    }
+
+    LaunchedEffect(localToast) {
+        if (localToast != null) {
+            delay(2500L)
+            localToast = null
         }
-        item {
-            SectionCard("SIGNALING · OWN DOMAIN") {
-                OutlinedField(url, { url = it }, "wss://desk.example.com/ws", Modifier.fillMaxWidth())
-                Spacer(Modifier.height(8.dp))
-                OutlinedField(token, { token = it }, "Owner token（临时协助可留空）", Modifier.fillMaxWidth())
-                Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { client.connect(url, token) }, modifier = Modifier.weight(1f)) { Text("连接信令") }
-                    OutlinedButton(onClick = { client.disconnect() }) { Text("断开") }
-                }
-                Text(status, color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
-            }
-        }
-        item {
-            SectionCard("ASSIST CODE · TEMPORARY ACCESS") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedField(assistCode, { assistCode = it }, "9 位协助码", Modifier.weight(1f), KeyboardType.Number)
-                    OutlinedField(pin, { pin = it }, "PIN", Modifier.width(112.dp), KeyboardType.NumberPassword)
-                }
-                Button(onClick = { client.connectAssist(assistCode, pin) }, enabled = connected && assistCode.isNotBlank() && pin.isNotBlank(), modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) { Text("请求临时协助会话") }
-            }
-        }
-        item {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("DEVICES", color = Muted, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp, modifier = Modifier.weight(1f))
-                TextButton(onClick = { client.refreshDevices() }, enabled = connected) { Icon(Icons.Default.Refresh, null); Text("刷新") }
-            }
-        }
-        if (devices.isEmpty()) item { Text("暂无设备。自有设备列表要求 Owner token；临时协助可使用上方协助码。", color = Muted, fontSize = 13.sp) }
-        items(devices, key = { it.deviceId }) { device ->
-            SectionCard(device.name.ifBlank { device.hostname }) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (device.online) "● 在线" else "○ 离线", color = if (device.online) Mint else Muted, fontSize = 12.sp)
-                    Spacer(Modifier.width(10.dp)); Text(device.platform.uppercase(), color = Blue, fontSize = 11.sp)
-                    Spacer(Modifier.weight(1f)); Text("${device.stream.optInt("maxFps", 0)} FPS", color = Muted, fontSize = 11.sp)
-                }
-                device.endpoints.sortedBy { it.priority }.forEach { endpoint ->
-                    val isV6 = endpoint.kind == "ipv6" || endpoint.host.contains(':')
-                    Row(Modifier.fillMaxWidth().padding(top = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Surface(color = if (isV6) Color(0xFF173B44) else Color(0xFF243141), shape = RoundedCornerShape(5.dp)) {
-                            Text(if (isV6) "IPv6" else endpoint.kind.uppercase(), Modifier.padding(horizontal = 7.dp, vertical = 4.dp), color = if (isV6) Mint else Blue, fontSize = 10.sp)
+    }
+
+    // Active remote session takes over the full screen
+    val activeSession = session
+    if (activeSession != null) {
+        RemoteDesktopScreen(
+            client = client,
+            session = activeSession,
+        )
+        return
+    }
+
+    Scaffold(
+        containerColor = NexColors.BgCanvas,
+        topBar = {
+            Surface(
+                color = NexColors.BgCanvas,
+                border = BorderStroke(0.dp, Color.Transparent),
+            ) {
+                Column(modifier = Modifier.statusBarsPadding()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(NexColors.CyanDim),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "N",
+                                    color = NexColors.Cyan,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 16.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                            }
+                            Column {
+                                Text("NexDesk", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    text = statusText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = NexColors.TextMuted,
+                                )
+                            }
                         }
-                        Text("${endpoint.host}:${endpoint.port}", color = Color(0xFFD7E0EA), fontSize = 12.sp, modifier = Modifier.weight(1f).padding(start = 8.dp))
-                        TextButton(onClick = { copyText(context, endpoint.host) }) { Text("复制") }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            NexStatusPill(
+                                label = if (connected) "在线" else "离线",
+                                accent = if (connected) NexColors.Cyan else NexColors.Amber,
+                                background = if (connected) NexColors.CyanDim else NexColors.AmberDim,
+                                showDot = true,
+                            )
+                            IconButton(
+                                onClick = {
+                                    if (connected) {
+                                        client.refreshAll()
+                                    } else {
+                                        val url = client.store.serverUrl.trim()
+                                        if (url.isNotEmpty()) {
+                                            client.connect(
+                                                serverUrl = url,
+                                                token = client.store.ownerToken.trim().ifEmpty { null },
+                                                label = client.store.controllerLabel.trim().ifEmpty { null },
+                                            )
+                                        } else {
+                                            currentTab = MainTab.SETTINGS
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.size(34.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "刷新",
+                                    tint = NexColors.TextSecondary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    val notice = localToast ?: lastNotice
+                    if (!notice.isNullOrBlank()) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 4.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            color = NexColors.BgElevated,
+                            border = BorderStroke(1.dp, NexColors.CyanBorder),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = notice,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = NexColors.TextPrimary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                IconButton(
+                                    onClick = {
+                                        localToast = null
+                                        client.clearNotice()
+                                    },
+                                    modifier = Modifier.size(26.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "关闭",
+                                        tint = NexColors.TextMuted,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(NexColors.Border),
+                    )
+                }
+            }
+        },
+        bottomBar = {
+            NavigationBar(
+                containerColor = NexColors.BgSurface,
+                tonalElevation = 0.dp,
+                modifier = Modifier.navigationBarsPadding(),
+            ) {
+                NavigationBarItem(
+                    selected = currentTab == MainTab.REMOTE,
+                    onClick = { currentTab = MainTab.REMOTE },
+                    icon = { Icon(Icons.Rounded.Home, contentDescription = null) },
+                    label = { Text(MainTab.REMOTE.label, fontSize = 11.sp) },
+                    colors = navBarColors(),
+                )
+                NavigationBarItem(
+                    selected = currentTab == MainTab.MESH,
+                    onClick = { currentTab = MainTab.MESH },
+                    icon = { Icon(Icons.Rounded.Share, contentDescription = null) },
+                    label = { Text(MainTab.MESH.label, fontSize = 11.sp) },
+                    colors = navBarColors(),
+                )
+                NavigationBarItem(
+                    selected = currentTab == MainTab.SETTINGS,
+                    onClick = { currentTab = MainTab.SETTINGS },
+                    icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
+                    label = { Text(MainTab.SETTINGS.label, fontSize = 11.sp) },
+                    colors = navBarColors(),
+                )
+            }
+        },
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+        ) {
+            when (currentTab) {
+                MainTab.REMOTE -> RemoteTab(
+                    client = client,
+                    onOpenSettings = { currentTab = MainTab.SETTINGS },
+                )
+                MainTab.MESH -> MeshTab(
+                    client = client,
+                    onToast = { localToast = it },
+                )
+                MainTab.SETTINGS -> SettingsTab(
+                    client = client,
+                    onToast = { localToast = it },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun navBarColors() = NavigationBarItemDefaults.colors(
+    selectedIconColor = NexColors.Cyan,
+    selectedTextColor = NexColors.Cyan,
+    indicatorColor = NexColors.CyanDim,
+    unselectedIconColor = NexColors.TextMuted,
+    unselectedTextColor = NexColors.TextMuted,
+)
+
+@Composable
+private fun RemoteTab(
+    client: NexDeskSignalingClient,
+    onOpenSettings: () -> Unit,
+) {
+    val connected by client.connected.collectAsState()
+    val savedHosts by client.savedHosts.collectAsState()
+    val devices by client.devices.collectAsState()
+
+    var quickInput by remember { mutableStateOf("") }
+    val parsedQuick = remember(quickInput) { QuickParsers.parseQuickConnect(quickInput) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (!connected) {
+            item {
+                NexCard(
+                    containerColor = NexColors.AmberDim,
+                    borderColor = NexColors.AmberBorder,
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("未连接信令服务", style = MaterialTheme.typography.titleSmall, color = NexColors.Amber)
+                            Text(
+                                text = client.store.serverUrl.ifBlank { "请配置信令服务器地址" },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NexColors.TextSecondary,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onOpenSettings,
+                            border = BorderStroke(1.dp, NexColors.AmberBorder),
+                            shape = RoundedCornerShape(9.dp),
+                        ) {
+                            Text("配置", color = NexColors.Amber, fontSize = 12.sp)
+                        }
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.padding(top = 6.dp)) {
-                    Button(onClick = { client.connectOwned(device.deviceId) }, enabled = connected && device.online, modifier = Modifier.weight(1f)) { Text("连接主控") }
-                    OutlinedButton(onClick = {
-                        val mac = device.macAddresses.firstOrNull()
-                        if (mac != null) client.wakeOnLan(device.deviceId, mac)
-                    }, enabled = connected && session?.device?.deviceId == device.deviceId && device.macAddresses.isNotEmpty()) { Icon(Icons.Default.Bolt, null); Text("WOL") }
-                }
             }
         }
-        if (session != null) item {
-            SectionCard("ACTIVE SESSION · ${session?.device?.name}") {
-                Text("控制权由目标设备授权；高风险指令仍受 Agent 安全护栏约束。", color = Muted, fontSize = 12.sp)
-                Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { client.prepareStream() }, modifier = Modifier.weight(1f)) { Icon(Icons.Default.Cast, null); Text("Artemis 串流") }
-                    OutlinedButton(onClick = { client.closeSession() }) { Text("结束会话") }
-                }
-            }
-        }
+
+        // Single-box paste quick connect
         item {
-            SectionCard("QUICK COMMAND · POWERSHELL / AI") {
-                OutlinedField(command, { command = it }, "PowerShell 指令或自然语言任务", Modifier.fillMaxWidth())
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
-                    Button(onClick = { client.rpc("shell.exec", JSONObject().put("command", command).put("shell", "pwsh")) }, enabled = session != null, modifier = Modifier.weight(1f)) { Icon(Icons.Default.Send, null); Text("发送 PowerShell") }
-                    OutlinedButton(onClick = { client.rpc("shell.exec", JSONObject().put("command", command).put("shell", "pwsh"), actor = "ai:android") }, enabled = session != null) { Text("AI 指令") }
-                    OutlinedButton(onClick = { client.rpc("screen.capture", JSONObject().put("format", "jpeg").put("maxWidth", 1600)) }, enabled = session != null) { Text("截图") }
+            NexCard(borderColor = NexColors.CyanBorder.copy(alpha = 0.7f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("极速直连", style = MaterialTheme.typography.titleMedium)
+                    if (parsedQuick != null) {
+                        NexStatusPill(
+                            label = "${parsedQuick.first} / ${parsedQuick.second}",
+                            accent = NexColors.Cyan,
+                            background = NexColors.CyanDim,
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = quickInput,
+                    onValueChange = { quickInput = it },
+                    placeholder = { Text("粘贴识别码与 6 位验证码") },
+                    colors = nexTextFieldColors(),
+                    singleLine = false,
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Button(
+                        enabled = connected && parsedQuick != null,
+                        onClick = {
+                            val pair = parsedQuick ?: return@Button
+                            client.connectAssist(
+                                assistCode = pair.first,
+                                pin = pair.second,
+                            )
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = NexColors.Cyan,
+                            contentColor = Color(0xFF041411),
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Text("连接", fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
         }
-        item { Text("NEXDESK · IPV6 FIRST · PERMISSIONED CONTROL", color = Color(0xFF586B7E), fontSize = 10.sp, letterSpacing = 1.5.sp, modifier = Modifier.fillMaxWidth().padding(top = 4.dp), textAlign = TextAlign.Center) }
+
+        // Saved trusted hosts
+        item {
+            NexSectionHeader(
+                title = "固定设备",
+                trailing = "${savedHosts.size}",
+            )
+        }
+
+        if (savedHosts.isEmpty()) {
+            item {
+                NexCard(containerColor = NexColors.BgInput) {
+                    Text(
+                        text = "暂无已记住的免码设备",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NexColors.TextMuted,
+                    )
+                }
+            }
+        } else {
+            items(savedHosts, key = { it.deviceId }) { host ->
+                SavedHostCard(
+                    host = host,
+                    connected = connected,
+                    onConnect = { client.connectTrusted(host.deviceId) },
+                    onRemove = { client.removeSavedHost(host.deviceId) },
+                )
+            }
+        }
+
+        // Owner devices
+        if (devices.isNotEmpty()) {
+            item {
+                NexSectionHeader(
+                    title = "自有设备",
+                    trailing = "${devices.count { it.online }}/${devices.size}",
+                )
+            }
+            items(devices, key = { it.deviceId }) { device ->
+                OwnedDeviceCard(
+                    device = device,
+                    connected = connected,
+                    onConnect = { client.connectOwned(device.deviceId) },
+                    onWake = {
+                        val mac = device.macAddresses.firstOrNull() ?: return@OwnedDeviceCard
+                        client.wakeOnLan(device.deviceId, mac)
+                    },
+                )
+            }
+        }
+
+        item { Spacer(modifier = Modifier.height(8.dp)) }
     }
 }
 
 @Composable
-private fun SectionCard(title: String, content: @Composable ColumnScope.() -> Unit) {
-    Surface(color = Panel, shape = RoundedCornerShape(16.dp), border = androidx.compose.foundation.BorderStroke(1.dp, Line)) {
-        Column(Modifier.fillMaxWidth().padding(15.dp)) {
-            Text(title, color = Color(0xFFC6D4E2), fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-            Spacer(Modifier.height(11.dp)); content()
+private fun SavedHostCard(
+    host: SavedHost,
+    connected: Boolean,
+    onConnect: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    NexCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(9.dp)
+                        .clip(CircleShape)
+                        .background(if (host.online) NexColors.Cyan else NexColors.TextMuted),
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(host.name, style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = host.hostname.ifBlank { host.deviceId },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = NexColors.TextMuted,
+                    )
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Button(
+                    enabled = connected && host.online,
+                    onClick = onConnect,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = NexColors.Cyan,
+                        contentColor = Color(0xFF041411),
+                    ),
+                    shape = RoundedCornerShape(9.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                ) {
+                    Text("直连", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+                IconButton(onClick = onRemove, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.Delete,
+                        contentDescription = "移除",
+                        tint = NexColors.TextMuted,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun OutlinedField(value: String, onValueChange: (String) -> Unit, label: String, modifier: Modifier = Modifier, keyboard: KeyboardType = KeyboardType.Text) {
-    OutlinedTextField(value, onValueChange, modifier = modifier, label = { Text(label, fontSize = 12.sp) }, singleLine = true,
-        keyboardOptions = KeyboardOptions(keyboardType = keyboard), colors = OutlinedTextFieldDefaults.colors(focusedTextColor = Color.White, unfocusedTextColor = Color.White, focusedBorderColor = Mint, unfocusedBorderColor = Line, focusedLabelColor = Mint, unfocusedLabelColor = Muted))
+private fun OwnedDeviceCard(
+    device: Device,
+    connected: Boolean,
+    onConnect: () -> Unit,
+    onWake: () -> Unit,
+) {
+    val hasIpv6 = device.endpoints.any { it.kind.contains("ipv6", ignoreCase = true) }
+
+    NexCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(if (device.online) NexColors.Cyan else NexColors.TextMuted),
+                    )
+                    Text(device.name, style = MaterialTheme.typography.titleMedium)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    NexStatusPill(
+                        label = device.platform,
+                        accent = NexColors.TextSecondary,
+                        background = NexColors.BgElevated,
+                    )
+                    if (hasIpv6) {
+                        NexStatusPill(
+                            label = "IPv6",
+                            accent = NexColors.Cyan,
+                            background = NexColors.CyanDim,
+                        )
+                    }
+                    if (device.apolloRunning) {
+                        NexStatusPill(
+                            label = "Apollo",
+                            accent = NexColors.Blue,
+                            background = NexColors.BlueDim,
+                        )
+                    }
+                }
+            }
+
+            if (device.online) {
+                Button(
+                    enabled = connected,
+                    onClick = onConnect,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = NexColors.Cyan,
+                        contentColor = Color(0xFF041411),
+                    ),
+                    shape = RoundedCornerShape(9.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                ) {
+                    Text("连接", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+            } else if (device.macAddresses.isNotEmpty()) {
+                OutlinedButton(
+                    enabled = connected,
+                    onClick = onWake,
+                    border = BorderStroke(1.dp, NexColors.AmberBorder),
+                    shape = RoundedCornerShape(9.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text("唤醒", fontSize = 13.sp, color = NexColors.Amber)
+                }
+            }
+        }
+    }
 }
 
-private fun copyText(context: Context, value: String) {
-    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    clipboard.setPrimaryClip(ClipData.newPlainText("NexDesk address", value))
+@Composable
+private fun SettingsTab(
+    client: NexDeskSignalingClient,
+    onToast: (String) -> Unit,
+) {
+    val connected by client.connected.collectAsState()
+
+    var serverUrl by remember { mutableStateOf(client.store.serverUrl) }
+    var ownerToken by remember { mutableStateOf(client.store.ownerToken) }
+    var controllerLabel by remember { mutableStateOf(client.store.controllerLabel) }
+    var showToken by remember { mutableStateOf(false) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item {
+            NexCard {
+                Text("信令连接", style = MaterialTheme.typography.titleMedium)
+
+                OutlinedTextField(
+                    value = serverUrl,
+                    onValueChange = { serverUrl = it },
+                    label = { Text("信令地址") },
+                    placeholder = { Text("ws://192.168.1.10:18790/ws") },
+                    colors = nexTextFieldColors(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                OutlinedTextField(
+                    value = ownerToken,
+                    onValueChange = { ownerToken = it },
+                    label = { Text("管理员令牌（可选）") },
+                    colors = nexTextFieldColors(),
+                    singleLine = true,
+                    visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        Text(
+                            text = if (showToken) "隐藏" else "显示",
+                            color = NexColors.Cyan,
+                            fontSize = 12.sp,
+                            modifier = Modifier
+                                .clickable { showToken = !showToken }
+                                .padding(horizontal = 10.dp),
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                OutlinedTextField(
+                    value = controllerLabel,
+                    onValueChange = { controllerLabel = it },
+                    label = { Text("本机名称") },
+                    colors = nexTextFieldColors(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        enabled = serverUrl.isNotBlank(),
+                        onClick = {
+                            val cleanUrl = serverUrl.trim()
+                            val cleanToken = ownerToken.trim()
+                            val cleanLabel = controllerLabel.trim().ifEmpty { "Android" }
+                            client.store.serverUrl = cleanUrl
+                            client.store.ownerToken = cleanToken
+                            client.store.controllerLabel = cleanLabel
+                            client.connect(
+                                serverUrl = cleanUrl,
+                                token = cleanToken.ifEmpty { null },
+                                label = cleanLabel,
+                            )
+                            onToast("正在连接信令")
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = NexColors.Cyan,
+                            contentColor = Color(0xFF041411),
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("保存并连接", fontWeight = FontWeight.SemiBold)
+                    }
+
+                    if (connected) {
+                        OutlinedButton(
+                            onClick = {
+                                client.disconnect()
+                                onToast("已断开连接")
+                            },
+                            border = BorderStroke(1.dp, NexColors.DangerBorder),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text("断开", color = NexColors.Danger)
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            NexCard(containerColor = NexColors.BgInput) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("NexDesk Android", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        text = "v0.2.1",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = NexColors.Cyan,
+                    )
+                }
+                Text(
+                    text = "ID: ${client.store.controllerId}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = NexColors.TextMuted,
+                )
+            }
+        }
+    }
 }
-
-
-
-
-

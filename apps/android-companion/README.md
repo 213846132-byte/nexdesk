@@ -1,29 +1,16 @@
 # NexDesk Android Companion
 
-NexDesk 的 Android 主控端原生工程，使用 Kotlin、Jetpack Compose、OkHttp WebSocket，与 `packages/protocol` 的 JSON wire frame 对齐。信令连接支持 `controller.auth`、`devices.list`、`session.connect_owned`、`session.connect_assist` 与 `rpc.request`；内置 `shell.exec`、`stream.prepare`、`power.wol`、`screen.capture` 等方法调用入口。离线设备 WOL 通过信令服 `/api/wol` 使用在线自有设备作为中继，并要求 Owner token。
+NexDesk 原生 Android 主控端（Kotlin + Jetpack Compose + OkHttp），与 `packages/protocol` 协议保持一致。
+
+## 核心能力
+
+- **内置触控远程桌面**：无需额外客户端即可实时查看并触控操作 Windows 桌面，支持双指缩放拖拽、单击/双击/长按右键、滚轮、文字输入、快捷键、远程剪贴板同步、隐私防窥、多屏切换与远程终端。
+- **极速直连与固定设备**：单框粘贴 9 位识别码与 6 位验证码即可发起协助；支持“记住此设备”，下次在固定设备列表一键免码直连。
+- **高刷游戏串流**：支持调用 `stream.prepare` 一键拉起 Artemis / Moonlight 进行高帧率串流。
+- **异地联机桥接**：支持解析与创建 `NXM1-` 邀请码、保存联机房间参数并一键跳转 EasyTier Android 客户端。
 
 ## 构建
 
-- Android Studio：打开 `apps/android-companion/`，安装 Android SDK Platform 37 与 JDK 17，然后在 Gradle 面板运行 `app > Tasks > build > assembleDebug`。
-- 命令行：安装 Gradle 9.6 或兼容版本，并设置 `ANDROID_HOME`，在本目录运行 `gradle :app:assembleDebug`（AGP 9.5.3 需要 Gradle 9.6）。
-- APK：`app/build/outputs/apk/debug/app-debug.apk`。
-- ADB 安装：`adb install -r app/build/outputs/apk/debug/app-debug.apk`。
-
-此目录不携带 Gradle Wrapper；可在 Android Studio 中由 IDE 管理 Gradle，或使用本机已安装的 Gradle。
-
-## 连接与权限
-
-1. 在信令地址中填写自己的 `wss://域名/ws`。只有受信任的开发环境才使用 `ws://`。
-2. 自有设备输入 Owner token 后连接并刷新设备；临时协助可留空 token，填写目标端显示的 9 位协助码与 PIN。
-3. 目标端仍须确认临时协助请求。获得会话后，快捷命令由 NexDesk Agent 的权限与安全护栏执行。
-4. PowerShell 快捷框发送 `shell.exec`。标为 AI 的入口使用 `ai:android` actor，需要目标会话授予 `ai_automation` 范围。
-
-## Artemis / Moonlight
-
-在目标设备已安装 Apollo 且会话成功后，点“Artemis 串流”。客户端读取 `stream.prepare` 返回的 `artemisProfile`，优先使用其 `artemis://connect?...` 或 `art://` 深链，并尝试启动 Artemis (`com.limelight.noir`) 或 Moonlight (`com.limelight`)。两者均未安装或无法处理链接时，会提示安装指引并把 IPv6 主机地址复制到剪贴板。Android 端无法代替目标机安装 Apollo 或虚拟显示驱动。
-
-串流推荐参数为 1920×1080、144 FPS、4:4:4 与虚拟屏；最终能力受 Apollo、GPU、驱动和链路影响。
-
-
-
-
+- **环境要求**：JDK 17、Android SDK Platform 35、Gradle 8.11.1（AGP 8.7.3 / Kotlin 2.1.0）。
+- **本地构建**：在本目录运行 `gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon`。
+- **云端构建**：GitHub Actions 工作流 `.github/workflows/android-release.yml` 会自动执行单元测试、构建并签名发布 `NexDesk-Android.apk`。

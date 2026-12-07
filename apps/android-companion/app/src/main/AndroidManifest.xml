@@ -2,14 +2,26 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <queries><package android:name="com.limelight.noir" /><package android:name="com.limelight" /></queries>
+
+    <queries>
+        <package android:name="com.limelight.noir" />
+        <package android:name="com.limelight" />
+        <package android:name="com.easytier.easytier" />
+        <package android:name="com.kkrainbow.easytier" />
+    </queries>
+
     <application
-        android:theme="@android:style/Theme.Material.NoActionBar"
-        android:label="NexDesk Companion"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="NexDesk"
+        android:theme="@style/Theme.NexDesk"
         android:usesCleartextTraffic="true"
         android:allowBackup="false"
         android:supportsRtl="true">
-        <activity android:name=".ui.MainActivity" android:exported="true">
+        <activity
+            android:name=".ui.MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -17,5 +29,3 @@
         </activity>
     </application>
 </manifest>
-
-

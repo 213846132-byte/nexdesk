@@ -1,0 +1,34 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer subtle emblem ring -->
+    <path
+        android:fillColor="#111C2D"
+        android:strokeColor="#213044"
+        android:strokeWidth="1.5"
+        android:pathData="M54,22A32,32 0 1,1 53.99,22Z" />
+    <!-- Mesh triangle edges -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#4EA1FF"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M54,34L72,66L36,66Z" />
+    <!-- Central lightning / direct-link glyph -->
+    <path
+        android:fillColor="#34E8C6"
+        android:pathData="M56.5,41L46.5,56.5L53.2,56.5L51.5,67L61.5,51.5L54.8,51.5Z" />
+    <!-- Mesh nodes -->
+    <path
+        android:fillColor="#34E8C6"
+        android:pathData="M54,30.5A3.5,3.5 0 1,1 53.99,30.5Z" />
+    <path
+        android:fillColor="#4EA1FF"
+        android:pathData="M72,62.5A3.5,3.5 0 1,1 71.99,62.5Z" />
+    <path
+        android:fillColor="#4EA1FF"
+        android:pathData="M36,62.5A3.5,3.5 0 1,1 35.99,62.5Z" />
+</vector>
