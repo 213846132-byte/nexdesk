@@ -18,6 +18,10 @@ class LocalStore(context: Context) {
         get() = prefs.getString("ownerToken", "").orEmpty()
         set(value) { prefs.edit().putString("ownerToken", value).apply() }
 
+    var updateMirror: String
+        get() = prefs.getString("updateMirror", "").orEmpty()
+        set(value) { prefs.edit().putString("updateMirror", value).apply() }
+
     var controllerLabel: String
         get() = prefs.getString("controllerLabel", null) ?: Build.MODEL ?: "NexDesk Android"
         set(value) { prefs.edit().putString("controllerLabel", value).apply() }

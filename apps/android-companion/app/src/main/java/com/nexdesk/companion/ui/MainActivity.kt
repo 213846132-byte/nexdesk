@@ -34,6 +34,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -50,6 +51,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,11 +64,15 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.nexdesk.companion.data.AppUpdater
 import com.nexdesk.companion.data.Device
+import com.nexdesk.companion.data.InstallOutcome
 import com.nexdesk.companion.data.NexDeskSignalingClient
 import com.nexdesk.companion.data.QuickParsers
 import com.nexdesk.companion.data.SavedHost
+import com.nexdesk.companion.data.UpdateState
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private enum class MainTab(val label: String) {
     REMOTE("远程控制"),
@@ -87,16 +93,21 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun NexDeskApp() {
-    val context = LocalContext.current.applicationContext
+    val activityContext = LocalContext.current
+    val context = activityContext.applicationContext
+    val scope = rememberCoroutineScope()
     val client = remember { NexDeskSignalingClient(context) }
+    val updater = remember { AppUpdater(context, client.store) }
 
     val connected by client.connected.collectAsState()
     val statusText by client.statusText.collectAsState()
     val lastNotice by client.lastNotice.collectAsState()
     val session by client.session.collectAsState()
+    val updateState by updater.state.collectAsState()
 
     var currentTab by remember { mutableStateOf(MainTab.REMOTE) }
     var localToast by remember { mutableStateOf<String?>(null) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         val url = client.store.serverUrl.trim()
@@ -107,6 +118,7 @@ private fun NexDeskApp() {
                 label = client.store.controllerLabel.trim().ifEmpty { null },
             )
         }
+        launch { updater.checkForUpdates(silent = true) }
     }
 
     DisposableEffect(Unit) {
@@ -254,6 +266,40 @@ private fun NexDeskApp() {
                         }
                     }
 
+                    val availableUpdate = updateState as? UpdateState.Available
+                    if (availableUpdate != null && !showUpdateDialog) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 4.dp)
+                                .clickable { showUpdateDialog = true },
+                            shape = RoundedCornerShape(10.dp),
+                            color = NexColors.CyanDim,
+                            border = BorderStroke(1.dp, NexColors.CyanBorder),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "发现新版本 v${availableUpdate.release.versionName}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = NexColors.Cyan,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = "立即更新",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = NexColors.TextPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -309,10 +355,30 @@ private fun NexDeskApp() {
                 )
                 MainTab.SETTINGS -> SettingsTab(
                     client = client,
+                    updater = updater,
+                    onOpenUpdateDialog = { showUpdateDialog = true },
                     onToast = { localToast = it },
                 )
             }
         }
+    }
+
+    if (showUpdateDialog) {
+        UpdateDialog(
+            state = updateState,
+            currentVersion = updater.currentVersionName,
+            onStartDownload = { release ->
+                scope.launch { updater.downloadUpdate(release) }
+            },
+            onInstall = { apkFile ->
+                when (updater.installApk(activityContext, apkFile)) {
+                    InstallOutcome.LAUNCHED -> showUpdateDialog = false
+                    InstallOutcome.NEEDS_PERMISSION -> localToast = "请允许安装未知应用后再次点击安装"
+                    InstallOutcome.FAILED -> localToast = "无法唤起安装器"
+                }
+            },
+            onDismiss = { showUpdateDialog = false },
+        )
     }
 }
 
@@ -629,13 +695,19 @@ private fun OwnedDeviceCard(
 @Composable
 private fun SettingsTab(
     client: NexDeskSignalingClient,
+    updater: AppUpdater,
+    onOpenUpdateDialog: () -> Unit,
     onToast: (String) -> Unit,
 ) {
+    val activityContext = LocalContext.current
+    val scope = rememberCoroutineScope()
     val connected by client.connected.collectAsState()
+    val updateState by updater.state.collectAsState()
 
     var serverUrl by remember { mutableStateOf(client.store.serverUrl) }
     var ownerToken by remember { mutableStateOf(client.store.ownerToken) }
     var controllerLabel by remember { mutableStateOf(client.store.controllerLabel) }
+    var updateMirror by remember { mutableStateOf(client.store.updateMirror) }
     var showToken by remember { mutableStateOf(false) }
 
     LazyColumn(
@@ -730,24 +802,184 @@ private fun SettingsTab(
         }
 
         item {
-            NexCard(containerColor = NexColors.BgInput) {
+            NexCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("NexDesk Android", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        text = "v0.2.1",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = NexColors.Cyan,
+                    Text("应用更新", style = MaterialTheme.typography.titleMedium)
+                    NexStatusPill(
+                        label = "v${updater.currentVersionName}",
+                        accent = NexColors.Cyan,
+                        background = NexColors.CyanDim,
                     )
                 }
-                Text(
-                    text = "ID: ${client.store.controllerId}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = NexColors.TextMuted,
+
+                when (val s = updateState) {
+                    is UpdateState.Idle -> {
+                        Text(
+                            text = "ID: ${client.store.controllerId}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = NexColors.TextMuted,
+                        )
+                    }
+                    is UpdateState.Checking -> {
+                        LinearProgressIndicator(
+                            color = NexColors.Cyan,
+                            trackColor = NexColors.BgElevated,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text("正在检查新版本…", style = MaterialTheme.typography.labelSmall, color = NexColors.Cyan)
+                    }
+                    is UpdateState.UpToDate -> {
+                        Text(
+                            text = "已是最新版本（v${s.currentVersion}）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = NexColors.Cyan,
+                        )
+                    }
+                    is UpdateState.Available -> {
+                        Text(
+                            text = "发现新版本 v${s.release.versionName}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = NexColors.Cyan,
+                        )
+                    }
+                    is UpdateState.Downloading -> {
+                        val ratio = if (s.totalBytes > 0L) {
+                            (s.bytesRead.toFloat() / s.totalBytes.toFloat()).coerceIn(0f, 1f)
+                        } else {
+                            -1f
+                        }
+                        if (ratio >= 0f) {
+                            LinearProgressIndicator(
+                                progress = { ratio },
+                                color = NexColors.Cyan,
+                                trackColor = NexColors.BgElevated,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Text(
+                                text = "下载中 ${formatBytes(s.bytesRead)} / ${formatBytes(s.totalBytes)} (${(ratio * 100).toInt()}%)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NexColors.Cyan,
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                color = NexColors.Cyan,
+                                trackColor = NexColors.BgElevated,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Text(
+                                text = "下载中 ${formatBytes(s.bytesRead)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NexColors.Cyan,
+                            )
+                        }
+                    }
+                    is UpdateState.Verifying -> {
+                        LinearProgressIndicator(
+                            color = NexColors.Blue,
+                            trackColor = NexColors.BgElevated,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text("正在校验安装包…", style = MaterialTheme.typography.labelSmall, color = NexColors.Blue)
+                    }
+                    is UpdateState.ReadyToInstall -> {
+                        Text(
+                            text = "v${s.release.versionName} 已下载完成",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = NexColors.Cyan,
+                        )
+                    }
+                    is UpdateState.Error -> {
+                        Text(
+                            text = s.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = NexColors.Danger,
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = updateMirror,
+                    onValueChange = { updateMirror = it },
+                    label = { Text("更新源 / 加速前缀（可选）") },
+                    placeholder = { Text("留空走 GitHub 官方，或填加速前缀 / 清单 URL") },
+                    colors = nexTextFieldColors(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
                 )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    when (val s = updateState) {
+                        is UpdateState.Available -> {
+                            Button(
+                                onClick = {
+                                    client.store.updateMirror = updateMirror.trim()
+                                    onOpenUpdateDialog()
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = NexColors.Cyan,
+                                    contentColor = Color(0xFF041411),
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("查看并下载 v${s.release.versionName}", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        is UpdateState.ReadyToInstall -> {
+                            Button(
+                                onClick = {
+                                    when (updater.installApk(activityContext, s.apkFile)) {
+                                        InstallOutcome.LAUNCHED -> Unit
+                                        InstallOutcome.NEEDS_PERMISSION -> onToast("请允许安装未知应用后再次点击安装")
+                                        InstallOutcome.FAILED -> onToast("无法唤起安装器")
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = NexColors.Cyan,
+                                    contentColor = Color(0xFF041411),
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("立即安装 v${s.release.versionName}", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        else -> {
+                            val busy = s is UpdateState.Checking || s is UpdateState.Downloading || s is UpdateState.Verifying
+                            Button(
+                                enabled = !busy,
+                                onClick = {
+                                    client.store.updateMirror = updateMirror.trim()
+                                    updater.clearError()
+                                    scope.launch { updater.checkForUpdates(silent = false) }
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = NexColors.Cyan,
+                                    contentColor = Color(0xFF041411),
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(if (busy) "处理中…" else "检查更新", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            client.store.updateMirror = updateMirror.trim()
+                            onToast("更新源已保存")
+                        },
+                        border = BorderStroke(1.dp, NexColors.BorderStrong),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Text("保存源", color = NexColors.TextPrimary)
+                    }
+                }
             }
         }
     }

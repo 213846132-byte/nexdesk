@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: GitHub Release tag for the APK
+        description: GitHub Release tag for the APK (defaults to the Android version)
         required: false
         type: string
         default: ''
@@ -34,14 +34,69 @@ jobs:
         with:
           gradle-version: '8.11.1'
 
+      - name: Prepare Android release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PATH: ${{ runner.temp }}/nexdesk-release.jks
+        run: |
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" ]]; then
+            umask 077
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            test -s "$KEYSTORE_PATH"
+            printf 'ANDROID_KEYSTORE_PATH=%s\n' "$KEYSTORE_PATH" >> "$GITHUB_ENV"
+          fi
+
       - name: Test and assemble Android APK
         working-directory: apps/android-companion
-        run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: gradle :app:testDebugUnitTest :app:assembleRelease --no-daemon
 
-      - name: Stage APK and checksum
+      - name: Stage APK, checksum and update manifest
+        id: stage
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
+          RELEASE_NOTES: ${{ github.event.release.body }}
         run: |
-          cp apps/android-companion/app/build/outputs/apk/debug/app-debug.apk NexDesk-Android.apk
+          apk_dir=apps/android-companion/app/build/outputs/apk/release
+          apk="$apk_dir/app-release.apk"
+          if [[ ! -f "$apk" && -z "${ANDROID_KEYSTORE_PATH:-}" ]]; then
+            apk="$apk_dir/app-release-unsigned.apk"
+          fi
+          cp "$apk" NexDesk-Android.apk
           sha256sum NexDesk-Android.apk > NexDesk-Android.apk.sha256
+
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+          from urllib.parse import quote
+
+          gradle_file = Path("apps/android-companion/app/build.gradle.kts").read_text(encoding="utf-8")
+          version_code = int(re.search(r"^[ \t]*versionCode[ \t]*=[ \t]*(\d+)[ \t]*$", gradle_file, re.MULTILINE)[1])
+          version_name = re.search(r'^[ \t]*versionName[ \t]*=[ \t]*"([^"]+)"[ \t]*$', gradle_file, re.MULTILINE)[1]
+
+          tag = os.environ.get("RELEASE_TAG") or f"v{version_name}"
+          apk = Path("NexDesk-Android.apk")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          manifest = {
+              "versionName": version_name,
+              "versionCode": version_code,
+              "tagName": tag,
+              "apkUrl": f"https://github.com/{repo}/releases/download/{quote(tag, safe='')}/{apk.name}",
+              "sha256": Path(f"{apk.name}.sha256").read_text(encoding="utf-8").split()[0],
+              "sizeBytes": apk.stat().st_size,
+              "notes": os.environ.get("RELEASE_NOTES") or f"NexDesk Android {version_name}",
+          }
+          Path("android-update.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          if "\r" in tag or "\n" in tag:
+              raise ValueError("Release tag must be a single line")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"tag={tag}", file=output)
+          PY
 
       - uses: actions/upload-artifact@v4
         with:
@@ -50,15 +105,16 @@ jobs:
           path: |
             NexDesk-Android.apk
             NexDesk-Android.apk.sha256
+            android-update.json
 
-      - name: Upload APK to GitHub Release
-        if: github.event_name == 'release' || inputs.release_tag != ''
+      - name: Upload Android assets to GitHub Release
+        if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
+          RELEASE_TAG: ${{ steps.stage.outputs.tag }}
         run: |
           if ! gh release view -- "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release create --target "$GITHUB_SHA" --generate-notes -- "$RELEASE_TAG" ||
               gh release view -- "$RELEASE_TAG" >/dev/null
           fi
-          gh release upload --clobber -- "$RELEASE_TAG" NexDesk-Android.apk NexDesk-Android.apk.sha256
+          gh release upload --clobber -- "$RELEASE_TAG" NexDesk-Android.apk NexDesk-Android.apk.sha256 android-update.json
