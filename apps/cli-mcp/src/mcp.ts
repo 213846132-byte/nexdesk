@@ -3,24 +3,86 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import type { PermissionScope } from '@nexdesk/protocol';
-import { loadConfig } from './config.js';
+import type { DeviceInfo, PermissionScope, RpcMethod, RpcMethodMap, SavedHostRecord, ScreenCaptureResult } from '@nexdesk/protocol';
+import { listSavedHosts, loadConfig, upsertSavedHost } from './config.js';
 import {
   NexDeskClient,
   NexDeskClientError,
   coercePermissionScopes,
+  pullFile,
+  pushFile,
   type ActiveSession,
 } from './client.js';
 import { getMeshStatus } from './mesh.js';
 
 const MCP_VERSION = '0.1.0';
 const AI_ACTOR = 'ai:mcp';
+const DEFAULT_RPC_TIMEOUT_MS = 30_000;
+const TRANSFER_TIMEOUT_MS = 120_000;
 
 const config = loadConfig();
 const sessions = new Map<string, ActiveSession>();
 let lastSessionId: string | null = null;
 let client: NexDeskClient | null = null;
 let connecting: Promise<NexDeskClient> | null = null;
+let gatewayUrl: string | undefined;
+
+interface GatewayStatus {
+  serverUrl: string;
+  activeSessions: ActiveSession[];
+}
+
+type SavedHostView = SavedHostRecord & { online: boolean; device?: DeviceInfo };
+
+async function probeGateway(): Promise<string | undefined> {
+  if (process.env.NEXDESK_MCP_NO_GATEWAY === '1') return undefined;
+  const url = (process.env.NEXDESK_GATEWAY_URL?.trim() || 'http://127.0.0.1:18792').replace(/\/+$/, '');
+  try {
+    const response = await fetch(url + '/api/status', {
+      signal: AbortSignal.timeout(500),
+      redirect: 'error',
+    });
+    if (response.status !== 200) return undefined;
+    const status = await response.json() as GatewayStatus;
+    if (status.serverUrl === config.serverUrl && Array.isArray(status.activeSessions)) return url;
+  } catch {
+    // A standalone MCP client can connect even when the desktop Gateway is offline.
+  }
+  return undefined;
+}
+
+async function gatewayRequest<T>(path: string, body?: object, timeoutMs = 45_000): Promise<T> {
+  const response = await fetch(gatewayUrl + path, {
+    method: body ? 'POST' : 'GET',
+    headers: {
+      'X-NexDesk-Server': config.serverUrl,
+      ...(body ? { 'Content-Type': 'application/json' } : {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(timeoutMs),
+    redirect: 'error',
+  });
+  if (!response.ok) {
+    const result = await response.json().catch(() => undefined) as {
+      error?: { code?: string; message?: string; riskLevel?: 'confirm' | 'blocked' };
+    } | undefined;
+    const error = result?.error;
+    throw new NexDeskClientError(
+      error?.code ?? 'GATEWAY_HTTP_ERROR',
+      error?.message ?? `Gateway HTTP ${response.status}`,
+      { riskLevel: error?.riskLevel },
+    );
+  }
+  return await response.json() as T;
+}
+
+async function getGatewaySessions(): Promise<ActiveSession[]> {
+  const status = await gatewayRequest<GatewayStatus>('/api/status');
+  if (status.serverUrl !== config.serverUrl) {
+    throw new NexDeskClientError('GATEWAY_SERVER_CHANGED', 'Gateway 已切换到其他信令服');
+  }
+  return status.activeSessions;
+}
 
 function log(message: string): void {
   // MCP stdio 模式下 stdout 专用于协议，所有日志必须走 stderr。
@@ -43,6 +105,18 @@ function createClient(): NexDeskClient {
       lastSessionId = remaining.length > 0 ? (remaining[remaining.length - 1] ?? null) : null;
     }
     log(`会话已关闭: ${info.sessionId} (${info.reason})`);
+  });
+  instance.on('trust.granted', (grant) => {
+    upsertSavedHost({
+      deviceId: grant.deviceId,
+      name: grant.deviceName,
+      hostname: grant.hostname,
+      trustId: grant.trustId,
+      trustToken: grant.trustToken,
+      scopes: grant.scopes,
+      pinnedAt: grant.grantedAt,
+      serverUrl: instance.serverUrl,
+    });
   });
   instance.on('audit', (event) => {
     log(
@@ -81,33 +155,83 @@ async function getClient(): Promise<NexDeskClient> {
   }
 }
 
-function rememberSession(session: ActiveSession): void {
-  sessions.set(session.sessionId, session);
-  lastSessionId = session.sessionId;
-}
-
-function resolveSessionId(explicit?: string): string {
+async function resolveSessionId(explicit?: string, activeSessions?: ActiveSession[]): Promise<string> {
   const cleaned = explicit?.trim();
-  if (cleaned) {
-    return cleaned;
-  }
-  if (lastSessionId && sessions.has(lastSessionId)) {
+  if (cleaned) return cleaned;
+
+  const available = activeSessions ?? (gatewayUrl ? await getGatewaySessions() : [...sessions.values()]);
+  if (lastSessionId && available.some((session) => session.sessionId === lastSessionId)) {
     return lastSessionId;
   }
-  if (sessions.size === 1) {
-    const only = [...sessions.keys()][0];
-    if (only) {
-      return only;
-    }
-  }
-  if (sessions.size === 0) {
-    throw new Error(
-      '当前没有活跃的 NexDesk 会话。请先调用 nexdesk_connect_owned 或 nexdesk_connect_assist。',
-    );
+  if (available.length === 1) return available[0]!.sessionId;
+  if (available.length === 0) {
+    throw new Error('当前没有活跃的 NexDesk 会话。请先连接设备。');
   }
   throw new Error(
-    `存在多个活跃会话，请显式传 sessionId。可用会话: ${[...sessions.keys()].join(', ')}`,
+    `存在多个活跃会话，请显式传 sessionId。可用会话: ${available.map(({ sessionId }) => sessionId).join(', ')}`,
   );
+}
+
+async function rpc<M extends RpcMethod>(
+  sessionId: string,
+  method: M,
+  params: RpcMethodMap[M]['params'],
+  timeoutMs?: number,
+): Promise<RpcMethodMap[M]['result']> {
+  if (gatewayUrl) {
+    return gatewayRequest('/api/rpc', { sessionId, method, params, actor: AI_ACTOR, timeoutMs },
+      (timeoutMs ?? DEFAULT_RPC_TIMEOUT_MS) + 10_000);
+  }
+  return (await getClient()).rpc(sessionId, method, params, AI_ACTOR, timeoutMs);
+}
+
+function savedHostsForServer(): SavedHostRecord[] {
+  return listSavedHosts().filter((host) => !host.serverUrl || host.serverUrl === config.serverUrl);
+}
+
+async function getSavedHosts(): Promise<SavedHostView[]> {
+  if (gatewayUrl) return (await gatewayRequest<{ hosts: SavedHostView[] }>('/api/saved-hosts')).hosts;
+
+  const hosts = savedHostsForServer();
+  if (hosts.length === 0) return [];
+  const credentials = hosts.map(({ deviceId, trustToken }) => ({ deviceId, trustToken }));
+  const devices = await getClient().then((instance) => instance.queryTrustedDevices(credentials)).catch(() => []);
+  const devicesById = new Map(devices.map((device) => [device.deviceId, device]));
+  return hosts.map((host) => {
+    const device = devicesById.get(host.deviceId);
+    return { ...host, online: device?.online ?? false, ...(device ? { device } : {}) };
+  });
+}
+
+function connectedResult(session: ActiveSession, reused = false): CallToolResult {
+  if (!gatewayUrl) sessions.set(session.sessionId, session);
+  lastSessionId = session.sessionId;
+  return textResult({ connected: true, session: summarizeSession(session), ...(reused ? { reused: true } : {}) });
+}
+
+async function connectDevice(
+  kind: 'owned' | 'trusted',
+  deviceId: string,
+  scopes?: PermissionScope[],
+): Promise<CallToolResult> {
+  const available = gatewayUrl ? await getGatewaySessions() : [...sessions.values()];
+  const existing = available.find((session) => session.device.deviceId === deviceId &&
+    scopes?.every((scope) => session.grantedScopes.includes(scope)) !== false);
+  if (existing) return connectedResult(existing, true);
+
+  if (gatewayUrl) {
+    const session = await gatewayRequest<ActiveSession & { reused?: boolean }>(
+      '/api/connect/' + kind, { deviceId, scopes, reuse: true });
+    return connectedResult(session, session.reused);
+  }
+
+  if (kind === 'owned') {
+    return connectedResult(await (await getClient()).connectOwned(deviceId, scopes));
+  }
+
+  const host = savedHostsForServer().find((entry) => entry.deviceId === deviceId);
+  if (!host) throw new NexDeskClientError('SAVED_HOST_NOT_FOUND', '此设备没有保存的信任凭据');
+  return connectedResult(await (await getClient()).connectTrusted(deviceId, host.trustToken, scopes));
 }
 
 function summarizeSession(session: ActiveSession): Record<string, unknown> {
@@ -167,7 +291,7 @@ const sessionIdSchema = z
   .string()
   .min(1)
   .optional()
-  .describe('目标会话 ID。省略时使用最近一次连接的会话。');
+  .describe('目标会话 ID。省略时使用最近一次连接的会话，或 Gateway 中唯一的活跃会话。');
 
 function registerTools(server: McpServer): void {
   server.registerTool(
@@ -193,9 +317,10 @@ function registerTools(server: McpServer): void {
       inputSchema: {},
     },
     withToolErrors(async () => {
-      const instance = await getClient();
-      const devices = await instance.listDevices();
-      return textResult({ devices });
+      const result = gatewayUrl
+        ? await gatewayRequest<{ devices: DeviceInfo[] }>('/api/devices')
+        : { devices: await (await getClient()).listDevices() };
+      return textResult(result);
     }),
   );
 
@@ -215,15 +340,36 @@ function registerTools(server: McpServer): void {
           ),
       },
     },
-    withToolErrors(async ({ deviceId, scopes }) => {
-      const instance = await getClient();
-      const session = await instance.connectOwned(
-        deviceId,
-        scopes ? coercePermissionScopes(scopes) : undefined,
-      );
-      rememberSession(session);
-      return textResult({ connected: true, session: summarizeSession(session) });
+    withToolErrors(async ({ deviceId, scopes }) =>
+      connectDevice('owned', deviceId.trim(), coercePermissionScopes(scopes))),
+  );
+
+  server.registerTool(
+    'nexdesk_saved_hosts',
+    {
+      title: '长期信任设备列表',
+      description: '列出本机已保存的长期信任设备及其在线状态和已授权权限。',
+      inputSchema: {},
+      annotations: { readOnlyHint: true },
+    },
+    withToolErrors(async () => {
+      const hosts = await getSavedHosts();
+      return textResult({ hosts: hosts.map(({ trustToken: _trustToken, ...host }) => host) });
     }),
+  );
+
+  server.registerTool(
+    'nexdesk_connect_trusted',
+    {
+      title: '连接长期信任设备',
+      description: '连接已保存长期信任的设备，或复用该设备已有且满足所需权限的会话。',
+      inputSchema: {
+        deviceId: z.string().min(1).describe('nexdesk_saved_hosts 返回的 deviceId'),
+        scopes: z.array(scopeSchema).optional().describe('可选的权限范围，省略时使用信任授权范围。'),
+      },
+    },
+    withToolErrors(async ({ deviceId, scopes }) =>
+      connectDevice('trusted', deviceId.trim(), scopes)),
   );
 
   server.registerTool(
@@ -244,14 +390,10 @@ function registerTools(server: McpServer): void {
       },
     },
     withToolErrors(async ({ assistCode, pin, scopes }) => {
-      const instance = await getClient();
-      const session = await instance.connectAssist(
-        assistCode,
-        pin,
-        scopes ? coercePermissionScopes(scopes) : undefined,
-      );
-      rememberSession(session);
-      return textResult({ connected: true, session: summarizeSession(session) });
+      const session = gatewayUrl
+        ? await gatewayRequest<ActiveSession>('/api/connect/assist', { assistCode, pin, scopes }, 105_000)
+        : await (await getClient()).connectAssist(assistCode, pin, coercePermissionScopes(scopes));
+      return connectedResult(session);
     }),
   );
 
@@ -266,13 +408,13 @@ function registerTools(server: McpServer): void {
       },
     },
     withToolErrors(async ({ sessionId, reason }) => {
-      const target = resolveSessionId(sessionId);
-      const instance = await getClient();
-      await instance.disconnect(target, reason ?? 'AI 通过 MCP 主动断开');
-      sessions.delete(target);
-      if (lastSessionId === target) {
-        const remaining = [...sessions.keys()];
-        lastSessionId = remaining.length > 0 ? (remaining[remaining.length - 1] ?? null) : null;
+      const target = await resolveSessionId(sessionId);
+      const message = reason ?? 'AI 通过 MCP 主动断开';
+      if (gatewayUrl) {
+        await gatewayRequest('/api/disconnect', { sessionId: target, reason: message });
+        if (lastSessionId === target) lastSessionId = null;
+      } else {
+        await (await getClient()).disconnect(target, message);
       }
       return textResult({ disconnected: true, sessionId: target });
     }),
@@ -289,8 +431,7 @@ function registerTools(server: McpServer): void {
       inputSchema: { sessionId: sessionIdSchema },
     },
     withToolErrors(async ({ sessionId }) => {
-      const instance = await getClient();
-      const result = await instance.rpc(resolveSessionId(sessionId), 'sys.info', {}, AI_ACTOR);
+      const result = await rpc(await resolveSessionId(sessionId), 'sys.info', {});
       return textResult(result);
     }),
   );
@@ -311,10 +452,9 @@ function registerTools(server: McpServer): void {
       },
     },
     withToolErrors(async ({ command, shell, cwd, timeoutMs, env, sessionId }) => {
-      const instance = await getClient();
       const executionTimeout = timeoutMs ?? 120_000;
-      const result = await instance.rpc(
-        resolveSessionId(sessionId),
+      const result = await rpc(
+        await resolveSessionId(sessionId),
         'shell.exec',
         {
           command,
@@ -323,7 +463,6 @@ function registerTools(server: McpServer): void {
           ...(timeoutMs ? { timeoutMs } : {}),
           ...(env ? { env } : {}),
         },
-        AI_ACTOR,
         executionTimeout + 10_000,
       );
       return textResult(result, result.exitCode !== 0);
@@ -345,12 +484,10 @@ function registerTools(server: McpServer): void {
       },
     },
     withToolErrors(async ({ path, includeHidden, sessionId }) => {
-      const instance = await getClient();
-      const result = await instance.rpc(
-        resolveSessionId(sessionId),
+      const result = await rpc(
+        await resolveSessionId(sessionId),
         'fs.list',
         { path, ...(includeHidden !== undefined ? { includeHidden } : {}) },
-        AI_ACTOR,
       );
       return textResult(result);
     }),
@@ -369,16 +506,14 @@ function registerTools(server: McpServer): void {
       },
     },
     withToolErrors(async ({ path, encoding, maxBytes, sessionId }) => {
-      const instance = await getClient();
-      const result = await instance.rpc(
-        resolveSessionId(sessionId),
+      const result = await rpc(
+        await resolveSessionId(sessionId),
         'fs.read',
         {
           path,
           ...(encoding ? { encoding } : {}),
           ...(maxBytes ? { maxBytes } : {}),
         },
-        AI_ACTOR,
         120_000,
       );
       return textResult(result);
@@ -400,9 +535,8 @@ function registerTools(server: McpServer): void {
       },
     },
     withToolErrors(async ({ path, content, encoding, createDirs, append, sessionId }) => {
-      const instance = await getClient();
-      const result = await instance.rpc(
-        resolveSessionId(sessionId),
+      const result = await rpc(
+        await resolveSessionId(sessionId),
         'fs.write',
         {
           path,
@@ -411,7 +545,6 @@ function registerTools(server: McpServer): void {
           ...(createDirs !== undefined ? { createDirs } : {}),
           ...(append !== undefined ? { append } : {}),
         },
-        AI_ACTOR,
         120_000,
       );
       return textResult(result);
@@ -431,13 +564,9 @@ function registerTools(server: McpServer): void {
       },
     },
     withToolErrors(async ({ localPath, remotePath, sessionId }) => {
-      const instance = await getClient();
-      const result = await instance.pushFile(
-        resolveSessionId(sessionId),
-        localPath,
-        remotePath,
-        AI_ACTOR,
-      );
+      const target = await resolveSessionId(sessionId);
+      const result = await pushFile(localPath, remotePath, (params) =>
+        rpc(target, 'fs.upload_chunk', params, TRANSFER_TIMEOUT_MS));
       return textResult(result);
     }),
   );
@@ -455,13 +584,9 @@ function registerTools(server: McpServer): void {
       },
     },
     withToolErrors(async ({ remotePath, localPath, sessionId }) => {
-      const instance = await getClient();
-      const result = await instance.pullFile(
-        resolveSessionId(sessionId),
-        remotePath,
-        localPath,
-        AI_ACTOR,
-      );
+      const target = await resolveSessionId(sessionId);
+      const result = await pullFile(remotePath, localPath, (params) =>
+        rpc(target, 'fs.download_chunk', params, TRANSFER_TIMEOUT_MS));
       return textResult(result);
     }),
   );
@@ -483,9 +608,8 @@ function registerTools(server: McpServer): void {
       },
     },
     withToolErrors(async ({ displayIndex, format, quality, maxWidth, sessionId }) => {
-      const instance = await getClient();
-      const result = await instance.rpc(
-        resolveSessionId(sessionId),
+      const result = await rpc(
+        await resolveSessionId(sessionId),
         'screen.capture',
         {
           ...(displayIndex !== undefined ? { displayIndex } : {}),
@@ -493,19 +617,26 @@ function registerTools(server: McpServer): void {
           ...(quality !== undefined ? { quality } : {}),
           ...(maxWidth !== undefined ? { maxWidth } : {}),
         },
-        AI_ACTOR,
         60_000,
-      );
+      ) as ScreenCaptureResult | {
+        width: number;
+        height: number;
+        format: 'png' | 'jpeg';
+        dataBase64: string;
+      };
+      const mimeType = 'mimeType' in result ? result.mimeType : `image/${result.format}`;
+      const data = 'base64' in result ? result.base64 : result.dataBase64;
+      const display = 'displayIndex' in result ? `display=${result.displayIndex}, ` : '';
       return {
         content: [
           {
             type: 'image',
-            data: result.base64,
-            mimeType: result.mimeType,
+            data,
+            mimeType,
           },
           {
             type: 'text',
-            text: `远端屏幕截图: display=${result.displayIndex}, ${result.width}x${result.height}, ${result.mimeType}`,
+            text: `远端屏幕截图: ${display}${result.width}x${result.height}, ${mimeType}`,
           },
         ],
       };
@@ -520,12 +651,10 @@ function registerTools(server: McpServer): void {
       inputSchema: { sessionId: sessionIdSchema },
     },
     withToolErrors(async ({ sessionId }) => {
-      const instance = await getClient();
-      const result = await instance.rpc(
-        resolveSessionId(sessionId),
+      const result = await rpc(
+        await resolveSessionId(sessionId),
         'ui.windows',
         {},
-        AI_ACTOR,
       );
       return textResult(result);
     }),
@@ -536,7 +665,7 @@ function registerTools(server: McpServer): void {
     {
       title: '远端 UI 控件树',
       description:
-        '读取远端 Windows UI Automation 控件树，用于定位按钮/输入框等元素坐标。可用窗口句柄限定范围。',
+        '读取 Windows UI Automation 或 Android Accessibility 控件树，用于定位界面元素。Windows 可用窗口句柄限定范围。',
       inputSchema: {
         windowHandle: z.string().optional().describe('目标窗口句柄（来自 nexdesk_ui_windows）'),
         maxDepth: z.number().int().min(1).max(50).optional().describe('最大递归深度'),
@@ -544,15 +673,13 @@ function registerTools(server: McpServer): void {
       },
     },
     withToolErrors(async ({ windowHandle, maxDepth, sessionId }) => {
-      const instance = await getClient();
-      const result = await instance.rpc(
-        resolveSessionId(sessionId),
+      const result = await rpc(
+        await resolveSessionId(sessionId),
         'ui.tree',
         {
           ...(windowHandle ? { windowHandle } : {}),
           ...(maxDepth ? { maxDepth } : {}),
         },
-        AI_ACTOR,
       );
       return textResult(result);
     }),
@@ -575,9 +702,8 @@ function registerTools(server: McpServer): void {
       },
     },
     withToolErrors(async ({ x, y, button, doubleClick, sessionId }) => {
-      const instance = await getClient();
-      const result = await instance.rpc(
-        resolveSessionId(sessionId),
+      const result = await rpc(
+        await resolveSessionId(sessionId),
         'input.click',
         {
           x,
@@ -585,7 +711,6 @@ function registerTools(server: McpServer): void {
           ...(button ? { button } : {}),
           ...(doubleClick !== undefined ? { doubleClick } : {}),
         },
-        AI_ACTOR,
       );
       return textResult(result);
     }),
@@ -603,12 +728,10 @@ function registerTools(server: McpServer): void {
       },
     },
     withToolErrors(async ({ text, pressEnter, sessionId }) => {
-      const instance = await getClient();
-      const result = await instance.rpc(
-        resolveSessionId(sessionId),
+      const result = await rpc(
+        await resolveSessionId(sessionId),
         'input.type',
         { text, ...(pressEnter !== undefined ? { pressEnter } : {}) },
-        AI_ACTOR,
       );
       return textResult(result);
     }),
@@ -625,12 +748,239 @@ function registerTools(server: McpServer): void {
       },
     },
     withToolErrors(async ({ keys, sessionId }) => {
-      const instance = await getClient();
-      const result = await instance.rpc(
-        resolveSessionId(sessionId),
+      const result = await rpc(
+        await resolveSessionId(sessionId),
         'input.hotkey',
         { keys },
-        AI_ACTOR,
+      );
+      return textResult(result);
+    }),
+  );
+
+  // ------------------------------------------------------------
+  // Android 极速语义操控（零截图闭环）
+  // ------------------------------------------------------------
+  server.registerTool(
+    'nexdesk_ui_summary',
+    {
+      title: '远端紧凑交互界面摘要',
+      description:
+        '（Android 推荐优先使用）仅提取可见、可交互或带文字的控件紧凑摘要与中心坐标，体积小、无需截图即可快速认出按钮与输入框。',
+      inputSchema: {
+        windowHandle: z.string().optional().describe('可选窗口句柄'),
+        maxNodes: z.number().int().min(1).max(300).optional().describe('最大返回控件数，默认 120'),
+        sessionId: sessionIdSchema,
+      },
+    },
+    withToolErrors(async ({ windowHandle, maxNodes, sessionId }) => {
+      const result = await rpc(
+        await resolveSessionId(sessionId),
+        'ui.summary',
+        {
+          ...(windowHandle ? { windowHandle } : {}),
+          ...(maxNodes !== undefined ? { maxNodes } : {}),
+        },
+      );
+      return textResult(result);
+    }),
+  );
+
+  server.registerTool(
+    'nexdesk_ui_wait',
+    {
+      title: '等待目标控件或文本出现',
+      description: '在远端本地轮询等待指定文字、描述、resourceId 或包名出现（零网络开销），并带回最新界面摘要。',
+      inputSchema: {
+        text: z.string().optional().describe('要等待的控件文字'),
+        description: z.string().optional().describe('要等待的 contentDescription'),
+        resourceId: z.string().optional().describe('要等待的 viewIdResourceName'),
+        packageName: z.string().optional().describe('要等待的前台应用包名'),
+        exact: z.boolean().optional().describe('是否精确匹配（默认模糊包含）'),
+        timeoutMs: z.number().int().min(200).max(15000).optional().describe('超时毫秒，默认 5000'),
+        intervalMs: z.number().int().min(100).max(1000).optional().describe('本地轮询间隔毫秒，默认 250'),
+        maxNodes: z.number().int().min(1).max(300).optional(),
+        windowHandle: z.string().optional(),
+        sessionId: sessionIdSchema,
+      },
+    },
+    withToolErrors(async ({ text, description, resourceId, packageName, exact, timeoutMs, intervalMs, maxNodes, windowHandle, sessionId }) => {
+      const result = await rpc(
+        await resolveSessionId(sessionId),
+        'ui.wait',
+        {
+          ...(text ? { text } : {}),
+          ...(description ? { description } : {}),
+          ...(resourceId ? { resourceId } : {}),
+          ...(packageName ? { packageName } : {}),
+          ...(exact !== undefined ? { exact } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(intervalMs !== undefined ? { intervalMs } : {}),
+          ...(maxNodes !== undefined ? { maxNodes } : {}),
+          ...(windowHandle ? { windowHandle } : {}),
+        },
+        (timeoutMs ?? 5000) + 5000,
+      );
+      return textResult(result);
+    }),
+  );
+
+  server.registerTool(
+    'nexdesk_tap_target',
+    {
+      title: '按语义直接点击控件',
+      description:
+        '按文字、contentDescription 或 resourceId 直接定位并点击/长按远端控件，默认等待动画稳态后带回新界面摘要（一轮闭环，无需再截图）。',
+      inputSchema: {
+        text: z.string().optional().describe('目标控件文字'),
+        description: z.string().optional().describe('目标 contentDescription'),
+        resourceId: z.string().optional().describe('目标 resourceId'),
+        exact: z.boolean().optional().describe('是否精确匹配（默认模糊包含）'),
+        index: z.number().int().min(0).optional().describe('第几个匹配项（从 0 开始）'),
+        doubleClick: z.boolean().optional(),
+        longPress: z.boolean().optional(),
+        observe: z.boolean().optional().describe('是否在操作后带回最新界面摘要，默认 true'),
+        waitMs: z.number().int().min(0).max(3000).optional().describe('操作后等待毫秒，默认 350'),
+        maxNodes: z.number().int().min(1).max(300).optional(),
+        windowHandle: z.string().optional(),
+        sessionId: sessionIdSchema,
+      },
+    },
+    withToolErrors(async ({ text, description, resourceId, exact, index, doubleClick, longPress, observe, waitMs, maxNodes, windowHandle, sessionId }) => {
+      const result = await rpc(
+        await resolveSessionId(sessionId),
+        'input.tap_target',
+        {
+          ...(text ? { text } : {}),
+          ...(description ? { description } : {}),
+          ...(resourceId ? { resourceId } : {}),
+          ...(exact !== undefined ? { exact } : {}),
+          ...(index !== undefined ? { index } : {}),
+          ...(doubleClick !== undefined ? { doubleClick } : {}),
+          ...(longPress !== undefined ? { longPress } : {}),
+          ...(observe !== undefined ? { observe } : {}),
+          ...(waitMs !== undefined ? { waitMs } : {}),
+          ...(maxNodes !== undefined ? { maxNodes } : {}),
+          ...(windowHandle ? { windowHandle } : {}),
+        },
+      );
+      return textResult(result);
+    }),
+  );
+
+  server.registerTool(
+    'nexdesk_input_target',
+    {
+      title: '定位输入框并输入文本',
+      description: '自动查找匹配或已聚焦的输入框，可选清空原文后输入文本与回车，并默认带回最新界面摘要。',
+      inputSchema: {
+        text: z.string().describe('要输入的文本'),
+        targetText: z.string().optional().describe('用于匹配输入框的文字或提示词'),
+        description: z.string().optional().describe('用于匹配输入框的 contentDescription'),
+        resourceId: z.string().optional().describe('用于匹配输入框的 resourceId'),
+        clear: z.boolean().optional().describe('输入前是否清空原内容'),
+        pressEnter: z.boolean().optional().describe('输入后是否按回车/搜索'),
+        observe: z.boolean().optional().describe('是否带回最新界面摘要，默认 true'),
+        waitMs: z.number().int().min(0).max(3000).optional(),
+        maxNodes: z.number().int().min(1).max(300).optional(),
+        windowHandle: z.string().optional(),
+        sessionId: sessionIdSchema,
+      },
+    },
+    withToolErrors(async ({ text, targetText, description, resourceId, clear, pressEnter, observe, waitMs, maxNodes, windowHandle, sessionId }) => {
+      const result = await rpc(
+        await resolveSessionId(sessionId),
+        'input.type_target',
+        {
+          text,
+          ...(targetText ? { targetText } : {}),
+          ...(description ? { description } : {}),
+          ...(resourceId ? { resourceId } : {}),
+          ...(clear !== undefined ? { clear } : {}),
+          ...(pressEnter !== undefined ? { pressEnter } : {}),
+          ...(observe !== undefined ? { observe } : {}),
+          ...(waitMs !== undefined ? { waitMs } : {}),
+          ...(maxNodes !== undefined ? { maxNodes } : {}),
+          ...(windowHandle ? { windowHandle } : {}),
+        },
+      );
+      return textResult(result);
+    }),
+  );
+
+  server.registerTool(
+    'nexdesk_launch_app',
+    {
+      title: '直接启动远端应用',
+      description: '按包名或应用显示名称直接拉起 Android 应用（无需翻页找图标），默认等待启动后带回界面摘要。',
+      inputSchema: {
+        packageName: z.string().optional().describe('应用包名，例如 com.tencent.mm'),
+        appName: z.string().optional().describe('应用名称，例如 微信、设置、VoiceBridgeSync'),
+        observe: z.boolean().optional().describe('是否带回最新界面摘要，默认 true'),
+        waitMs: z.number().int().min(0).max(3000).optional(),
+        maxNodes: z.number().int().min(1).max(300).optional(),
+        sessionId: sessionIdSchema,
+      },
+    },
+    withToolErrors(async ({ packageName, appName, observe, waitMs, maxNodes, sessionId }) => {
+      const result = await rpc(
+        await resolveSessionId(sessionId),
+        'app.launch',
+        {
+          ...(packageName ? { packageName } : {}),
+          ...(appName ? { appName } : {}),
+          ...(observe !== undefined ? { observe } : {}),
+          ...(waitMs !== undefined ? { waitMs } : {}),
+          ...(maxNodes !== undefined ? { maxNodes } : {}),
+        },
+      );
+      return textResult(result);
+    }),
+  );
+
+  server.registerTool(
+    'nexdesk_act_and_observe',
+    {
+      title: '批量执行动作并返回新界面',
+      description:
+        '在一次 RPC 中按顺序执行 1~20 个动作步骤（click / tap_target / type / type_target / scroll / hotkey / wait / launch_app），最后统一返回最新界面摘要，大幅减少 AI 往返轮次。',
+      inputSchema: {
+        actions: z
+          .array(
+            z
+              .object({
+                type: z.enum([
+                  'click',
+                  'tap_target',
+                  'type',
+                  'type_target',
+                  'scroll',
+                  'hotkey',
+                  'wait',
+                  'launch_app',
+                ]),
+              })
+              .passthrough(),
+          )
+          .min(1)
+          .max(20)
+          .describe('动作序列，每项包含 type 及对应参数'),
+        waitMs: z.number().int().min(0).max(3000).optional().describe('整批动作完成后等待稳态的毫秒数，默认 350'),
+        maxNodes: z.number().int().min(1).max(300).optional(),
+        windowHandle: z.string().optional(),
+        sessionId: sessionIdSchema,
+      },
+    },
+    withToolErrors(async ({ actions, waitMs, maxNodes, windowHandle, sessionId }) => {
+      const result = await rpc(
+        await resolveSessionId(sessionId),
+        'act.and_observe',
+        {
+          actions,
+          ...(waitMs !== undefined ? { waitMs } : {}),
+          ...(maxNodes !== undefined ? { maxNodes } : {}),
+          ...(windowHandle ? { windowHandle } : {}),
+        },
+        45_000,
       );
       return textResult(result);
     }),
@@ -647,12 +997,10 @@ function registerTools(server: McpServer): void {
       inputSchema: { sessionId: sessionIdSchema },
     },
     withToolErrors(async ({ sessionId }) => {
-      const instance = await getClient();
-      const result = await instance.rpc(
-        resolveSessionId(sessionId),
+      const result = await rpc(
+        await resolveSessionId(sessionId),
         'clipboard.get',
         {},
-        AI_ACTOR,
       );
       return textResult(result.text);
     }),
@@ -669,12 +1017,10 @@ function registerTools(server: McpServer): void {
       },
     },
     withToolErrors(async ({ text, sessionId }) => {
-      const instance = await getClient();
-      const result = await instance.rpc(
-        resolveSessionId(sessionId),
+      const result = await rpc(
+        await resolveSessionId(sessionId),
         'clipboard.set',
         { text },
-        AI_ACTOR,
       );
       return textResult(result);
     }),
@@ -702,9 +1048,8 @@ function registerTools(server: McpServer): void {
       },
     },
     withToolErrors(async (args) => {
-      const instance = await getClient();
-      const result = await instance.rpc(
-        resolveSessionId(args.sessionId),
+      const result = await rpc(
+        await resolveSessionId(args.sessionId),
         'stream.prepare',
         {
           ...(args.width !== undefined ? { width: args.width } : {}),
@@ -719,7 +1064,6 @@ function registerTools(server: McpServer): void {
           ...(args.privacyScreen !== undefined ? { privacyScreen: args.privacyScreen } : {}),
           clientName: 'nexdesk-mcp',
         },
-        AI_ACTOR,
         120_000,
       );
       return textResult(result);
@@ -734,8 +1078,7 @@ function registerTools(server: McpServer): void {
       inputSchema: { sessionId: sessionIdSchema },
     },
     withToolErrors(async ({ sessionId }) => {
-      const instance = await getClient();
-      return textResult(await instance.rpc(resolveSessionId(sessionId), 'stream.status', {}, AI_ACTOR));
+      return textResult(await rpc(await resolveSessionId(sessionId), 'stream.status', {}));
     }),
   );
 
@@ -747,8 +1090,7 @@ function registerTools(server: McpServer): void {
       inputSchema: { enabled: z.boolean(), sessionId: sessionIdSchema },
     },
     withToolErrors(async ({ enabled, sessionId }) => {
-      const instance = await getClient();
-      return textResult(await instance.rpc(resolveSessionId(sessionId), 'stream.privacy', { enabled }, AI_ACTOR));
+      return textResult(await rpc(await resolveSessionId(sessionId), 'stream.privacy', { enabled }));
     }),
   );
 
@@ -760,8 +1102,7 @@ function registerTools(server: McpServer): void {
       inputSchema: { mac: z.string().min(1), broadcast: z.string().optional(), port: z.number().int().min(1).max(65535).optional(), sessionId: sessionIdSchema },
     },
     withToolErrors(async ({ mac, broadcast, port, sessionId }) => {
-      const instance = await getClient();
-      return textResult(await instance.rpc(resolveSessionId(sessionId), 'power.wol', { mac, ...(broadcast ? { broadcast } : {}), ...(port ? { port } : {}) }, AI_ACTOR));
+      return textResult(await rpc(await resolveSessionId(sessionId), 'power.wol', { mac, ...(broadcast ? { broadcast } : {}), ...(port ? { port } : {}) }));
     }),
   );
 
@@ -773,8 +1114,9 @@ function registerTools(server: McpServer): void {
       inputSchema: { sessionId: sessionIdSchema },
     },
     withToolErrors(async ({ sessionId }) => {
-      const resolved = resolveSessionId(sessionId);
-      const session = sessions.get(resolved) ?? client?.getSession(resolved);
+      const available = gatewayUrl ? await getGatewaySessions() : [...sessions.values()];
+      const resolved = await resolveSessionId(sessionId, available);
+      const session = available.find((candidate) => candidate.sessionId === resolved);
       if (!session) throw new Error(`会话不存在或已关闭: ${resolved}`);
       return textResult({ sessionId: session.sessionId, transport: session.transport, ...(session.directEndpoint ? { directEndpoint: session.directEndpoint } : {}), ...(session.directRttMs !== undefined ? { directRttMs: session.directRttMs } : {}) });
     }),
@@ -797,6 +1139,7 @@ async function shutdown(server: McpServer, signal: string): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  gatewayUrl = await probeGateway();
   const server = new McpServer({ name: 'nexdesk-mcp', version: MCP_VERSION });
   registerTools(server);
 

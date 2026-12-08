@@ -42,6 +42,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -80,6 +81,7 @@ fun HostTab(
     val context = LocalContext.current
     val lifecycleOwner = context as LifecycleOwner
     val hostState by NexDeskHostManager.state.collectAsState()
+    var allowOwnedDirect by remember { mutableStateOf(client.store.allowOwnedDirect) }
     var notificationPermissionGranted by remember {
         mutableStateOf(
             Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
@@ -93,6 +95,7 @@ fun HostTab(
             if (event == Lifecycle.Event.ON_RESUME) {
                 notificationPermissionGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
                     ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+                allowOwnedDirect = client.store.allowOwnedDirect
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -127,6 +130,7 @@ fun HostTab(
                 projectionData = result.data!!,
                 serverUrl = serverUrl,
                 ownerToken = client.store.ownerToken.trim().ifEmpty { null },
+                allowOwnedDirect = client.store.allowOwnedDirect,
                 deviceName = client.store.controllerLabel.trim().ifEmpty { android.os.Build.MODEL ?: "Android" },
             )
         } else {
@@ -174,36 +178,43 @@ fun HostTab(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         // Active incoming remote control emergency bar
-        val activeSession = hostState.activeSession
-        if (activeSession != null) {
+        val activeSessions = hostState.activeSessions
+        if (activeSessions.isNotEmpty()) {
             item {
                 NexCard(
                     containerColor = NexColors.DangerDim,
                     borderColor = NexColors.DangerBorder,
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text("正在被远控", style = MaterialTheme.typography.titleMedium, color = NexColors.Danger)
+                    Text("正在被远控", style = MaterialTheme.typography.titleMedium, color = NexColors.Danger)
+                    activeSessions.forEach { session ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Text(
-                                text = activeSession.controllerLabel.ifBlank { activeSession.controllerId },
+                                text = session.controllerLabel.ifBlank { session.controllerId },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = NexColors.TextPrimary,
+                                modifier = Modifier.weight(1f),
                             )
+                            OutlinedButton(
+                                onClick = { NexDeskHostManager.disconnectSession(session.sessionId) },
+                                border = BorderStroke(1.dp, NexColors.DangerBorder),
+                                shape = RoundedCornerShape(9.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            ) {
+                                Text("断开", color = NexColors.Danger, fontWeight = FontWeight.SemiBold)
+                            }
                         }
+                    }
+                    if (activeSessions.size > 1) {
                         Button(
-                            onClick = { NexDeskHostManager.disconnectActiveSession() },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = NexColors.Danger,
-                                contentColor = Color.White,
-                            ),
+                            onClick = { NexDeskHostManager.disconnectAllSessions() },
+                            colors = ButtonDefaults.buttonColors(containerColor = NexColors.Danger, contentColor = Color.White),
                             shape = RoundedCornerShape(9.dp),
-                        ) {
-                            Text("立即断开", fontWeight = FontWeight.SemiBold)
-                        }
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("全部断开", fontWeight = FontWeight.SemiBold) }
                     }
                 }
             }
@@ -235,6 +246,45 @@ fun HostTab(
                         accent = if (hostState.running && hostState.connected) NexColors.Cyan else NexColors.TextMuted,
                         background = if (hostState.running && hostState.connected) NexColors.CyanDim else NexColors.BgElevated,
                         showDot = true,
+                    )
+                }
+
+                val ownerTokenConfigured = client.store.ownerToken.isNotBlank()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable {
+                            if (ownerTokenConfigured && !hostState.running) {
+                                allowOwnedDirect = !allowOwnedDirect
+                                client.store.allowOwnedDirect = allowOwnedDirect
+                            } else if (!ownerTokenConfigured) {
+                                onOpenSettings()
+                            }
+                        }
+                        .padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("自有设备免码直连（owned）", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = when {
+                                !ownerTokenConfigured -> "需先在设置页填写管理员令牌"
+                                hostState.running -> "当前会话按 ${hostState.hostMode} 模式运行，停止后修改"
+                                else -> "启用后持有管理员令牌的主控可直接连接"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (ownerTokenConfigured) NexColors.TextMuted else NexColors.Cyan,
+                        )
+                    }
+                    Switch(
+                        checked = allowOwnedDirect,
+                        enabled = ownerTokenConfigured && !hostState.running,
+                        onCheckedChange = { enabled ->
+                            allowOwnedDirect = enabled
+                            client.store.allowOwnedDirect = enabled
+                        },
                     )
                 }
 

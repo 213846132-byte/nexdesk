@@ -142,6 +142,90 @@ export interface InputTypeParams {
   pressEnter?: boolean;
 }
 
+export interface UiSummaryElement {
+  index: number;
+  text: string;
+  description: string;
+  resourceId: string;
+  controlType: string;
+  centerX: number;
+  centerY: number;
+  bounds: { x: number; y: number; width: number; height: number };
+  clickable: boolean;
+  editable: boolean;
+  scrollable: boolean;
+  checked: boolean;
+}
+
+export interface UiSummaryResult {
+  packageName: string;
+  windowTitle: string;
+  displayWidth?: number;
+  displayHeight?: number;
+  nodeCount: number;
+  elements: UiSummaryElement[];
+  summaryText: string;
+}
+
+export interface UiWaitParams {
+  text?: string;
+  description?: string;
+  resourceId?: string;
+  packageName?: string;
+  exact?: boolean;
+  timeoutMs?: number;
+  intervalMs?: number;
+  maxNodes?: number;
+  windowHandle?: string;
+}
+
+export interface InputTapTargetParams {
+  text?: string;
+  description?: string;
+  resourceId?: string;
+  exact?: boolean;
+  index?: number;
+  doubleClick?: boolean;
+  longPress?: boolean;
+  observe?: boolean;
+  waitMs?: number;
+  maxNodes?: number;
+  windowHandle?: string;
+}
+
+export interface InputTypeTargetParams {
+  text: string;
+  targetText?: string;
+  description?: string;
+  resourceId?: string;
+  clear?: boolean;
+  pressEnter?: boolean;
+  observe?: boolean;
+  waitMs?: number;
+  maxNodes?: number;
+  windowHandle?: string;
+}
+
+export interface AppLaunchParams {
+  packageName?: string;
+  appName?: string;
+  observe?: boolean;
+  waitMs?: number;
+  maxNodes?: number;
+}
+
+export interface ActAndObserveAction {
+  type: 'click' | 'tap_target' | 'type' | 'type_target' | 'scroll' | 'hotkey' | 'wait' | 'launch_app';
+  [key: string]: unknown;
+}
+
+export interface ActAndObserveParams {
+  actions: ActAndObserveAction[];
+  waitMs?: number;
+  maxNodes?: number;
+  windowHandle?: string;
+}
+
 export interface InputHotkeyParams {
   keys: string[];
 }
@@ -255,6 +339,14 @@ export interface RpcMethodMap {
     params: { windowHandle?: string; maxDepth?: number };
     result: { root: UiNode | null };
   };
+  'ui.summary': {
+    params: { windowHandle?: string; maxNodes?: number };
+    result: UiSummaryResult;
+  };
+  'ui.wait': {
+    params: UiWaitParams;
+    result: { matched: boolean; elapsedMs: number; matchedElement: UiSummaryElement | null; summary: UiSummaryResult };
+  };
   'input.click': {
     params: InputClickParams;
     result: { ok: true };
@@ -274,6 +366,22 @@ export interface RpcMethodMap {
   'input.hotkey': {
     params: InputHotkeyParams;
     result: { ok: true };
+  };
+  'input.tap_target': {
+    params: InputTapTargetParams;
+    result: { ok: true; matchedElement: UiSummaryElement; summary?: UiSummaryResult };
+  };
+  'input.type_target': {
+    params: InputTypeTargetParams;
+    result: { ok: true; matchedElement: UiSummaryElement; summary?: UiSummaryResult };
+  };
+  'app.launch': {
+    params: AppLaunchParams;
+    result: { launched: boolean; packageName: string; appName: string; summary?: UiSummaryResult };
+  };
+  'act.and_observe': {
+    params: ActAndObserveParams;
+    result: { ok: boolean; executed: number; results: Array<{ type: string; result: unknown }>; summary: UiSummaryResult };
   };
   'clipboard.get': {
     params: Record<string, never> | undefined;

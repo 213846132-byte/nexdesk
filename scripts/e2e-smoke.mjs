@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -29,12 +30,45 @@ class HeadlessStatusBarBridge extends ProcessDesktopBridge {
   }
 }
 
+class HeadlessTrustedHostBridge extends HeadlessStatusBarBridge {
+  async showAssistDialog({ requestedScopes }) {
+    return { approved: true, grantedScopes: requestedScopes, trustController: true };
+  }
+}
+
+async function openMcp(serverUrl, gatewayUrl) {
+  const client = new Client({ name: 'nexdesk-e2e', version: '0.2.0' });
+  await client.connect(new StdioClientTransport({
+    command: process.execPath,
+    args: [mcpEntry],
+    env: {
+      ...process.env,
+      NEXDESK_SERVER: serverUrl,
+      NEXDESK_OWNER_TOKEN: OWNER_TOKEN,
+      NEXDESK_CONTROLLER_LABEL: 'E2E-AI-Tester',
+      NEXDESK_MCP_NO_GATEWAY: gatewayUrl ? '0' : '1',
+      ...(gatewayUrl ? { NEXDESK_GATEWAY_URL: gatewayUrl } : {}),
+    },
+  }));
+  return client;
+}
+
+async function callMcp(client, name, args = {}) {
+  const result = await client.callTool({ name, arguments: args });
+  const text = result.content.find((item) => item.type === 'text')?.text;
+  assert(!result.isError && text, text ?? 'MCP returned no result for ' + name);
+  return JSON.parse(text);
+}
+
 async function main() {
-  console.log('[E2E] 1/6 启动真实信令服（含直连票据与离线留存）...');
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nexdesk-e2e-'));
+  process.env.NEXDESK_CONFIG_DIR = path.join(stateDir, 'controller');
+  console.log('[E2E] 1/7 启动真实信令服（含直连票据与离线留存）...');
   const signaling = createSignalingServer({
     host: '127.0.0.1',
     port: 0,
     ownerToken: OWNER_TOKEN,
+    dataDir: path.join(stateDir, 'signaling'),
   });
   await signaling.start();
   const addr = signaling.server.address();
@@ -48,6 +82,7 @@ async function main() {
     serverUrl,
     ownerToken: OWNER_TOKEN,
     deviceName: 'E2E-Owned-Host',
+    dataDir: path.join(stateDir, 'owned'),
     directPort: 0,
     localApiPort: 0,
     bridge: new HeadlessStatusBarBridge(),
@@ -58,18 +93,20 @@ async function main() {
     deviceId: 'dev-e2e-assist',
     serverUrl,
     deviceName: 'E2E-Assist-Guest',
+    dataDir: path.join(stateDir, 'assist'),
     directPort: 0,
     localApiPort: 0,
-    autoApprove: true,
-    bridge: new HeadlessStatusBarBridge(),
+    autoApprove: false,
+    bridge: new HeadlessTrustedHostBridge(),
   });
 
   let mcpClient;
+  let sharedMcp;
   let assistController;
   let gateway;
 
   try {
-    console.log('[E2E] 2/6 启动真实 owned Agent 与 assist Agent（双栈 /direct + 真实 WinBridge）...');
+    console.log('[E2E] 2/7 启动真实 owned Agent 与 assist Agent（双栈 /direct + 真实 WinBridge）...');
     await Promise.all([ownedAgent.start(), assistAgent.start()]);
     await new Promise((r) => setTimeout(r, 700));
 
@@ -77,22 +114,11 @@ async function main() {
     assert(ownedStatus.directPort > 0, `Expected real directPort > 0, got ${ownedStatus.directPort}`);
     console.log(`[E2E] Owned Agent 直连控路端口已监听: ${ownedStatus.directPort}`);
 
-    console.log('[E2E] 3/6 启动真实 MCP Server (stdio) 并验证 24 工具 + IPv6/LAN 直连升级...');
-    const transport = new StdioClientTransport({
-      command: process.execPath,
-      args: [mcpEntry],
-      env: {
-        ...process.env,
-        NEXDESK_SERVER: serverUrl,
-        NEXDESK_OWNER_TOKEN: OWNER_TOKEN,
-        NEXDESK_CONTROLLER_LABEL: 'E2E-AI-Tester',
-      },
-    });
-    mcpClient = new Client({ name: 'nexdesk-e2e', version: '0.2.0' });
-    await mcpClient.connect(transport);
+    console.log('[E2E] 3/7 启动独立 MCP Server (stdio) 并验证 IPv6/LAN 直连升级...');
+    mcpClient = await openMcp(serverUrl);
 
     const toolsRes = await mcpClient.listTools();
-    assert.equal(toolsRes.tools.length, 25, `Expected 25 MCP tools, got ${toolsRes.tools.length}`);
+    assert.equal(toolsRes.tools.length, 33, `Expected 33 MCP tools, got ${toolsRes.tools.length}`);
     console.log(`[E2E] MCP 工具注册通过: ${toolsRes.tools.length} 个`);
 
     const meshToolRes = await mcpClient.callTool({ name: 'nexdesk_mesh_status', arguments: {} });
@@ -133,7 +159,7 @@ async function main() {
     // Safety guard test via MCP
     const blockedRes = await mcpClient.callTool({
       name: 'nexdesk_exec',
-      arguments: { command: 'format C: /fs:ntfs' },
+      arguments: { command: 'echo format C: /fs:ntfs', shell: 'cmd' },
     });
     assert(blockedRes.isError, 'Expected format C: to be blocked by safety guard');
     console.log('[E2E] MCP 高危命令护栏拦截通过 (format C: -> blocked)');
@@ -193,7 +219,7 @@ async function main() {
       `[E2E] MCP 串流体检 + ${hasRoutableIpv6 ? 'IPv6 首选' : 'IPv4 LAN 回退'}路由 (${streamPayload.recommendedEndpoint.kind}) + Android Artemis 配置生成通过`,
     );
 
-    console.log('[E2E] 4/6 验证临时协助码接入 + AI 执行 + 本机 API 一键急停撤销...');
+    console.log('[E2E] 4/7 验证临时协助码接入 + AI 执行 + 本机 API 一键急停撤销...');
     const assistStatus = assistAgent.getStatus();
     assert(assistStatus.assistCode && assistStatus.pin, 'Assist invite missing');
     assert(assistStatus.localApiPort > 0, 'Local API port missing');
@@ -201,6 +227,7 @@ async function main() {
     assistController = new NexDeskClient({
       serverUrl,
       controllerLabel: 'E2E-Helper',
+      controllerId: 'e2e-assist-controller',
     });
     await assistController.connect();
     const session = await assistController.connectAssist(assistStatus.assistCode, assistStatus.pin);
@@ -232,7 +259,7 @@ async function main() {
     );
     console.log('[E2E] 临时协助模式 + 一键急停撤销（含直连同步断联）验收通过');
 
-    console.log('[E2E] 5/6 验证本地 Gateway 静态前端托管 + 移动端接入信息 API...');
+    console.log('[E2E] 5/7 验证本地 Gateway 静态前端托管 + 移动端接入信息 API...');
     gateway = await createLocalGateway({
       host: '127.0.0.1',
       port: 0,
@@ -259,17 +286,68 @@ async function main() {
     assert(Array.isArray(meshJson.peers), 'Expected peers array in /api/mesh/status');
     console.log(`[E2E] Gateway 静态前端托管 + /api/mobile/connect-info + /api/mesh/status 验收通过 (port=${gateway.port})`);
 
-    console.log('[E2E] 6/6 检查审计记录完整性...');
+    console.log('[E2E] 6/7 验证桌面与 MCP 共享 Gateway、并发连接和信任重连...');
+    const ownedArgs = { deviceId: 'dev-e2e-owned', scopes: ['view_screen', 'ai_automation'] };
+    const desktop = await fetch(gwBase + '/api/connect/owned', {
+      method: 'POST',
+      body: JSON.stringify(ownedArgs),
+    });
+    assert.equal(desktop.status, 200);
+    const desktopSession = await desktop.json();
+    sharedMcp = await openMcp(serverUrl, gwBase);
+    assert.equal((await callMcp(sharedMcp, 'nexdesk_transport_info')).sessionId, desktopSession.sessionId);
+    assert.equal((await callMcp(sharedMcp, 'nexdesk_sys_info')).device.deviceId, ownedArgs.deviceId);
+    const shared = await callMcp(sharedMcp, 'nexdesk_connect_owned', ownedArgs);
+    assert.equal(shared.reused, true);
+    assert.equal(shared.session.sessionId, desktopSession.sessionId);
+    const expandedScopes = { ...ownedArgs, scopes: [...ownedArgs.scopes, 'input_control'] };
+    const [expanded, equivalent] = await Promise.all([
+      callMcp(sharedMcp, 'nexdesk_connect_owned', expandedScopes),
+      callMcp(sharedMcp, 'nexdesk_connect_owned', expandedScopes),
+    ]);
+    assert.notEqual(expanded.session.sessionId, desktopSession.sessionId);
+    assert.equal(expanded.session.sessionId, equivalent.session.sessionId);
+    assert.equal([expanded, equivalent].filter((item) => item.reused).length, 1);
+    await callMcp(sharedMcp, 'nexdesk_disconnect', { sessionId: expanded.session.sessionId });
+
+    const invite = assistAgent.getStatus();
+    const assisted = await callMcp(sharedMcp, 'nexdesk_connect_assist', {
+      assistCode: invite.assistCode, pin: invite.pin, scopes: ['view_screen', 'ai_automation'],
+    });
+    const { hosts } = await callMcp(sharedMcp, 'nexdesk_saved_hosts');
+    const saved = hosts.find(({ deviceId }) => deviceId === assisted.session.deviceId);
+    assert(saved?.online);
+    assert.equal(saved.trustToken, undefined);
+    await callMcp(sharedMcp, 'nexdesk_disconnect', { sessionId: assisted.session.sessionId });
+    const trustedArgs = { deviceId: saved.deviceId, scopes: ['view_screen', 'ai_automation'] };
+    const trusted = await callMcp(sharedMcp, 'nexdesk_connect_trusted', trustedArgs);
+    assert.notEqual(trusted.session.sessionId, assisted.session.sessionId);
+
+    await sharedMcp.close();
+    const statusAfterExit = await (await fetch(gwBase + '/api/status')).json();
+    assert.deepEqual(statusAfterExit.activeSessions.map(({ sessionId }) => sessionId).sort(),
+      [desktopSession.sessionId, trusted.session.sessionId].sort());
+    sharedMcp = await openMcp(serverUrl, gwBase);
+    const reuseTrusted = await callMcp(sharedMcp, 'nexdesk_connect_trusted', trustedArgs);
+    assert.equal(reuseTrusted.reused, true);
+    assert.equal(reuseTrusted.session.sessionId, trusted.session.sessionId);
+    assert.equal((await callMcp(sharedMcp, 'nexdesk_sys_info')).device.deviceId, saved.deviceId);
+    console.log('[E2E] Gateway 共用会话、按权限复用、MCP 退出保留及免码重连通过');
+
+    console.log('[E2E] 7/7 检查审计记录完整性...');
     const audit = signaling.getAuditEvents();
+    assert(audit.some((event) => event.sessionId === desktopSession.sessionId && event.actor === 'ai:mcp'));
     assert(audit.length >= 4, `Expected >=4 audit events, got ${audit.length}`);
     console.log(`[E2E] 全部 Phase 1 + 2 + 3 全链路端到端验收通过！累计记录审计事件 ${audit.length} 条。`);
   } finally {
+    await sharedMcp?.close().catch(() => {});
     await gateway?.close().catch(() => {});
     await mcpClient?.close().catch(() => {});
     await assistController?.close().catch(() => {});
     await ownedAgent.stop().catch(() => {});
     await assistAgent.stop().catch(() => {});
     await signaling.stop().catch(() => {});
+    await fs.rm(stateDir, { recursive: true, force: true });
   }
 }
 

@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
@@ -20,6 +21,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.coroutines.resume
 import kotlin.math.abs
+import kotlin.math.max
 
 @Suppress("DEPRECATION")
 class NexDeskAccessibilityService : AccessibilityService() {
@@ -124,6 +126,246 @@ class NexDeskAccessibilityService : AccessibilityService() {
     fun inputText(text: String, pressEnter: Boolean = false): Boolean = withEditableFocus { node ->
         val inserted = text.isEmpty() || insertText(node, text)
         inserted && (!pressEnter || sendEnter(node))
+    }
+
+    fun dumpCompactSummary(maxNodes: Int = 120, windowHandle: String? = null): JSONObject {
+        val limit = maxNodes.coerceIn(1, 300)
+        val root = if (windowHandle == null) rootInActiveWindow else rootForWindow(windowHandle)
+        if (root == null) return JSONObject().put("packageName", "").put("windowTitle", "")
+            .put("nodeCount", 0).put("elements", JSONArray()).put("summaryText", "")
+        val nodes = mutableListOf<AccessibilityNodeInfo>()
+        val elements = mutableListOf<UiElement>()
+        val seen = mutableSetOf<String>()
+        var rootPackage = ""
+        fun visit(node: AccessibilityNodeInfo) {
+            if (!node.isVisibleToUser || elements.size >= limit) {
+                node.recycle()
+                return
+            }
+            nodes += node
+            val text = node.text?.toString().orEmpty().takeUnless { node.isPassword }.orEmpty().trim()
+            val description = node.contentDescription?.toString().orEmpty()
+                .takeUnless { node.isPassword }.orEmpty().trim()
+            val rect = Rect().also(node::getBoundsInScreen)
+            val meaningful = node.isClickable || node.isEditable || node.isScrollable || node.isCheckable ||
+                text.isNotBlank() || description.isNotBlank()
+            val type = node.className?.toString().orEmpty().substringAfterLast('.').ifBlank { "View" }
+            val resourceId = node.viewIdResourceName.orEmpty()
+            if (meaningful && rect.width() > 0 && rect.height() > 0) {
+                val signature = listOf(text, description, resourceId, type, rect.left, rect.top, rect.right, rect.bottom).joinToString("|")
+                if (seen.add(signature)) {
+                    elements += UiElement(
+                        index = elements.size + 1, text = text, description = description,
+                        resourceId = resourceId, controlType = type,
+                        centerX = rect.centerX(), centerY = rect.centerY(), x = rect.left, y = rect.top,
+                        width = rect.width(), height = rect.height(), clickable = node.isClickable,
+                        editable = node.isEditable, scrollable = node.isScrollable,
+                        checked = node.isCheckable && node.isChecked, enabled = node.isEnabled,
+                    )
+                }
+            }
+            if (rootPackage.isBlank()) rootPackage = node.packageName?.toString().orEmpty()
+            for (i in 0 until node.childCount) {
+                if (elements.size >= limit) break
+                val child = node.getChild(i) ?: continue
+                visit(child)
+            }
+        }
+        val handle = windowHandle ?: root.windowId.toString()
+        try {
+            visit(root)
+            val title = windows.let { all ->
+                try { all.firstOrNull { it.id.toString() == handle }?.title?.toString().orEmpty() }
+                finally { all.forEach { it.recycle() } }
+            }
+            val array = JSONArray()
+            elements.forEach { array.put(CompactUiFormatter.elementJson(it)) }
+            return JSONObject().put("packageName", rootPackage).put("windowTitle", title.ifBlank { rootPackage })
+                .put("nodeCount", elements.size).put("elements", array)
+                .put("summaryText", CompactUiFormatter.summaryText(elements))
+        } finally {
+            nodes.asReversed().forEach { runCatching { it.recycle() } }
+        }
+    }
+
+    suspend fun findAndTapTarget(
+        text: String? = null,
+        description: String? = null,
+        resourceId: String? = null,
+        exact: Boolean = false,
+        index: Int = 0,
+        doubleClick: Boolean = false,
+        longPress: Boolean = false,
+    ): JSONObject? {
+        val match = findVisibleTarget(text, description, resourceId, exact, index) ?: return null
+        val (node, element) = match
+        try {
+            val hasBounds = element.width > 0 && element.height > 0
+            var tapped = false
+            if (hasBounds) tapped = tap(element.centerX.toFloat(), element.centerY.toFloat(), doubleClick, longPress)
+            if (!tapped && !doubleClick && !longPress) {
+                tapped = performClickableAction(node)
+            }
+            if (!tapped) return null
+            return CompactUiFormatter.elementJson(element)
+        } finally { node.recycle() }
+    }
+
+    suspend fun findAndInputTarget(
+        text: String,
+        targetText: String? = null,
+        description: String? = null,
+        resourceId: String? = null,
+        clear: Boolean = false,
+        pressEnter: Boolean = false,
+    ): JSONObject? {
+        val node = findEditableTarget(targetText, description, resourceId) ?: return null
+        try {
+            val rect = Rect().also(node::getBoundsInScreen)
+            val element = elementFor(node, 1, rect)
+            if (!node.isFocused) {
+                val focused = node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) ||
+                    node.performAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS)
+                if (!focused && rect.width() > 0 && rect.height() > 0) {
+                    tap(rect.centerX().toFloat(), rect.centerY().toFloat())
+                }
+            }
+            if (clear && !node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+                })) return null
+            if (clear) node.refresh()
+            if (text.isNotEmpty() && !insertText(node, text)) return null
+            if (pressEnter && !sendEnter(node)) return null
+            return CompactUiFormatter.elementJson(element)
+        } finally { node.recycle() }
+    }
+
+    private fun findVisibleTarget(
+        text: String?, description: String?, resourceId: String?, exact: Boolean, index: Int,
+    ): Pair<AccessibilityNodeInfo, UiElement>? {
+        if (index < 0) return null
+        val root = rootInActiveWindow ?: return null
+        val owned = mutableListOf<AccessibilityNodeInfo>()
+        val matches = mutableListOf<Pair<AccessibilityNodeInfo, UiElement>>()
+        val seen = mutableSetOf<String>()
+        fun visit(node: AccessibilityNodeInfo) {
+            if (!node.isVisibleToUser || matches.size > index) {
+                node.recycle()
+                return
+            }
+            owned += node
+            if (node.isEnabled) {
+                val element = elementFor(node, matches.size + 1, Rect().also(node::getBoundsInScreen))
+                if (UiMatcher.matches(element, text, description, resourceId, exact)) {
+                    val sig = listOf(element.text, element.description, element.resourceId, element.x, element.y).joinToString("|")
+                    if (seen.add(sig)) matches += node to element
+                }
+            }
+            for (i in 0 until node.childCount) {
+                if (matches.size > index) break
+                node.getChild(i)?.let(::visit)
+            }
+        }
+        visit(root)
+        val target = matches.getOrNull(index)
+        // Keep only selected reference alive; all other acquired nodes are released here.
+        owned.filter { it !== target?.first }.asReversed().forEach { runCatching { it.recycle() } }
+        return target
+    }
+
+    private fun findEditableTarget(targetText: String?, description: String?, resourceId: String?): AccessibilityNodeInfo? {
+        fun valid(node: AccessibilityNodeInfo?) = node?.takeIf { it.isVisibleToUser && it.isEnabled && it.isEditable }
+        if (targetText.isNullOrBlank() && description.isNullOrBlank() && resourceId.isNullOrBlank()) {
+            val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            if (focused != null) {
+                valid(focused)?.let { return it }
+                focused.recycle()
+            }
+        }
+        val root = rootInActiveWindow ?: return null
+        var result: AccessibilityNodeInfo? = null
+        val owned = mutableListOf<AccessibilityNodeInfo>()
+        fun visit(node: AccessibilityNodeInfo) {
+            if (!node.isVisibleToUser || result != null) {
+                node.recycle()
+                return
+            }
+            owned += node
+            if (node.isEnabled && node.isEditable) {
+                val element = elementFor(node, 1, Rect().also(node::getBoundsInScreen))
+                val noCriteria = targetText.isNullOrBlank() && description.isNullOrBlank() && resourceId.isNullOrBlank()
+                if (noCriteria || UiMatcher.matches(element, targetText, description, resourceId)) {
+                    result = node
+                    return
+                }
+            }
+            for (i in 0 until node.childCount) node.getChild(i)?.let(::visit)
+        }
+        visit(root)
+        owned.filter { it !== result }.asReversed().forEach { runCatching { it.recycle() } }
+        return result
+    }
+
+    private fun elementFor(node: AccessibilityNodeInfo, index: Int, rect: Rect): UiElement = UiElement(
+        index = index,
+        text = node.text?.toString().orEmpty().takeUnless { node.isPassword }.orEmpty().trim(),
+        description = node.contentDescription?.toString().orEmpty().takeUnless { node.isPassword }.orEmpty().trim(),
+        resourceId = node.viewIdResourceName.orEmpty(),
+        controlType = node.className?.toString().orEmpty().substringAfterLast('.').ifBlank { "View" },
+        centerX = rect.centerX(), centerY = rect.centerY(), x = rect.left, y = rect.top,
+        width = max(0, rect.width()), height = max(0, rect.height()), clickable = node.isClickable,
+        editable = node.isEditable, scrollable = node.isScrollable,
+        checked = node.isCheckable && node.isChecked, enabled = node.isEnabled,
+    )
+
+    private fun performClickableAction(node: AccessibilityNodeInfo): Boolean {
+        var current: AccessibilityNodeInfo? = AccessibilityNodeInfo.obtain(node)
+        try {
+            repeat(8) {
+                val candidate = current ?: return false
+                if (candidate.isClickable && candidate.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }) {
+                    return candidate.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                }
+                val parent = candidate.parent
+                candidate.recycle()
+                current = parent
+            }
+            return false
+        } finally { current?.recycle() }
+    }
+
+    companion object {
+        fun launchApp(context: Context, packageName: String?, appName: String?): JSONObject {
+            val packageManager = context.packageManager
+            val launchIntent: Intent
+            val resolvedPackage: String
+            val resolvedName: String
+            if (!packageName.isNullOrBlank()) {
+                launchIntent = packageManager.getLaunchIntentForPackage(packageName)
+                    ?: throw IllegalArgumentException("No launchable app: $packageName")
+                resolvedPackage = packageName
+                resolvedName = runCatching { packageManager.getApplicationLabel(packageManager.getApplicationInfo(packageName, 0)).toString() }
+                    .getOrDefault(appName.orEmpty())
+            } else {
+                require(!appName.isNullOrBlank()) { "packageName or appName is required" }
+                val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                val activities = if (Build.VERSION.SDK_INT >= 33) {
+                    packageManager.queryIntentActivities(query, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong()))
+                } else {
+                    @Suppress("DEPRECATION")
+                    packageManager.queryIntentActivities(query, PackageManager.MATCH_ALL)
+                }
+                val exact = activities.firstOrNull { it.loadLabel(packageManager).toString().equals(appName, true) }
+                val match = exact ?: activities.firstOrNull { it.loadLabel(packageManager).toString().contains(appName, true) }
+                    ?: throw IllegalArgumentException("No launchable app named: $appName")
+                launchIntent = packageManager.getLaunchIntentForPackage(match.activityInfo.packageName)
+                    ?: throw IllegalArgumentException("No launch intent for: $appName")
+                resolvedPackage = match.activityInfo.packageName
+                resolvedName = match.loadLabel(packageManager).toString()
+            }
+            context.startActivity(launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED))
+            return JSONObject().put("launched", true).put("packageName", resolvedPackage).put("appName", resolvedName)
+        }
     }
 
     private fun insertText(node: AccessibilityNodeInfo, text: String): Boolean {

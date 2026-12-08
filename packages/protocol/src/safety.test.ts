@@ -31,6 +31,12 @@ test('scope checking enforces ai_automation for non-readonly AI calls', () => {
     true,
   );
   assert.equal(hasRequiredScope(['view_screen'], 'screen.capture', true), true);
+  assert.equal(hasRequiredScope(['view_screen'], 'ui.summary', true), true);
+  assert.equal(hasRequiredScope(['view_screen'], 'ui.wait', true), true);
+  assert.equal(hasRequiredScope(['input_control'], 'input.tap_target', true), false);
+  assert.equal(hasRequiredScope(['input_control', 'ai_automation'], 'input.tap_target', true), true);
+  assert.equal(hasRequiredScope(['input_control', 'ai_automation'], 'act.and_observe', true), true);
+  assert.equal(hasRequiredScope(['input_control', 'ai_automation'], 'app.launch', true), true);
 });
 
 test('formatHostForUrl wraps IPv6', () => {

@@ -18,9 +18,9 @@ class HostProtocolTest {
     private val device = HostDevice("android-host:example", "Pixel", "Pixel 9", "arm64-v8a", "15")
 
     @Test
-    fun registersAsAnAndroidAssistAgent() {
+    fun registersAsAnAndroidAssistAgentWhenOwnedModeIsDisabled() {
         val identity = "a".repeat(64)
-        val frame = HostProtocol.registration(device, "owner", identity, listOf("trust_1"), "123456")
+        val frame = HostProtocol.registration(device, "owner", identity, listOf("trust_1"), "123456", ownedMode = false)
         assertEquals(
             setOf("type", "deviceId", "name", "hostname", "platform", "arch", "osVersion",
                 "mode", "ownerToken", "endpoints", "stream", "allowAssistCode", "assistPin", "trustIdentity", "trustedIds"),
@@ -49,6 +49,23 @@ class HostProtocolTest {
         assertFalse(stream.getBoolean("virtualDisplayAvailable"))
         assertFalse(stream.getBoolean("apolloRunning"))
         assertFalse(stream.getBoolean("easyTierRunning"))
+    }
+
+    @Test
+    fun registersAsOwnedAndRetainsAssistCodeAndPin() {
+        val identity = "b".repeat(64)
+        val frame = HostProtocol.registration(device, "owner", identity, emptyList(), "654321", ownedMode = true)
+
+        assertEquals("owned", frame.getString("mode"))
+        assertEquals("owner", frame.getString("ownerToken"))
+        assertTrue(frame.getBoolean("allowAssistCode"))
+        assertEquals("654321", frame.getString("assistPin"))
+        assertEquals(identity, frame.getString("trustIdentity"))
+
+        val withoutOwner = HostProtocol.registration(device, null, identity, emptyList(), "654321", ownedMode = true)
+        assertEquals("assist", withoutOwner.getString("mode"))
+        assertFalse(withoutOwner.has("ownerToken"))
+        assertTrue(withoutOwner.getBoolean("allowAssistCode"))
     }
 
     @Test

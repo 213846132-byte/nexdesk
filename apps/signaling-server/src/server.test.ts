@@ -435,6 +435,83 @@ test('owned registration, listing, session setup, RPC relay, and audit trail', a
   await agent.close();
 });
 
+test('owned and trusted controllers can relay RPCs and close sessions independently', async (t) => {
+  const { wsUrl, httpUrl } = await startHarness(t);
+  const [host, first, second] = await Promise.all([
+    TestClient.connect(wsUrl), TestClient.connect(wsUrl), TestClient.connect(wsUrl),
+  ]);
+  const deviceId = 'dev-shared';
+  host.send(ownedRegistration({ deviceId, trustIdentity: 'a'.repeat(64) }));
+  await host.nextOfType('agent.registered');
+  const controllers = [first, second];
+  const ids = ['ctrl-first', 'ctrl-second'];
+  const tokens = ['b'.repeat(64), 'c'.repeat(64)];
+
+  for (const [index, controller] of controllers.entries()) {
+    await authController(controller, ids[index]!, ids[index]!, OWNER_TOKEN);
+    controller.send({ type: 'session.connect_owned', requestId: 'owned-' + index, deviceId });
+  }
+  const owned = await Promise.all(controllers.map((controller) =>
+    controller.next((frame) => frame.type === 'session.ready' || frame.type === 'session.rejected')));
+  assert.deepEqual(owned.map((frame) => frame.type), ['session.ready', 'session.ready']);
+  assert.notEqual(owned[0].sessionId, owned[1].sessionId);
+
+  for (const [index, session] of owned.entries()) {
+    const trustGrant: TrustGrantPayload = {
+      trustId: 'trust-' + index, trustToken: tokens[index]!, deviceId,
+      deviceName: 'Studio PC', hostname: 'studio-pc', scopes: ['view_screen'], grantedAt: Date.now(),
+    };
+    host.send({ type: 'trust.grant_active', sessionId: session.sessionId, trustGrant });
+    assert.equal((await controllers[index]!.nextOfType('trust.granted')).trustGrant.trustId, trustGrant.trustId);
+  }
+
+  const call = (controller: TestClient, sessionId: string, requestId: string) => {
+    controller.send({ type: 'rpc.request', requestId, sessionId, actor: 'human:test', method: 'screen.capture', params: {} });
+    return controller.next((frame) => frame.type === 'rpc.response' && frame.requestId === requestId);
+  };
+  const ownedReplies = owned.map(({ sessionId }, index) => call(controllers[index]!, sessionId, 'owned-rpc-' + index));
+  for (const [index, { sessionId }] of owned.entries()) {
+    const request = await host.next((frame) => frame.type === 'rpc.request' && frame.requestId === 'owned-rpc-' + index);
+    assert.equal(request.sessionId, sessionId);
+    host.send({ type: 'rpc.response', requestId: request.requestId, sessionId, ok: true, result: { displayIndex: index, width: 1, height: 1, mimeType: 'image/png', base64: 'AA==' } });
+  }
+  assert.deepEqual((await Promise.all(ownedReplies)).map((frame) => frame.result.displayIndex), [0, 1]);
+
+  for (const [index, controller] of controllers.entries()) {
+    controller.send({
+      type: 'session.connect_trusted', requestId: 'trusted-' + index, deviceId, trustToken: tokens[index]!,
+    });
+  }
+  const verifies = [await host.nextOfType('trust.verify'), await host.nextOfType('trust.verify')];
+  for (const verify of verifies.reverse()) {
+    host.send({ type: 'trust.verified', requestId: verify.requestId, approved: true, grantedScopes: ['view_screen'] });
+  }
+  const trusted = await Promise.all(controllers.map((controller) =>
+    controller.next((frame) => frame.type === 'session.ready' || frame.type === 'session.rejected')));
+  assert.ok(trusted.every((session) => session.type === 'session.ready' && session.trusted));
+  assert.notEqual(trusted[0].sessionId, trusted[1].sessionId);
+
+  const close = async (controller: TestClient, sessionId: string) => {
+    controller.send({ type: 'session.close', sessionId });
+    assert.equal((await host.nextOfType('session.closed')).sessionId, sessionId);
+  };
+  await close(second, trusted[1].sessionId);
+  await close(second, owned[1].sessionId);
+  await close(first, owned[0].sessionId);
+  const remaining = await getJson(httpUrl + '/api/devices', OWNER_TOKEN);
+  assert.equal(remaining.body.devices[0].activeController.sessionId, trusted[0].sessionId);
+
+  const reply = call(first, trusted[0].sessionId, 'trusted-rpc');
+  const relayed = await host.nextOfType('rpc.request');
+  assert.equal(relayed.sessionId, trusted[0].sessionId);
+  host.send({ type: 'rpc.response', requestId: relayed.requestId, sessionId: relayed.sessionId, ok: true, result: { displayIndex: 0, width: 1, height: 1, mimeType: 'image/png', base64: 'AA==' } });
+  assert.equal((await reply).ok, true);
+
+  await close(first, trusted[0].sessionId);
+  const idle = await getJson(httpUrl + '/api/devices', OWNER_TOKEN);
+  assert.equal(idle.body.devices[0].activeController, undefined);
+});
+
 test('disconnecting the agent clears online state and closes its active session', async (t) => {
   const harness = await startHarness(t);
 
@@ -961,6 +1038,10 @@ test('信令跨重启保留信任设备并拒绝冒用、旧凭据与撤销后�
   const established = await controller.nextOfType('session.established');
   assert.equal(established.trusted, true);
   assert.deepEqual(established.trustGrant.scopes, ['view_screen']);
+  controller.send({
+    type: 'session.connect_trusted', requestId: 'trusted-during-assist', deviceId, trustToken: firstGrant.trustToken,
+  });
+  assert.equal((await controller.nextOfType('session.rejected')).code, 'DEVICE_BUSY');
   assert.equal((await host.nextOfType('session.direct_grant')).sessionId, sessionId);
 
   const trustGrant = { ...firstGrant, trustId: 'trust-current', trustToken: 'c'.repeat(64) };
@@ -994,7 +1075,7 @@ test('信令跨重启保留信任设备并拒绝冒用、旧凭据与撤销后�
   assert.equal((await impersonator.nextOfType('error')).code, 'UNAUTHORIZED');
   const nextHost = await TestClient.connect(restarted.wsUrl);
   nextHost.send(assistRegistration({ deviceId, trustIdentity, trustedIds: [trustGrant.trustId] }));
-  await nextHost.nextOfType('agent.registered');
+  const { assistInvite: nextInvite } = await nextHost.nextOfType('agent.registered');
   assert.equal((await query(nextController, trustGrant.trustToken))[0].online, true);
 
   const connect = () => nextController.send({
@@ -1013,6 +1094,11 @@ test('信令跨重启保留信任设备并拒绝冒用、旧凭据与撤销后�
   assert.equal(session.trusted, true);
   assert.deepEqual(session.grantedScopes, ['view_screen']);
   assert.equal((await nextHost.nextOfType('session.direct_grant')).sessionId, session.sessionId);
+  other.send({
+    type: 'session.connect_assist', requestId: 'assist-during-trusted',
+    assistCode: nextInvite.assistCode, pin: nextInvite.pin,
+  });
+  assert.equal((await other.nextOfType('session.rejected')).code, 'DEVICE_BUSY');
 
   nextHost.send({ type: 'trust.revoked', controllerId, trustId: trustGrant.trustId });
   assert.equal((await nextController.nextOfType('session.closed')).reason, 'trust_revoked');

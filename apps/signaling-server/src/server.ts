@@ -1034,7 +1034,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       sendRejected(ws, requestId, 'DEVICE_NOT_OWNED', 'Target device is not registered in owned mode');
       return;
     }
-    if (hasActiveSession(agent)) {
+    if (hasExclusiveAssistSession(agent)) {
       sendRejected(ws, requestId, 'DEVICE_BUSY', 'Target device already has an active controller');
       return;
     }
@@ -1361,7 +1361,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       sendRejected(ws, requestId, 'TRUST_DENIED', '长期信任凭据无效或已撤销');
       return;
     }
-    if (hasActiveSession(agent)) {
+    if (hasExclusiveAssistSession(agent)) {
       sendRejected(ws, requestId, 'DEVICE_BUSY', '设备正在接受其他控制');
       return;
     }
@@ -1410,7 +1410,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       closeSession(session, 'trust_denied', session.controller);
       return;
     }
-    if (hasActiveSession(agent)) {
+    if (hasExclusiveAssistSession(agent, session.sessionId)) {
       sendRejected(session.controller, session.requestId, 'DEVICE_BUSY', '设备正在接受其他控制');
       closeSession(session, 'device_busy', session.controller);
       return;
@@ -1517,7 +1517,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
 
     const agent = agents.get(session.deviceId);
     if (agent?.activeSessionId === session.sessionId) {
-      delete agent.activeSessionId;
+      agent.activeSessionId = findActiveSession(agent)?.sessionId;
     }
 
     for (const [requestId, pending] of pendingRpc) {
@@ -1558,17 +1558,26 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     }
   }
 
-  function hasActiveSession(agent: AgentState, exceptSessionId?: string): boolean {
+  function findActiveSession(agent: AgentState, exceptSessionId?: string, kind?: SessionKind): SessionState | undefined {
     for (const session of sessions.values()) {
       if (
         session.deviceId === agent.deviceId &&
         session.status === 'active' &&
-        session.sessionId !== exceptSessionId
+        session.sessionId !== exceptSessionId &&
+        (kind === undefined || session.kind === kind)
       ) {
-        return true;
+        return session;
       }
     }
-    return false;
+    return undefined;
+  }
+
+  function hasActiveSession(agent: AgentState, exceptSessionId?: string): boolean {
+    return findActiveSession(agent, exceptSessionId) !== undefined;
+  }
+
+  function hasExclusiveAssistSession(agent: AgentState, exceptSessionId?: string): boolean {
+    return findActiveSession(agent, exceptSessionId, 'assist') !== undefined;
   }
 
   function invalidateAssistRecord(record: AssistRecord): void {

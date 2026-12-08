@@ -477,6 +477,7 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
 
   const audits: AuditEvent[] = [];
   const activeSessions = new Map<string, ActiveSession>();
+  const connectingByDevice = new Map<string, Promise<ActiveSession>>();
   const sseClients = new Set<SseClient>();
   let closed = false;
   let eventSequence = 0;
@@ -644,6 +645,35 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
 
   const savedHosts = () => listSavedHosts().filter((entry) => !entry.serverUrl || entry.serverUrl === config.serverUrl);
 
+  const connectDevice = async (
+    deviceId: string,
+    scopes: PermissionScope[] | undefined,
+    reuse: boolean,
+    connect: () => Promise<ActiveSession>,
+  ) => {
+    let reused = false;
+    const previous = connectingByDevice.get(deviceId);
+    const pending = Promise.resolve(previous).catch(() => undefined).then(async () => {
+      if (reuse) {
+        const existing = [...activeSessions.values()].find((session) => session.device.deviceId === deviceId &&
+          scopes?.every((scope) => session.grantedScopes.includes(scope)) !== false);
+        if (existing) {
+          reused = true;
+          return existing;
+        }
+      }
+      await ensureConnected();
+      return connect();
+    });
+    connectingByDevice.set(deviceId, pending);
+    try {
+      const session = await pending;
+      return { ...buildSessionView(session), ...(reused ? { reused: true } : {}) };
+    } finally {
+      if (connectingByDevice.get(deviceId) === pending) connectingByDevice.delete(deviceId);
+    }
+  };
+
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     if (req.method === 'OPTIONS') {
       setCors(res);
@@ -661,6 +691,10 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
       if (suppliedPin !== accessPin) throw new HttpError(401, '手机访问 PIN 不正确', 'ACCESS_DENIED');
     }
 
+    const expectedServer = req.headers['x-nexdesk-server'];
+    if (expectedServer !== undefined && expectedServer !== config.serverUrl) {
+      throw new HttpError(409, 'Gateway 已切换到其他信令服', 'GATEWAY_SERVER_CHANGED');
+    }
     const local = isLocalBrowserRequest(req);
     const agentProxy = url.pathname.startsWith('/api/agent/');
     const meshProxy = url.pathname.startsWith('/api/mesh/');
@@ -804,9 +838,9 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
         const host = savedHosts().find((entry) => entry.deviceId === deviceId);
         if (!host) throw new HttpError(404, '此设备没有保存的信任凭据', 'SAVED_HOST_NOT_FOUND');
         const scopes = Array.isArray(body.scopes) && body.scopes.length === 0 ? [] : parseScopes(body.scopes);
-        await ensureConnected();
-        const session = await client.connectTrusted(deviceId, host.trustToken, scopes);
-        sendJson(res, 200, buildSessionView(session));
+        const session = await connectDevice(deviceId, scopes, body.reuse === true,
+          () => client.connectTrusted(deviceId, host.trustToken, scopes));
+        sendJson(res, 200, session);
         return;
       }
 
@@ -824,12 +858,12 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
       }
 
       case 'POST /api/connect/owned': {
-        await ensureConnected();
         const body = await readJsonBody(req);
         const deviceId = requiredString(body.deviceId, 'deviceId');
         const scopes = parseScopes(body.scopes);
-        const session = await client.connectOwned(deviceId, scopes);
-        sendJson(res, 200, buildSessionView(session));
+        const session = await connectDevice(deviceId, scopes, local && body.reuse === true,
+          () => client.connectOwned(deviceId, scopes));
+        sendJson(res, 200, session);
         return;
       }
 
@@ -864,7 +898,7 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
         const rpcMethod = method as RpcMethod;
         const timeoutMs = optionalNumber(body.timeoutMs, 'timeoutMs', {
           min: 1_000,
-          max: 600_000,
+          max: 610_000,
           integer: true,
         });
         const actor = optionalString(body.actor) ?? defaultActor;

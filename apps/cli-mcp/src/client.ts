@@ -1006,172 +1006,162 @@ export class NexDeskClient {
     return message.result as RpcMethodMap[M]['result'];
   }
 
-  /**
-   * 分片上传本地文件到远端（默认 256 KiB/片），并附带整文件 SHA-256。
-   */
-  async pushFile(
-    sessionId: string,
-    localPath: string,
-    remotePath: string,
-    actor?: string,
-  ): Promise<FilePushResult> {
-    const resolvedLocal = path.resolve(localPath);
-    const data = await fs.promises.readFile(resolvedLocal);
-    const sha256 = crypto.createHash('sha256').update(data).digest('hex');
-    const totalSize = data.length;
-    const chunkCount = Math.max(1, Math.ceil(totalSize / FILE_CHUNK_SIZE));
-
-    for (let index = 0; index < chunkCount; index += 1) {
-      const start = index * FILE_CHUNK_SIZE;
-      const end = Math.min(totalSize, start + FILE_CHUNK_SIZE);
-      const params: FsChunkUploadParams = {
-        path: remotePath,
-        offset: start,
-        dataBase64: data.subarray(start, end).toString('base64'),
-        totalSize,
-        final: index === chunkCount - 1,
-        expectedSha256: sha256,
-      };
-      const result = await this.rpc(
-        sessionId,
-        'fs.upload_chunk',
-        params,
-        actor,
-        this.transferTimeoutMs,
-      );
-      if (result.completed && result.sha256 && result.sha256.toLowerCase() !== sha256) {
-        throw new NexDeskClientError(
-          'CHECKSUM_MISMATCH',
-          `远端返回的 SHA-256 与本地不一致: ${result.sha256} != ${sha256}`,
-        );
-      }
-    }
-
-    return {
-      localPath: resolvedLocal,
-      remotePath,
-      bytes: totalSize,
-      sha256,
-      chunks: chunkCount,
-    };
+  pushFile(sessionId: string, localPath: string, remotePath: string, actor?: string): Promise<FilePushResult> {
+    return pushFile(localPath, remotePath, (params) =>
+      this.rpc(sessionId, 'fs.upload_chunk', params, actor, this.transferTimeoutMs));
   }
 
-  /**
-   * 分片下载远端文件到本地（默认 256 KiB/片），并校验整文件 SHA-256。
-   */
-  async pullFile(
-    sessionId: string,
-    remotePath: string,
-    localPath: string,
-    actor?: string,
-  ): Promise<FilePullResult> {
-    const resolvedLocal = path.resolve(localPath);
-    await fs.promises.mkdir(path.dirname(resolvedLocal), { recursive: true });
+  pullFile(sessionId: string, remotePath: string, localPath: string, actor?: string): Promise<FilePullResult> {
+    return pullFile(remotePath, localPath, (params) =>
+      this.rpc(sessionId, 'fs.download_chunk', params, actor, this.transferTimeoutMs));
+  }
+}
 
-    const handle = await fs.promises.open(resolvedLocal, 'w');
-    const digest = crypto.createHash('sha256');
-    let offset = 0;
-    let expectedTotal = -1;
-    let chunkCount = 0;
-    let hashCount = 0;
-    let verifiedHashCount = 0;
-    let lastChunkHash: string | undefined;
-    let finalHash: string | undefined;
+export async function pushFile(
+  localPath: string,
+  remotePath: string,
+  uploadChunk: (params: FsChunkUploadParams) => Promise<RpcMethodMap['fs.upload_chunk']['result']>,
+): Promise<FilePushResult> {
+  const resolvedLocal = path.resolve(localPath);
+  const data = await fs.promises.readFile(resolvedLocal);
+  const sha256 = crypto.createHash('sha256').update(data).digest('hex');
+  const totalSize = data.length;
+  const chunkCount = Math.max(1, Math.ceil(totalSize / FILE_CHUNK_SIZE));
 
-    try {
-      for (;;) {
-        const result: FsChunkDownloadResult = await this.rpc(
-          sessionId,
-          'fs.download_chunk',
-          { path: remotePath, offset, chunkSize: FILE_CHUNK_SIZE },
-          actor,
-          this.transferTimeoutMs,
-        );
-        const chunk = Buffer.from(result.dataBase64, 'base64');
-        const chunkHash = crypto.createHash('sha256').update(chunk).digest('hex');
-        chunkCount += 1;
-        lastChunkHash = chunkHash;
+  for (let index = 0; index < chunkCount; index += 1) {
+    const start = index * FILE_CHUNK_SIZE;
+    const end = Math.min(totalSize, start + FILE_CHUNK_SIZE);
+    const params: FsChunkUploadParams = {
+      path: remotePath,
+      offset: start,
+      dataBase64: data.subarray(start, end).toString('base64'),
+      totalSize,
+      final: index === chunkCount - 1,
+      expectedSha256: sha256,
+    };
+    const result = await uploadChunk(params);
+    if (result.completed && result.sha256 && result.sha256.toLowerCase() !== sha256) {
+      throw new NexDeskClientError(
+        'CHECKSUM_MISMATCH',
+        `远端返回的 SHA-256 与本地不一致: ${result.sha256} != ${sha256}`,
+      );
+    }
+  }
 
-        if (result.sha256) {
-          const providedHash = result.sha256.trim().toLowerCase();
-          hashCount += 1;
-          if (providedHash === chunkHash) {
-            verifiedHashCount += 1;
-          } else if (result.eof) {
-            // 兼容两种实现：eof 分片的 sha256 可能是整文件摘要，也可能是末片摘要。
-            finalHash = providedHash;
-          } else {
-            throw new NexDeskClientError(
-              'CHECKSUM_MISMATCH',
-              `下载分片 SHA-256 校验失败（offset=${offset}）: 期望 ${providedHash}，实际 ${chunkHash}`,
-            );
-          }
-          if (result.eof && providedHash === chunkHash) {
-            finalHash = providedHash;
-          }
-        }
+  return {
+    localPath: resolvedLocal,
+    remotePath,
+    bytes: totalSize,
+    sha256,
+    chunks: chunkCount,
+  };
+}
 
-        if (chunk.length > 0) {
-          await handle.write(chunk);
-          digest.update(chunk);
-          offset += chunk.length;
-        }
-        expectedTotal = result.totalSize;
-        if (result.eof) {
-          break;
-        }
-        if (chunk.length === 0) {
+export async function pullFile(
+  remotePath: string,
+  localPath: string,
+  downloadChunk: (params: RpcMethodMap['fs.download_chunk']['params']) => Promise<FsChunkDownloadResult>,
+): Promise<FilePullResult> {
+  const resolvedLocal = path.resolve(localPath);
+  await fs.promises.mkdir(path.dirname(resolvedLocal), { recursive: true });
+
+  const handle = await fs.promises.open(resolvedLocal, 'w');
+  const digest = crypto.createHash('sha256');
+  let offset = 0;
+  let expectedTotal = -1;
+  let chunkCount = 0;
+  let hashCount = 0;
+  let verifiedHashCount = 0;
+  let lastChunkHash: string | undefined;
+  let finalHash: string | undefined;
+
+  try {
+    for (;;) {
+      const result: FsChunkDownloadResult = await downloadChunk({ path: remotePath, offset, chunkSize: FILE_CHUNK_SIZE });
+      const chunk = Buffer.from(result.dataBase64, 'base64');
+      const chunkHash = crypto.createHash('sha256').update(chunk).digest('hex');
+      chunkCount += 1;
+      lastChunkHash = chunkHash;
+
+      if (result.sha256) {
+        const providedHash = result.sha256.trim().toLowerCase();
+        hashCount += 1;
+        if (providedHash === chunkHash) {
+          verifiedHashCount += 1;
+        } else if (result.eof) {
+          // 兼容两种实现：eof 分片的 sha256 可能是整文件摘要，也可能是末片摘要。
+          finalHash = providedHash;
+        } else {
           throw new NexDeskClientError(
-            'TRANSFER_STALLED',
-            `远端在 EOF 前返回了空分片（offset=${offset}, total=${result.totalSize}）`,
+            'CHECKSUM_MISMATCH',
+            `下载分片 SHA-256 校验失败（offset=${offset}）: 期望 ${providedHash}，实际 ${chunkHash}`,
           );
         }
-        if (expectedTotal >= 0 && offset > expectedTotal) {
-          throw new NexDeskClientError(
-            'SIZE_MISMATCH',
-            `下载数据超过远端声明的大小（offset=${offset}, total=${expectedTotal}）`,
-          );
+        if (result.eof && providedHash === chunkHash) {
+          finalHash = providedHash;
         }
       }
-    } finally {
-      await handle.close();
-    }
 
-    if (expectedTotal >= 0 && offset !== expectedTotal) {
+      if (chunk.length > 0) {
+        await handle.write(chunk);
+        digest.update(chunk);
+        offset += chunk.length;
+      }
+      expectedTotal = result.totalSize;
+      if (result.eof) {
+        break;
+      }
+      if (chunk.length === 0) {
+        throw new NexDeskClientError(
+          'TRANSFER_STALLED',
+          `远端在 EOF 前返回了空分片（offset=${offset}, total=${result.totalSize}）`,
+        );
+      }
+      if (expectedTotal >= 0 && offset > expectedTotal) {
+        throw new NexDeskClientError(
+          'SIZE_MISMATCH',
+          `下载数据超过远端声明的大小（offset=${offset}, total=${expectedTotal}）`,
+        );
+      }
+    }
+  } finally {
+    await handle.close();
+  }
+
+  if (expectedTotal >= 0 && offset !== expectedTotal) {
+    await fs.promises.rm(resolvedLocal, { force: true });
+    throw new NexDeskClientError(
+      'SIZE_MISMATCH',
+      `下载大小与远端声明不一致: ${offset} != ${expectedTotal}`,
+    );
+  }
+
+  const sha256 = digest.digest('hex');
+
+  let checksumVerified = false;
+  if (finalHash) {
+    if (finalHash === sha256) {
+      // 远端返回整文件摘要。
+      checksumVerified = true;
+    } else if (finalHash === lastChunkHash) {
+      // 远端返回逐分片摘要：只有所有分片都校验通过才算完整校验。
+      checksumVerified = hashCount > 0 && hashCount === chunkCount && verifiedHashCount === hashCount;
+    } else {
       await fs.promises.rm(resolvedLocal, { force: true });
       throw new NexDeskClientError(
-        'SIZE_MISMATCH',
-        `下载大小与远端声明不一致: ${offset} != ${expectedTotal}`,
+        'CHECKSUM_MISMATCH',
+        `下载文件 SHA-256 校验失败: 期望 ${finalHash}，实际 ${sha256}`,
       );
     }
-
-    const sha256 = digest.digest('hex');
-
-    let checksumVerified = false;
-    if (finalHash) {
-      if (finalHash === sha256) {
-        // 远端返回整文件摘要。
-        checksumVerified = true;
-      } else if (finalHash === lastChunkHash) {
-        // 远端返回逐分片摘要：只有所有分片都校验通过才算完整校验。
-        checksumVerified = hashCount > 0 && hashCount === chunkCount && verifiedHashCount === hashCount;
-      } else {
-        await fs.promises.rm(resolvedLocal, { force: true });
-        throw new NexDeskClientError(
-          'CHECKSUM_MISMATCH',
-          `下载文件 SHA-256 校验失败: 期望 ${finalHash}，实际 ${sha256}`,
-        );
-      }
-    } else if (hashCount > 0) {
-      checksumVerified = hashCount === chunkCount && verifiedHashCount === hashCount;
-    }
-
-    return {
-      remotePath,
-      localPath: resolvedLocal,
-      bytes: offset,
-      sha256,
-      checksumVerified,
-    };
+  } else if (hashCount > 0) {
+    checksumVerified = hashCount === chunkCount && verifiedHashCount === hashCount;
   }
+
+  return {
+    remotePath,
+    localPath: resolvedLocal,
+    bytes: offset,
+    sha256,
+    checksumVerified,
+  };
 }

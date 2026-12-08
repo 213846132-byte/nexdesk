@@ -58,12 +58,18 @@ object NexDeskHostManager {
     private var registrationJob: Job? = null
     private var heartbeatJob: Job? = null
     private var approvalJob: Job? = null
-    private var awaiting: AuthorizedSession? = null
-    private var rpcJob: Job? = null
+    private val awaitingSessions = mutableMapOf<String, AuthorizedSession>()
+    private val sessionApprovalJobs = mutableMapOf<String, Job>()
+    private val rpcJobs = mutableMapOf<String, Job>()
     private var desktopDisplaySize: Size? = null
     private val inputMutex = Mutex()
 
-    private data class Connection(val request: Request, val device: HostDevice, val ownerToken: String?)
+    private data class Connection(
+        val request: Request,
+        val device: HostDevice,
+        val ownerToken: String?,
+        val allowOwnedDirect: Boolean,
+    )
     private data class AuthorizedSession(val session: IncomingSession, val trust: TrustedController? = null)
     private class HostRpcError(val code: String, message: String) : Exception(message)
 
@@ -117,6 +123,7 @@ object NexDeskHostManager {
         projectionData: Intent,
         serverUrl: String,
         ownerToken: String?,
+        allowOwnedDirect: Boolean,
         deviceName: String,
     ) {
         main.launch {
@@ -132,7 +139,7 @@ object NexDeskHostManager {
             mutableState.update { it.copy(running = true, statusText = "正在启动屏幕共享…", lastEvent = null) }
             try {
                 ContextCompat.startForegroundService(app, NexDeskHostService.startIntent(
-                    app, token, resultCode, projectionData, serverUrl, ownerToken, deviceName,
+                    app, token, resultCode, projectionData, serverUrl, ownerToken, allowOwnedDirect, deviceName,
                 ))
             } catch (_: RuntimeException) {
                 failRun(token, "无法启动被控服务，请在 NexDesk 前台重新授权")
@@ -164,6 +171,7 @@ object NexDeskHostManager {
         manager: ScreenCaptureManager,
         serverUrl: String,
         ownerToken: String?,
+        allowOwnedDirect: Boolean,
         deviceName: String,
     ) {
         if (!ownsRun(token)) {
@@ -177,10 +185,14 @@ object NexDeskHostManager {
         val model = Build.MODEL.orEmpty().ifBlank { "Android" }
         val device = HostDevice(state.value.deviceId, deviceName.trim().ifBlank { model }, model,
             Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown", Build.VERSION.RELEASE)
-        configuration = Connection(request, device, ownerToken?.trim()?.takeIf(String::isNotEmpty))
+        val cleanOwnerToken = ownerToken?.trim()?.takeIf(String::isNotEmpty)
+        val ownedMode = allowOwnedDirect && cleanOwnerToken != null
+        configuration = Connection(request, device, cleanOwnerToken, ownedMode)
         capture = manager
         reconnectDelay = 1_000L
-        mutableState.update { it.copy(projectionReady = true, statusText = "正在连接信令…") }
+        mutableState.update {
+            it.copy(projectionReady = true, hostMode = if (ownedMode) "owned" else "assist", statusText = "正在连接信令…")
+        }
         connect(token)
     }
 
@@ -205,7 +217,7 @@ object NexDeskHostManager {
                     val pin = HostProtocol.newPin()
                     send(HostProtocol.registration(
                         config.device, config.ownerToken, trustIdentity,
-                        state.value.trustedControllers.map { it.trustId }, pin,
+                        state.value.trustedControllers.map { it.trustId }, pin, config.allowOwnedDirect,
                     ))
                 }
             }
@@ -254,8 +266,8 @@ object NexDeskHostManager {
     private fun stop(reason: String) {
         if (runToken == null) return
         runToken = null
-        val activeId = state.value.activeSession?.sessionId ?: awaiting?.session?.sessionId
-        if (activeId != null) sendRevoke(activeId, reason)
+        (state.value.activeSessions.map { it.sessionId } + awaitingSessions.keys).distinct()
+            .forEach { sendRevoke(it, reason) }
         socket?.close(1000, null)
         socket = null
         reconnectJob?.cancel()
@@ -263,13 +275,15 @@ object NexDeskHostManager {
         capture?.close()
         capture = null
         configuration = null
-        mutableState.update { it.copy(running = false, projectionReady = false, lastEvent = reason) }
+        mutableState.update {
+            it.copy(running = false, projectionReady = false, hostMode = "assist", lastEvent = reason)
+        }
     }
 
     private fun clearConnection(status: String) {
         registrationJob?.cancel()
         heartbeatJob?.cancel()
-        clearSession()
+        clearSessions()
         mutableState.update { it.copy(connected = false, statusText = status) }
         clearInvite()
     }
@@ -290,7 +304,9 @@ object NexDeskHostManager {
                 "UNAUTHORIZED", "DEVICE_REPLACED" -> failRun(token, message)
                 else -> {
                     if (code == "ASSIST_CODE_LOCKED") clearInvite()
-                    if (code == "SESSION_NOT_FOUND" && awaiting != null) clearSession()
+                    if (code == "SESSION_NOT_FOUND") {
+                        frame.optString("sessionId").takeIf(String::isNotBlank)?.let(::removeSession)
+                    }
                     event(message)
                 }
             }
@@ -344,8 +360,10 @@ object NexDeskHostManager {
         }
     }
 
-    private fun isBusy(): Boolean =
-        state.value.activeSession != null || state.value.pendingRequest != null || awaiting != null
+    private fun hasExclusiveAssistSession(): Boolean =
+        state.value.pendingRequest != null ||
+            state.value.activeSessions.any { it.isAssist } ||
+            awaitingSessions.values.any { it.session.isAssist }
 
     private fun receiveAssist(frame: JSONObject) {
         val request = PendingAssistRequest(
@@ -353,7 +371,7 @@ object NexDeskHostManager {
             frame.optString("controllerLabel"), frame.optJSONArray("requestedScopes")?.strings().orEmpty(),
         )
         if (request.requestId.isBlank() || request.sessionId.isBlank() || request.controllerId.isBlank()) return
-        if (isBusy()) {
+        if (state.value.pendingRequest != null || state.value.activeSessions.isNotEmpty() || awaitingSessions.isNotEmpty()) {
             sendDecision(request, false, reason = "本机已有进行中的协助会话")
             return
         }
@@ -400,14 +418,14 @@ object NexDeskHostManager {
 
     private fun approveRequest(request: PendingAssistRequest, rememberController: Boolean) {
         val config = configuration ?: return
-        clearSession()
+        clearPendingRequest()
         val now = System.currentTimeMillis()
         val scopes = HostProtocol.scopes(request.requestedScopes)
         val trust = if (rememberController) TrustedController(
             "trust_${UUID.randomUUID()}", request.controllerId, request.controllerLabel,
             HostProtocol.newToken(), scopes, now,
         ) else null
-        val session = IncomingSession(request.sessionId, request.controllerId, request.controllerLabel, scopes, now)
+        val session = IncomingSession(request.sessionId, request.controllerId, request.controllerLabel, scopes, now, isAssist = true)
         if (sendDecision(request, true, scopes, trust?.let { HostProtocol.trustGrant(config.device, it) })) {
             waitForSession(AuthorizedSession(session, trust))
         } else event("无法发送协助授权，信令连接已断开")
@@ -428,7 +446,7 @@ object NexDeskHostManager {
     }
 
     private fun rejectRequest(request: PendingAssistRequest) {
-        clearSession()
+        clearPendingRequest()
         sendDecision(request, false, reason = "被控端用户拒绝协助请求")
     }
 
@@ -436,7 +454,7 @@ object NexDeskHostManager {
         val id = frame.optString("requestId")
         val controller = frame.optString("controllerId")
         if (id.isBlank()) return
-        val busy = isBusy()
+        val busy = hasExclusiveAssistSession()
         val entries = state.value.trustedControllers
         val scopes = if (busy) null else HostProtocol.verifyTrust(
             entries, controller, frame.optString("trustToken"),
@@ -454,53 +472,103 @@ object NexDeskHostManager {
     }
 
     private fun waitForSession(authorized: AuthorizedSession) {
-        awaiting = authorized
-        approvalJob = main.launch {
+        val sessionId = authorized.session.sessionId
+        sessionApprovalJobs.remove(sessionId)?.cancel()
+        rpcJobs.remove(sessionId)?.cancel()
+        awaitingSessions[sessionId] = authorized
+        sessionApprovalJobs[sessionId] = main.launch {
             delay(12_000L)
-            if (awaiting === authorized) {
-                clearSession()
-                sendRevoke(authorized.session.sessionId, "被控端等待会话建立超时")
+            if (awaitingSessions[sessionId] === authorized) {
+                awaitingSessions.remove(sessionId)
+                sessionApprovalJobs.remove(sessionId)
+                if (authorized.session.isAssist) mutableState.update { it.copy(pendingRequest = null) }
+                sendRevoke(sessionId, "被控端等待会话建立超时")
                 event("协助会话建立超时")
             }
         }
     }
 
     private fun confirmSession(frame: JSONObject) {
-        val authorized = awaiting ?: return
-        val session = authorized.session
-        if (frame.optString("sessionId") != session.sessionId ||
-            frame.optString("controllerId") != session.controllerId
-        ) return
+        val sessionId = frame.optString("sessionId").takeIf(String::isNotBlank) ?: return
+        val controllerId = frame.optString("controllerId").takeIf(String::isNotBlank) ?: return
+        val authorized = awaitingSessions[sessionId]
+        val session = authorized?.session ?: run {
+            val ownedScopes = HostProtocol.scopes(frame.optJSONArray("grantedScopes")?.strings().orEmpty())
+            val trustedRequestId = frame.opt("trustedRequestId") as? String
+            if (state.value.hostMode != "owned" || !trustedRequestId.isNullOrBlank() || ownedScopes.isEmpty()) return
+            IncomingSession(
+                sessionId = sessionId,
+                controllerId = controllerId,
+                controllerLabel = frame.optString("controllerLabel").ifBlank { controllerId },
+                grantedScopes = ownedScopes,
+                startedAt = System.currentTimeMillis(),
+                isAssist = false,
+            )
+        }
+        if (session.controllerId != controllerId) return
         val scopes = frame.optJSONArray("grantedScopes")?.strings()?.filter(session.grantedScopes::contains) ?: return
-        approvalJob?.cancel()
-        awaiting = null
+        awaitingSessions.remove(sessionId)
+        sessionApprovalJobs.remove(sessionId)?.cancel()
         if (scopes.isEmpty()) {
-            sendRevoke(session.sessionId, "会话没有已批准的权限")
+            sendRevoke(sessionId, "会话没有已批准的权限")
             return
         }
-        authorized.trust?.let { record ->
+        authorized?.trust?.let { record ->
             saveTrustedControllers(state.value.trustedControllers.filterNot { it.controllerId == record.controllerId } +
                 record.copy(scopes = record.scopes.filter(scopes::contains)))
         }
-        rpcJob = SupervisorJob(main.coroutineContext[Job])
-        mutableState.update { it.copy(activeSession = session.copy(grantedScopes = scopes)) }
+        rpcJobs.remove(sessionId)?.cancel()
+        rpcJobs[sessionId] = SupervisorJob(main.coroutineContext[Job])
+        val active = session.copy(grantedScopes = scopes)
+        mutableState.update { current ->
+            current.copy(
+                pendingRequest = if (active.isAssist) null else current.pendingRequest,
+                activeSessions = current.activeSessions.filterNot { it.sessionId == sessionId } + active,
+            )
+        }
     }
 
-    private fun clearSession() {
+    private fun clearPendingRequest() {
         approvalJob?.cancel()
-        awaiting = null
-        rpcJob?.cancel()
-        rpcJob = null
+        approvalJob = null
+        mutableState.update { it.copy(pendingRequest = null) }
+    }
+
+    private fun removeSession(sessionId: String): Boolean {
+        val awaiting = awaitingSessions.remove(sessionId)
+        val active = state.value.activeSessions.firstOrNull { it.sessionId == sessionId }
+        sessionApprovalJobs.remove(sessionId)?.cancel()
+        rpcJobs.remove(sessionId)?.cancel()
+        mutableState.update { current ->
+            current.copy(
+                pendingRequest = current.pendingRequest?.takeUnless { it.sessionId == sessionId },
+                activeSessions = current.activeSessions.filterNot { it.sessionId == sessionId },
+            )
+        }
+        if (state.value.activeSessions.isEmpty()) desktopDisplaySize = null
+        return awaiting != null || active != null
+    }
+
+    private fun clearSessions() {
+        approvalJob?.cancel()
+        approvalJob = null
+        sessionApprovalJobs.values.forEach(Job::cancel)
+        sessionApprovalJobs.clear()
+        rpcJobs.values.forEach(Job::cancel)
+        rpcJobs.clear()
+        awaitingSessions.clear()
         desktopDisplaySize = null
-        mutableState.update { it.copy(pendingRequest = null, activeSession = null) }
+        mutableState.update { it.copy(pendingRequest = null, activeSessions = emptyList()) }
     }
 
     private fun sessionClosed(frame: JSONObject) {
         val id = frame.optString("sessionId")
-        val active = state.value.activeSession?.sessionId == id || awaiting?.session?.sessionId == id
-        if (!active && state.value.pendingRequest?.sessionId != id) return
-        clearSession()
-        if (active) refreshAssistCode()
+        if (id.isBlank()) return
+        val assist = state.value.activeSessions.firstOrNull { it.sessionId == id }?.isAssist
+            ?: awaitingSessions[id]?.session?.isAssist
+            ?: false
+        val removed = removeSession(id)
+        if (removed && assist) refreshAssistCode()
     }
 
     private fun sendRevoke(sessionId: String, reason: String) {
@@ -509,10 +577,33 @@ object NexDeskHostManager {
 
     fun disconnectActiveSession() {
         main.launch {
-            val id = state.value.activeSession?.sessionId ?: awaiting?.session?.sessionId ?: return@launch
-            clearSession()
-            sendRevoke(id, "被控端用户断开会话")
-            refreshAssistCode()
+            val id = state.value.activeSession?.sessionId ?: awaitingSessions.keys.firstOrNull() ?: return@launch
+            disconnectSessionNow(id)
+        }
+    }
+
+    fun disconnectSession(sessionId: String) {
+        main.launch { disconnectSessionNow(sessionId) }
+    }
+
+    private fun disconnectSessionNow(sessionId: String) {
+        val assist = state.value.activeSessions.firstOrNull { it.sessionId == sessionId }?.isAssist
+            ?: awaitingSessions[sessionId]?.session?.isAssist
+            ?: false
+        if (!removeSession(sessionId)) return
+        sendRevoke(sessionId, "被控端用户断开会话")
+        if (assist) refreshAssistCode()
+    }
+
+    fun disconnectAllSessions() {
+        main.launch {
+            val ids = (state.value.activeSessions.map { it.sessionId } + awaitingSessions.keys).distinct()
+            val hadAssist = state.value.activeSessions.any { it.isAssist } || awaitingSessions.values.any { it.session.isAssist }
+            ids.forEach { id ->
+                removeSession(id)
+                sendRevoke(id, "被控端用户断开全部会话")
+            }
+            if (hadAssist) refreshAssistCode()
         }
     }
 
@@ -522,8 +613,10 @@ object NexDeskHostManager {
             val record = entries.firstOrNull { it.trustId == trustId } ?: return@launch
             saveTrustedControllers(entries.filterNot { it.trustId == trustId })
             send(HostProtocol.frame("trust.revoked").put("controllerId", record.controllerId).put("trustId", trustId))
-            val current = state.value.activeSession ?: awaiting?.session
-            if (current?.controllerId == record.controllerId) disconnectActiveSession()
+            val ids = (state.value.activeSessions.filter { it.controllerId == record.controllerId }.map { it.sessionId } +
+                awaitingSessions.values.filter { it.session.controllerId == record.controllerId }.map { it.session.sessionId })
+                .distinct()
+            ids.forEach(::disconnectSessionNow)
         }
     }
 
@@ -532,9 +625,9 @@ object NexDeskHostManager {
         val sessionId = frame.optString("sessionId")
         if (requestId.isBlank() || sessionId.isBlank()) return
         val response = HostProtocol.frame("rpc.response").put("requestId", requestId).put("sessionId", sessionId)
-        val session = state.value.activeSession
-        val job = rpcJob
-        if (session == null || session.sessionId != sessionId || job == null) {
+        val session = state.value.activeSessions.firstOrNull { it.sessionId == sessionId }
+        val job = rpcJobs[sessionId]
+        if (session == null || job == null) {
             send(rpcFailure(response, "no_active_session", "当前没有匹配的会话，请重新连接"))
             return
         }
@@ -544,8 +637,9 @@ object NexDeskHostManager {
             val method = frame.optString("method")
             val actor = frame.optString("actor")
             val required = when (method) {
-                "sys.info", "screen.displays", "screen.capture", "ui.windows", "ui.tree" -> "view_screen"
-                "input.click", "input.scroll", "input.type", "input.hotkey", "clipboard.get", "clipboard.set" -> "input_control"
+                "sys.info", "screen.displays", "screen.capture", "ui.windows", "ui.tree", "ui.summary", "ui.wait" -> "view_screen"
+                "input.click", "input.scroll", "input.type", "input.hotkey", "input.tap_target", "input.type_target",
+                "app.launch", "act.and_observe", "clipboard.get", "clipboard.set" -> "input_control"
                 else -> null
             }
             val params = frame.optJSONObject("params") ?: JSONObject()
@@ -577,7 +671,7 @@ object NexDeskHostManager {
             } catch (_: Exception) {
                 rpcFailure(response, "internal_error", "Android 无法执行该远程操作")
             }
-            if (state.value.activeSession === session) {
+            if (state.value.activeSessions.any { it.sessionId == sessionId }) {
                 send(reply.put("durationMs", SystemClock.elapsedRealtime() - start))
             }
         }
@@ -595,6 +689,12 @@ object NexDeskHostManager {
             "screen.capture" -> captureFrame(screen, params)
             "ui.windows" -> JSONObject().put("windows", accessibility().dumpWindows())
             "ui.tree" -> accessibility().dumpUiTree(params.optInt("maxDepth", 8), params.opt("windowHandle") as? String)
+            "ui.summary" -> {
+                val metrics = physicalDisplayMetrics(app)
+                accessibility().dumpCompactSummary(params.optInt("maxNodes", 120), params.opt("windowHandle") as? String)
+                    .put("displayWidth", metrics.widthPixels).put("displayHeight", metrics.heightPixels)
+            }
+            "ui.wait" -> waitForUi(params)
             "input.click" -> {
                 val metrics = physicalDisplayMetrics(app)
                 val x = coordinate(params.getDouble("x"), metrics.widthPixels, reference?.width)
@@ -609,6 +709,10 @@ object NexDeskHostManager {
             }
             "input.type" -> inputResult(accessibility().inputText(params.getString("text"), params.optBoolean("pressEnter")))
             "input.hotkey" -> inputResult(accessibility().performHotkey(params.getJSONArray("keys").strings()))
+            "input.tap_target" -> tapTargetRpc(params)
+            "input.type_target" -> typeTargetRpc(params)
+            "app.launch" -> launchAppRpc(app, params)
+            "act.and_observe" -> actAndObserve(params, reference)
             "clipboard.get" -> {
                 val clip = clipboard(app).primaryClip
                 if (clip == null && Build.VERSION.SDK_INT >= 29 &&
@@ -626,6 +730,120 @@ object NexDeskHostManager {
     }
 
     private fun clipboard(context: Context) = requireNotNull(context.getSystemService(ClipboardManager::class.java))
+
+    private suspend fun waitForUi(params: JSONObject): JSONObject {
+        val interval = params.optLong("intervalMs", 250L).coerceIn(100L, 1_000L)
+        val timeout = params.optLong("timeoutMs", 5_000L).coerceIn(200L, 15_000L)
+        val start = SystemClock.elapsedRealtime()
+        var latest = accessibility().dumpCompactSummary(params.optInt("maxNodes", 120), params.opt("windowHandle") as? String)
+        var matched: JSONObject? = findSummaryMatch(latest, params)
+        while (matched == null && SystemClock.elapsedRealtime() - start < timeout) {
+            delay(minOf(interval, timeout - (SystemClock.elapsedRealtime() - start)))
+            latest = accessibility().dumpCompactSummary(params.optInt("maxNodes", 120), params.opt("windowHandle") as? String)
+            matched = findSummaryMatch(latest, params)
+        }
+        return JSONObject().put("matched", matched != null)
+            .put("elapsedMs", SystemClock.elapsedRealtime() - start)
+            .put("matchedElement", matched ?: JSONObject.NULL).put("summary", latest)
+    }
+
+    private fun findSummaryMatch(summary: JSONObject, params: JSONObject): JSONObject? {
+        val criteria = params.optString("text").takeIf(String::isNotBlank)
+        val description = params.optString("description").takeIf(String::isNotBlank)
+        val resourceId = params.optString("resourceId").takeIf(String::isNotBlank)
+        val packageName = params.optString("packageName").takeIf(String::isNotBlank)
+        val noElementCriteria = criteria == null && description == null && resourceId == null
+        if (noElementCriteria && !packageName.isNullOrBlank() &&
+            summary.optString("packageName").contains(packageName, ignoreCase = !params.optBoolean("exact"))
+        ) {
+            return summary.optJSONArray("elements")?.optJSONObject(0)
+                ?: JSONObject().put("packageName", summary.optString("packageName"))
+        }
+        val elements = summary.optJSONArray("elements") ?: JSONArray()
+        for (i in 0 until elements.length()) {
+            val item = elements.optJSONObject(i) ?: continue
+            val element = UiElement(
+                index = item.optInt("index"), text = item.optString("text"),
+                description = item.optString("description"), resourceId = item.optString("resourceId"),
+            )
+            if (UiMatcher.matches(element, criteria, description, resourceId, params.optBoolean("exact"), packageName, summary.optString("packageName"))) {
+                return item
+            }
+        }
+        return null
+    }
+
+    private suspend fun tapTargetRpc(params: JSONObject, defaultObserve: Boolean = true): JSONObject {
+        val service = accessibility()
+        val result = service.findAndTapTarget(
+            params.optString("text").takeIf(String::isNotBlank),
+            params.optString("description").takeIf(String::isNotBlank),
+            params.optString("resourceId").takeIf(String::isNotBlank),
+            params.optBoolean("exact"), params.optInt("index", 0),
+            params.optBoolean("doubleClick"), params.optBoolean("longPress"),
+        ) ?: throw HostRpcError("target_not_found", "找不到可操作的目标控件")
+        val observe = params.optBoolean("observe", defaultObserve)
+        if (params.has("waitMs") || observe) delay(params.optLong("waitMs", if (observe) 350L else 0L).coerceIn(0L, 3_000L))
+        return JSONObject().put("ok", true).put("matchedElement", result).apply {
+            if (observe) put("summary", service.dumpCompactSummary(params.optInt("maxNodes", 120), params.opt("windowHandle") as? String))
+        }
+    }
+
+    private suspend fun typeTargetRpc(params: JSONObject, defaultObserve: Boolean = true): JSONObject {
+        val service = accessibility()
+        val result = service.findAndInputTarget(
+            params.getString("text"), params.optString("targetText").takeIf(String::isNotBlank),
+            params.optString("description").takeIf(String::isNotBlank),
+            params.optString("resourceId").takeIf(String::isNotBlank),
+            params.optBoolean("clear"), params.optBoolean("pressEnter"),
+        ) ?: throw HostRpcError("target_not_found", "找不到可输入的目标控件")
+        val observe = params.optBoolean("observe", defaultObserve)
+        if (params.has("waitMs") || observe) delay(params.optLong("waitMs", if (observe) 300L else 0L).coerceIn(0L, 3_000L))
+        return JSONObject().put("ok", true).put("matchedElement", result).apply {
+            if (observe) put("summary", service.dumpCompactSummary(params.optInt("maxNodes", 120), params.opt("windowHandle") as? String))
+        }
+    }
+
+    private suspend fun launchAppRpc(app: Context, params: JSONObject, defaultObserve: Boolean = true): JSONObject {
+        val result = try {
+            NexDeskAccessibilityService.launchApp(app, params.optString("packageName").takeIf(String::isNotBlank),
+                params.optString("appName").takeIf(String::isNotBlank))
+        } catch (error: IllegalArgumentException) {
+            throw HostRpcError("app_not_found", error.message.orEmpty())
+        }
+        val observe = params.optBoolean("observe", defaultObserve)
+        if (params.has("waitMs") || observe) delay(params.optLong("waitMs", if (observe) 600L else 0L).coerceIn(0L, 3_000L))
+        if (observe) result.put("summary", accessibility().dumpCompactSummary(params.optInt("maxNodes", 120)))
+        return result
+    }
+
+    private suspend fun actAndObserve(params: JSONObject, reference: Size?): JSONObject {
+        val actions = params.getJSONArray("actions")
+        if (actions.length() !in 1..20) throw HostRpcError("invalid_params", "actions 必须包含 1 到 20 个步骤")
+        val results = JSONArray()
+        for (i in 0 until actions.length()) {
+            val action = actions.optJSONObject(i) ?: throw HostRpcError("invalid_params", "动作步骤格式无效")
+            val type = action.optString("type")
+            val result = when (type) {
+                "click" -> executeRpc("input.click", action, reference)
+                "tap_target" -> tapTargetRpc(action, defaultObserve = false)
+                "type" -> executeRpc("input.type", action, reference)
+                "type_target" -> typeTargetRpc(action, defaultObserve = false)
+                "scroll" -> executeRpc("input.scroll", action, reference)
+                "hotkey" -> executeRpc("input.hotkey", action, reference)
+                "wait" -> {
+                    delay(action.optLong("ms", action.optLong("waitMs", 250L)).coerceIn(0L, 15_000L))
+                    JSONObject().put("waited", true)
+                }
+                "launch_app" -> launchAppRpc(requireNotNull(context), action, defaultObserve = false)
+                else -> throw HostRpcError("invalid_params", "不支持的动作类型: $type")
+            }
+            results.put(JSONObject().put("type", type).put("result", result))
+        }
+        delay(params.optLong("waitMs", 350L).coerceIn(0L, 3_000L))
+        return JSONObject().put("ok", true).put("executed", actions.length()).put("results", results)
+            .put("summary", accessibility().dumpCompactSummary(params.optInt("maxNodes", 120), params.opt("windowHandle") as? String))
+    }
 
     private fun requireFullDisplay() {
         val app = requireNotNull(context)
@@ -678,9 +896,9 @@ object NexDeskHostManager {
         val config = requireNotNull(configuration)
         val memory = ActivityManager.MemoryInfo()
         requireNotNull(context.getSystemService(ActivityManager::class.java)).getMemoryInfo(memory)
-        val device = HostProtocol.device(config.device)
+        val device = HostProtocol.device(config.device, if (config.allowOwnedDirect) "owned" else "assist")
             .put("online", state.value.connected).put("lastSeenAt", System.currentTimeMillis())
-            .put("grantedScopes", JSONArray(state.value.activeSession?.grantedScopes.orEmpty()))
+            .put("grantedScopes", JSONArray(state.value.activeSessions.firstOrNull()?.grantedScopes.orEmpty()))
         return JSONObject()
             .put("device", device).put("uptimeSec", SystemClock.elapsedRealtime() / 1_000)
             .put("cpuModel", if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else Build.HARDWARE)

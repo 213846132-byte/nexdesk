@@ -18,6 +18,10 @@ class LocalStore(context: Context) {
         get() = prefs.getString("ownerToken", "").orEmpty()
         set(value) { prefs.edit().putString("ownerToken", value).apply() }
 
+    var allowOwnedDirect: Boolean
+        get() = prefs.getBoolean("allowOwnedDirect", true)
+        set(value) { prefs.edit().putBoolean("allowOwnedDirect", value).apply() }
+
     var updateMirror: String
         get() = prefs.getString("updateMirror", "").orEmpty()
         set(value) { prefs.edit().putString("updateMirror", value).apply() }

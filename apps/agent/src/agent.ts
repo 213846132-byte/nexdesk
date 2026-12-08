@@ -89,6 +89,7 @@ interface ActiveSessionState {
   label: string;
   connectedAt: number;
   scopes: PermissionScope[];
+  isAssistSession?: boolean;
 }
 
 function emptyStreamCapabilities(): StreamCapabilities {
@@ -207,10 +208,10 @@ export class NexDeskAgent {
   private assistPin?: string;
   private assistExpiresAt?: number;
 
-  private activeSession?: ActiveSessionState;
+  private readonly activeSessions = new Map<string, ActiveSessionState>();
   private statusBar?: StatusBarHandle;
   private pendingAssistRequest?: AssistRequestFrame;
-  private pendingTrustedSession?: ActiveSessionState;
+  private readonly pendingTrustedSessions = new Map<string, ActiveSessionState>();
   private preferredAssistPin?: string;
   private readonly assistRefreshes = new Map<string, (invite?: AssistInvite) => void>();
 
@@ -310,10 +311,11 @@ export class NexDeskAgent {
     }
 
     this.pendingAssistRequest = undefined;
-    this.pendingTrustedSession = undefined;
+    this.pendingTrustedSessions.clear();
     for (const finish of this.assistRefreshes.values()) finish();
     this.directServer?.revokeAll();
-    this.clearActiveSession();
+    this.activeSessions.clear();
+    this.closeStatusBar();
 
     const socket = this.ws;
     this.ws = undefined;
@@ -364,6 +366,7 @@ export class NexDeskAgent {
   getStatus(): AgentStatusSnapshot {
     const audit = this.executor.getRecentAudit(50);
     const trustedControllers = this.trustStore.list();
+    const activeController = this.activeControllerSummary();
     return {
       mode: this.mode,
       online: this.online,
@@ -376,9 +379,9 @@ export class NexDeskAgent {
       assistCode: this.assistCode,
       pin: this.assistPin,
       expiresAt: this.assistExpiresAt,
-      activeController: this.activeControllerSummary(),
+      activeController,
       trustedControllers,
-      activeSessionPinned: trustedControllers.some((record) => record.controllerId === this.activeSession?.controllerId),
+      activeSessionPinned: trustedControllers.some((record) => record.controllerId === activeController?.controllerId),
       endpoints: this.endpoints,
       stream: this.currentStream(),
       audit,
@@ -395,7 +398,7 @@ export class NexDeskAgent {
   }
 
   private deviceInfo(): DeviceInfo {
-    const active = this.activeSession;
+    const activeController = this.activeControllerSummary();
     return {
       deviceId: this.deviceId,
       name: this.deviceName,
@@ -410,17 +413,17 @@ export class NexDeskAgent {
       stream: this.currentStream(),
       macAddresses: collectMacAddresses(),
       ...(this.assistCode ? { assistCode: this.assistCode } : {}),
-      grantedScopes: active
-        ? active.scopes
-        : this.mode === 'owned'
-          ? [...ALL_PERMISSION_SCOPES]
-          : [],
-      ...(active ? { activeController: this.activeControllerSummary() } : {}),
+      grantedScopes: activeController?.scopes ?? (this.mode === 'owned' ? [...ALL_PERMISSION_SCOPES] : []),
+      ...(activeController ? { activeController } : {}),
     };
   }
 
+  private representativeSession(): ActiveSessionState | undefined {
+    return this.activeSessions.values().next().value;
+  }
+
   private activeControllerSummary(): ActiveControllerSummary | undefined {
-    const active = this.activeSession;
+    const active = this.representativeSession();
     if (!active) {
       return undefined;
     }
@@ -545,7 +548,7 @@ export class NexDeskAgent {
     }
 
     if (url.pathname === '/api/agent/trust/current' && request.method === 'POST') {
-      const active = this.activeSession;
+      const active = this.representativeSession();
       if (!active) {
         this.writeJson(response, 409, { error: 'no_active_session' });
         return;
@@ -574,16 +577,15 @@ export class NexDeskAgent {
       if (record) {
         this.trustStore.revoke(record.trustId);
         this.send({ type: 'trust.revoked', controllerId: record.controllerId, trustId: record.trustId });
-        if (this.pendingTrustedSession?.controllerId === record.controllerId) this.pendingTrustedSession = undefined;
-        if (this.activeSession?.controllerId === record.controllerId) this.revokeActive('长期信任已撤销', true);
+        this.revokeSessions('长期信任已撤销', record.controllerId);
       }
       this.writeJson(response, 200, { ok: true, revoked: Boolean(record) });
       return;
     }
 
     if (url.pathname === '/api/agent/revoke' && request.method === 'POST') {
-      const hadSession = Boolean(this.activeSession);
-      this.revokeActive('被控端通过本地管理接口一键断开', true);
+      const hadSession = this.activeSessions.size > 0;
+      this.revokeSessions('被控端通过本地管理接口一键断开');
       this.writeJson(response, 200, { ok: true, revoked: hadSession });
       return;
     }
@@ -694,10 +696,11 @@ export class NexDeskAgent {
       this.ws = undefined;
       this.online = false;
       this.pendingAssistRequest = undefined;
-      this.pendingTrustedSession = undefined;
+      this.pendingTrustedSessions.clear();
       for (const finish of this.assistRefreshes.values()) finish();
       this.directServer?.revokeAll();
-      this.clearActiveSession();
+      this.activeSessions.clear();
+      this.closeStatusBar();
       if (code === 4002) {
         console.warn('[agent] 检测到本机已有更新的 NexDesk 实例接管连接，当前重复实例将自动退出。');
         void this.stop();
@@ -822,17 +825,7 @@ export class NexDeskAgent {
       case 'assist.revoke':
       case 'session.close':
       case 'session.closed': {
-        if (this.pendingAssistRequest?.sessionId === frame.sessionId) {
-          this.pendingAssistRequest = undefined;
-        }
-        if (this.pendingTrustedSession?.sessionId === frame.sessionId) {
-          this.pendingTrustedSession = undefined;
-        }
-        if (this.activeSession?.sessionId === frame.sessionId) {
-          this.clearActiveSession();
-        } else {
-          this.directServer?.revoke(frame.sessionId);
-        }
+        this.clearSession(frame.sessionId);
         break;
       }
       case 'error': {
@@ -868,7 +861,7 @@ export class NexDeskAgent {
   }
 
   private applyDirectGrant(frame: DirectGrant): void {
-    const active = this.activeSession;
+    const active = this.activeSessions.get(frame.sessionId);
     if (
       typeof frame.sessionId !== 'string' || !frame.sessionId ||
       typeof frame.controllerId !== 'string' || !frame.controllerId ||
@@ -881,18 +874,18 @@ export class NexDeskAgent {
     }
     const grantedScopes = frame.grantedScopes.filter(isPermissionScope);
     if (frame.trustedRequestId !== undefined) {
-      const pending = this.pendingTrustedSession;
-      if (active || !pending || pending.sessionId !== frame.trustedRequestId ||
-          frame.sessionId !== pending.sessionId || frame.controllerId !== pending.controllerId) return;
-      this.pendingTrustedSession = undefined;
+      const pending = this.pendingTrustedSessions.get(frame.trustedRequestId);
+      if (!pending || frame.sessionId !== pending.sessionId || frame.controllerId !== pending.controllerId) return;
+      this.pendingTrustedSessions.delete(frame.trustedRequestId);
       const scopes = grantedScopes.filter((scope) => pending.scopes.includes(scope));
-      this.activeSession = { ...pending, scopes, connectedAt: Date.now() };
-      this.startStatusBar();
+      const session = { ...pending, scopes, connectedAt: Date.now() };
+      this.activeSessions.set(frame.sessionId, session);
+      this.startStatusBar(session);
       this.directServer?.grant({ ...frame, grantedScopes: scopes });
       return;
     }
     if (this.mode === 'assist') {
-      if (active?.sessionId !== frame.sessionId || active.controllerId !== frame.controllerId) {
+      if (!active?.isAssistSession || active.controllerId !== frame.controllerId) {
         return;
       }
       this.directServer?.grant({
@@ -901,16 +894,13 @@ export class NexDeskAgent {
       });
       return;
     }
-    if (active && active.sessionId !== frame.sessionId) {
-      this.clearActiveSession();
-    }
-    this.activeSession = {
+    this.activeSessions.set(frame.sessionId, {
       sessionId: frame.sessionId,
       controllerId: frame.controllerId,
       label: frame.controllerLabel,
-      connectedAt: active?.sessionId === frame.sessionId ? active.connectedAt : Date.now(),
+      connectedAt: active?.connectedAt ?? Date.now(),
       scopes: grantedScopes,
-    };
+    });
     this.directServer?.grant({ ...frame, grantedScopes });
   }
 
@@ -920,7 +910,7 @@ export class NexDeskAgent {
       : [...DEFAULT_ASSIST_SCOPES]
     ).filter(isPermissionScope);
 
-    if (this.activeSession || this.pendingAssistRequest || this.pendingTrustedSession) {
+    if (this.activeSessions.size > 0 || this.pendingAssistRequest || this.pendingTrustedSessions.size > 0) {
       this.send({
         type: 'assist.decision',
         requestId: frame.requestId,
@@ -977,19 +967,20 @@ export class NexDeskAgent {
       return;
     }
 
-    this.activeSession = {
+    const session: ActiveSessionState = {
       sessionId: frame.sessionId,
       controllerId: frame.controllerId,
       label: frame.controllerLabel,
       connectedAt: Date.now(),
       scopes: grantedScopes,
+      isAssistSession: true,
     };
-
-    this.startStatusBar();
+    this.activeSessions.set(frame.sessionId, session);
+    this.startStatusBar(session);
     let trustGrant: TrustGrantPayload | undefined;
     if (trustController) {
       try {
-        trustGrant = this.issueTrustGrant(this.activeSession).trustGrant;
+        trustGrant = this.issueTrustGrant(session).trustGrant;
       } catch (error) {
         console.error('[agent] 无法保存长期信任:', error);
       }
@@ -1003,7 +994,7 @@ export class NexDeskAgent {
       ...(trustGrant ? { trustController: true, trustGrant } : {}),
     })) {
       if (trustGrant) this.trustStore.revoke(trustGrant.trustId);
-      this.clearActiveSession();
+      this.clearSession(frame.sessionId);
     }
   }
 
@@ -1027,7 +1018,7 @@ export class NexDeskAgent {
   }
 
   private handleTrustVerification(frame: TrustVerifyFrame): void {
-    const busy = this.activeSession || this.pendingAssistRequest || this.pendingTrustedSession;
+    const busy = this.pendingAssistRequest || [...this.activeSessions.values()].some((session) => session.isAssistSession);
     const valid = !busy && typeof frame.requestId === 'string' && Boolean(frame.requestId) &&
       typeof frame.controllerId === 'string' && typeof frame.controllerLabel === 'string' &&
       typeof frame.trustToken === 'string' && /^[a-f0-9]{64}$/.test(frame.trustToken) &&
@@ -1044,13 +1035,13 @@ export class NexDeskAgent {
       ? record.scopes.filter((scope) => frame.requestedScopes.includes(scope))
       : [];
     if (record) {
-      this.pendingTrustedSession = {
+      this.pendingTrustedSessions.set(frame.requestId, {
         sessionId: frame.requestId,
         controllerId: record.controllerId,
         label: record.controllerLabel,
         connectedAt: Date.now(),
         scopes: grantedScopes,
-      };
+      });
     }
     if (!this.send({
       type: 'trust.verified',
@@ -1059,18 +1050,17 @@ export class NexDeskAgent {
       grantedScopes,
       ...(!record ? { reason: busy ? '本机已有进行中的会话' : '长期信任凭据无效或已撤销' } : {}),
     }) && record) {
-      this.pendingTrustedSession = undefined;
+      this.pendingTrustedSessions.delete(frame.requestId);
     }
   }
 
-  private startStatusBar(): void {
-    const active = this.activeSession;
-    if (!active || this.statusBar) {
+  private startStatusBar(active: ActiveSessionState): void {
+    if (this.statusBar) {
       return;
     }
     try {
       this.statusBar = this.bridge.startStatusBar(active.label, active.scopes, () => {
-        this.revokeActive('被控端用户点击立即断开', true);
+        this.revokeSessions('被控端用户点击立即断开');
       });
       this.statusBar.updateActivity(`已被 ${active.label} 控制`);
     } catch (error) {
@@ -1092,44 +1082,43 @@ export class NexDeskAgent {
     this.statusBar = undefined;
   }
 
-  private clearActiveSession(): void {
-    if (this.activeSession) {
-      this.directServer?.revoke(this.activeSession.sessionId);
+  private clearSession(sessionId: string): void {
+    if (this.pendingAssistRequest?.sessionId === sessionId) {
+      this.pendingAssistRequest = undefined;
     }
-    this.activeSession = undefined;
-    this.closeStatusBar();
+    this.pendingTrustedSessions.delete(sessionId);
+    this.activeSessions.delete(sessionId);
+    this.directServer?.revoke(sessionId);
+    if (this.activeSessions.size === 0) {
+      this.closeStatusBar();
+    }
   }
 
-  private revokeActive(reason: string, notifyServer: boolean): void {
-    const active = this.activeSession;
-    this.clearActiveSession();
-
-    if (!active) {
-      return;
-    }
-
-    if (notifyServer) {
-      this.send({
-        type: 'assist.revoke',
-        sessionId: active.sessionId,
-        reason,
-      });
-      if (this.mode === 'assist') {
-        // Rotate the invite so the revoked code/PIN cannot be reused.
-        void this.refreshAssistInvite(this.preferredAssistPin);
+  private revokeSessions(reason: string, controllerId?: string): void {
+    let revoked = false;
+    for (const sessions of [this.activeSessions, this.pendingTrustedSessions]) {
+      for (const session of sessions.values()) {
+        if (controllerId === undefined || session.controllerId === controllerId) {
+          this.clearSession(session.sessionId);
+          this.send({ type: 'assist.revoke', sessionId: session.sessionId, reason });
+          revoked = true;
+        }
       }
+    }
+    if (revoked && this.mode === 'assist') {
+      void this.refreshAssistInvite(this.preferredAssistPin);
     }
   }
 
   private async handleRpcRequest(frame: RpcRequestFrame): Promise<void> {
-    const active = this.activeSession;
+    const session = this.activeSessions.get(frame.sessionId);
     const internalWol = this.mode === 'owned' && frame.method === 'power.wol' &&
       frame.actor === 'owner:wol-api' && frame.sessionId.startsWith('wol_');
     if (internalWol) {
       this.send(await this.executeRpcRequest(frame, ALL_PERMISSION_SCOPES));
       return;
     }
-    if (!active || active.sessionId !== frame.sessionId) {
+    if (!session) {
       this.send({
         type: 'rpc.response',
         requestId: frame.requestId,
@@ -1142,7 +1131,7 @@ export class NexDeskAgent {
       });
       return;
     }
-    this.send(await this.executeRpcRequest(frame, active.scopes));
+    this.send(await this.executeRpcRequest(frame, session.scopes));
   }
 
   private async executeRpcRequest(

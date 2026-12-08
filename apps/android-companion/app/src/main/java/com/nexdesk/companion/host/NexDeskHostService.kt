@@ -39,6 +39,7 @@ class NexDeskHostService : Service() {
         private const val PROJECTION_DATA = "projectionData"
         private const val SERVER_URL = "serverUrl"
         private const val OWNER_TOKEN = "ownerToken"
+        private const val ALLOW_OWNED_DIRECT = "allowOwnedDirect"
         private const val DEVICE_NAME = "deviceName"
 
         internal fun startIntent(
@@ -48,6 +49,7 @@ class NexDeskHostService : Service() {
             projectionData: Intent,
             serverUrl: String,
             ownerToken: String?,
+            allowOwnedDirect: Boolean,
             deviceName: String,
         ): Intent = Intent(context, NexDeskHostService::class.java)
             .putExtra(TOKEN, runToken)
@@ -55,6 +57,7 @@ class NexDeskHostService : Service() {
             .putExtra(PROJECTION_DATA, projectionData)
             .putExtra(SERVER_URL, serverUrl)
             .putExtra(OWNER_TOKEN, ownerToken)
+            .putExtra(ALLOW_OWNED_DIRECT, allowOwnedDirect)
             .putExtra(DEVICE_NAME, deviceName)
     }
 
@@ -139,14 +142,15 @@ class NexDeskHostService : Service() {
                 capture = screen
                 screen.start()
                 NexDeskHostManager.projectionStarted(
-                    token, screen, serverUrl, intent.getStringExtra(OWNER_TOKEN), deviceName,
+                    token, screen, serverUrl, intent.getStringExtra(OWNER_TOKEN),
+                    intent.getBooleanExtra(ALLOW_OWNED_DIRECT, true), deviceName,
                 )
                 notificationJob = launch {
                     var lastText: String? = null
                     NexDeskHostManager.state.collect { state ->
                         if (!NexDeskHostManager.ownsRun(token)) return@collect
                         val text = when {
-                            state.activeSession != null -> "正在协助 ${state.activeSession.controllerLabel}"
+                            state.activeSessions.isNotEmpty() -> "正在协助 ${state.activeSessions.size} 个主控（${state.activeSessions.joinToString("、") { it.controllerLabel.ifBlank { it.controllerId } }}）"
                             state.pendingRequest != null -> "${state.pendingRequest.controllerLabel} 请求协助，点此查看"
                             else -> state.statusText
                         }

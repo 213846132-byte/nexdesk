@@ -8,6 +8,10 @@ import { once } from 'node:events';
 import test from 'node:test';
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer } from 'ws';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { CallToolResultSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { fileURLToPath } from 'node:url';
 import type { AuditEvent, DeviceInfo, SavedHostRecord, TrustGrantPayload } from '@nexdesk/protocol';
 import {
   DEFAULT_OWNER_TOKEN,
@@ -187,6 +191,10 @@ async function startMockServer(trustGrant?: TrustGrantPayload): Promise<MockServ
         case 'rpc.request': {
           const params = message.params as Record<string, any>;
           switch (message.method) {
+            case 'screen.capture': {
+              rpcOk({ format: 'jpeg', width: 2, height: 2, dataBase64: 'aW1hZ2U=' });
+              return;
+            }
             case 'shell.exec': {
               rpcOk({
                 exitCode: 0,
@@ -345,6 +353,135 @@ test('loadConfig merges defaults, config file and environment with correct prece
         process.env[key] = value;
       }
     }
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
+
+async function openMcp(directory: string, serverUrl: string, gatewayUrl: string): Promise<Client> {
+  const client = new Client({ name: 'nexdesk-mcp-test', version: '0.1.0' });
+  await client.connect(new StdioClientTransport({
+    command: process.execPath,
+    args: [fileURLToPath(new URL('./mcp.js', import.meta.url))],
+    env: {
+      NEXDESK_CONFIG_DIR: directory,
+      NEXDESK_SERVER: serverUrl,
+      NEXDESK_OWNER_TOKEN: 'mcp-test-owner',
+      NEXDESK_GATEWAY_URL: gatewayUrl,
+      NEXDESK_MCP_NO_GATEWAY: '0',
+    },
+  }));
+  return client;
+}
+
+async function mcpJson<T>(client: Client, name: string, args: Record<string, unknown> = {}): Promise<T> {
+  const result: CallToolResult = CallToolResultSchema.parse(await client.callTool({ name, arguments: args }));
+  const text = result.content.find((item) => item.type === 'text')?.text;
+  assert.ok(!result.isError && text, text ?? 'MCP returned no result');
+  return JSON.parse(text) as T;
+}
+
+type McpSession = { reused?: boolean; session: { sessionId: string } };
+type McpSavedHosts = { hosts: Array<Omit<SavedHostRecord, 'trustToken'> & { online: boolean }> };
+
+test('MCP uses an existing Gateway session for RPC and leaves it connected on exit', { timeout: 12_000 }, async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'nexdesk-mcp-shared-'));
+  const backend = await startMockServer();
+  const serverUrl = 'ws://127.0.0.1:' + backend.port + '/ws';
+  const gateway = await createLocalGateway({
+    port: 0, autoConnect: false, config: { serverUrl, controllerId: 'desktop-test' },
+  });
+  let client: Client | undefined;
+  try {
+    const desktop = await fetch(gateway.url + '/api/connect/owned', {
+      method: 'POST', body: JSON.stringify({ deviceId: DEVICE_FIXTURE.deviceId }),
+    });
+    assert.equal(desktop.status, 200);
+    const { sessionId } = await desktop.json() as { sessionId: string };
+    client = await openMcp(directory, serverUrl, gateway.url);
+
+    assert.equal((await mcpJson<{ sessionId: string }>(client, 'nexdesk_transport_info')).sessionId, sessionId);
+    const devices = await mcpJson<{ devices: DeviceInfo[] }>(client, 'nexdesk_list_devices');
+    assert.equal(devices.devices[0]?.deviceId, DEVICE_FIXTURE.deviceId);
+    for (const kind of ['owned', 'trusted']) {
+      const connection: McpSession = await mcpJson(client, 'nexdesk_connect_' + kind, {
+        deviceId: DEVICE_FIXTURE.deviceId, scopes: ['view_screen'],
+      });
+      assert.equal(connection.reused, true);
+      assert.equal(connection.session.sessionId, sessionId);
+    }
+
+    const screenshot = CallToolResultSchema.parse(await client.callTool({ name: 'nexdesk_screenshot' }));
+    assert.deepEqual(screenshot.content[0], { type: 'image', mimeType: 'image/jpeg', data: 'aW1hZ2U=' });
+    const content = Buffer.alloc(FILE_CHUNK_SIZE + 19, 0x5a);
+    const source = path.join(directory, 'source.bin');
+    const target = path.join(directory, 'target.bin');
+    await fs.promises.writeFile(source, content);
+    const args = { localPath: source, remotePath: 'shared.bin' };
+    assert.equal((await mcpJson<{ chunks: number }>(client, 'nexdesk_fs_push', args)).chunks, 2);
+    const uploaded = Buffer.concat(backend.uploads.get(args.remotePath)!.chunks);
+    assert.deepEqual(uploaded, content);
+    backend.downloads.set(args.remotePath, uploaded);
+    const pulled = await mcpJson<{ checksumVerified: boolean }>(
+      client, 'nexdesk_fs_pull', { ...args, localPath: target });
+    assert.equal(pulled.checksumVerified, true);
+    assert.deepEqual(await fs.promises.readFile(target), content);
+    const rpc = backend.messages.filter((frame) => frame.type === 'rpc.request');
+    assert.equal(rpc.length, 5);
+    assert.ok(rpc.every((frame) => frame.actor === 'ai:mcp' && frame.sessionId === sessionId));
+
+    await client.close();
+    assert.ok(gateway.client.getSession(sessionId));
+    assert.equal(backend.messages.filter((frame) => frame.type === 'controller.hello').length, 1);
+    assert.equal(backend.messages.filter((frame) => frame.type === 'session.connect_owned').length, 1);
+    assert.ok(!backend.messages.some((frame) => frame.type === 'session.close'));
+  } finally {
+    await client?.close();
+    await gateway.close();
+    await backend.close();
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('MCP skips mismatched Gateway and persists standalone trust across restarts', { timeout: 12_000 }, async () => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'nexdesk-mcp-standalone-'));
+  const grant: TrustGrantPayload = {
+    trustId: 'trust-mcp', trustToken: 'a'.repeat(64), deviceId: DEVICE_FIXTURE.deviceId,
+    deviceName: DEVICE_FIXTURE.name, hostname: DEVICE_FIXTURE.hostname, scopes: ['view_screen'], grantedAt: Date.now(),
+  };
+  const backend = await startMockServer(grant);
+  const serverUrl = 'ws://127.0.0.1:' + backend.port + '/ws';
+  const otherGateway = await createLocalGateway({
+    port: 0, autoConnect: false, config: { serverUrl: 'ws://127.0.0.1:1/ws', controllerId: 'other-gateway' },
+  });
+  let client: Client | undefined;
+  try {
+    client = await openMcp(directory, serverUrl, otherGateway.url);
+    await mcpJson(client, 'nexdesk_connect_assist', { assistCode: '123-456-789', pin: '123456' });
+    await client.close();
+
+    client = await openMcp(directory, serverUrl, otherGateway.url);
+    const { hosts } = await mcpJson<McpSavedHosts>(client, 'nexdesk_saved_hosts');
+    assert.equal(hosts.length, 1);
+    assert.equal(hosts[0]?.deviceId, grant.deviceId);
+    assert.equal(hosts[0]?.online, true);
+    assert.ok(hosts[0] && !('trustToken' in hosts[0]));
+    const args = { deviceId: grant.deviceId, scopes: ['view_screen'] };
+    const first = await mcpJson<McpSession>(client, 'nexdesk_connect_trusted', args);
+    const again = await mcpJson<McpSession>(client, 'nexdesk_connect_trusted', args);
+    assert.equal(first.session.sessionId, 'sess-trusted');
+    assert.equal(again.session.sessionId, first.session.sessionId);
+    assert.equal(again.reused, true);
+    const attempts = backend.messages.filter((frame) => frame.type === 'session.connect_trusted');
+    assert.equal(attempts.length, 1);
+    assert.ok(attempts[0]?.trustToken === grant.trustToken, 'Expected persisted trust credential');
+    assert.equal(otherGateway.client.connected, false);
+    await mcpJson(client, 'nexdesk_disconnect');
+    assert.ok(backend.messages.some((frame) => frame.type === 'session.close' && frame.sessionId === first.session.sessionId));
+  } finally {
+    await client?.close();
+    await otherGateway.close();
+    await backend.close();
     await fs.promises.rm(directory, { recursive: true, force: true });
   }
 });

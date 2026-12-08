@@ -31,6 +31,7 @@ import { NexDeskAgent, type NexDeskAgentConfig } from './agent.js';
 import { collectMacAddresses, probeNetworkEndpoints, type NetworkInterfaceMap } from './network.js';
 import { RpcError, RpcExecutor, type RpcCallContext, type RpcExecutorOptions } from './rpc.js';
 import { prepareStream } from './stream.js';
+import { TrustStore } from './trust-store.js';
 import { buildMagicPacket } from './wol.js';
 import type {
   AssistDialogRequest,
@@ -640,6 +641,83 @@ test('已过期直连令牌和 session.closed 关闭已认证连接', { timeout:
   const closed = once(direct, 'close');
   send(signaling, { type: 'session.closed', sessionId: grant.sessionId, reason: 'test' });
   await closed;
+});
+
+test('并存的 owned 与 trusted 会话分别授权、转发 RPC 和关闭直连', { timeout: 8_000 }, async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nexdesk-multi-session-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const trustStore = new TrustStore(dataDir);
+  const controllers = ['trusted-a', 'trusted-b'].map((id) => trustStore.issueGrant(id, id, ['view_screen']));
+
+  let barsOpened = 0;
+  let barsClosed = 0;
+  class CountingBridge extends MockBridge {
+    override startStatusBar(): StatusBarHandle {
+      barsOpened += 1;
+      return { updateActivity() {}, close() { barsClosed += 1; } };
+    }
+  }
+  const { agent, socket } = await startTestAgent(t, { dataDir, mode: 'owned', bridge: new CountingBridge() });
+  const makeGrant = (id: string): Frame<'session.direct_grant'> => ({
+    type: 'session.direct_grant',
+    sessionId: 'session-' + id,
+    controllerId: id,
+    controllerLabel: id,
+    directToken: crypto.randomBytes(24).toString('hex'),
+    expiresAt: Date.now() + 10_000,
+    grantedScopes: ['view_screen'],
+  });
+  const owned = makeGrant('owner');
+  send(socket, owned);
+
+  const grants: Frame<'session.direct_grant'>[] = [];
+  for (const { record, trustToken } of controllers) {
+    const grant = makeGrant(record.controllerId);
+    grants.push({ ...grant, trustedRequestId: grant.sessionId });
+    const answer = receive(socket, 'trust.verified');
+    send(socket, {
+      type: 'trust.verify', requestId: grant.sessionId, controllerId: grant.controllerId,
+      controllerLabel: grant.controllerLabel, trustToken, requestedScopes: ['view_screen', 'input_control'],
+    });
+    const result = await answer;
+    assert.equal(result.approved, true);
+    assert.deepEqual(result.grantedScopes, ['view_screen']);
+  }
+  for (const grant of [...grants].reverse()) send(socket, grant);
+
+  const directById = new Map<string, WebSocket>();
+  const rpc = async (channel: WebSocket, sessionId: string) => {
+    const response = receive(channel, 'rpc.response');
+    send(channel, {
+      type: 'rpc.request', requestId: crypto.randomUUID(), sessionId,
+      actor: 'human:test', method: 'screen.displays', params: undefined,
+    });
+    return response;
+  };
+
+  for (const grant of [owned, ...grants]) {
+    assert.equal((await rpc(socket, grant.sessionId)).ok, true);
+    const direct = await openDirect(t, agent.getStatus().directPort);
+    assert.equal((await authenticate(direct, grant)).ok, true);
+    directById.set(grant.sessionId, direct);
+  }
+  assert.equal(barsOpened, 1);
+
+  const close = async (sessionId: string) => {
+    const directClosed = once(directById.get(sessionId)!, 'close', { signal: AbortSignal.timeout(1_500) });
+    send(socket, { type: 'session.closed', sessionId, reason: 'test' });
+    await directClosed;
+    assert.equal((await rpc(socket, sessionId)).error?.code, 'no_active_session');
+  };
+  await close(owned.sessionId);
+  await close(grants[1]!.sessionId);
+  assert.equal(barsClosed, 0);
+  assert.equal(agent.getStatus().activeController?.sessionId, grants[0]!.sessionId);
+  assert.equal((await rpc(directById.get(grants[0]!.sessionId)!, grants[0]!.sessionId)).ok, true);
+
+  await close(grants[0]!.sessionId);
+  assert.equal(barsClosed, 1);
+  assert.equal(agent.getStatus().activeController, undefined);
 });
 
 test('直连端口被占用时 Agent 继续注册和提供本地管理接口', { timeout: 6_000 }, async (t) => {

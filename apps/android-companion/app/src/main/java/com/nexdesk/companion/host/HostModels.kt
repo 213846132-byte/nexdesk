@@ -19,6 +19,7 @@ data class IncomingSession(
     val controllerLabel: String,
     val grantedScopes: List<String>,
     val startedAt: Long,
+    val isAssist: Boolean = false,
 )
 
 data class TrustedController(
@@ -41,10 +42,13 @@ data class HostState(
     val assistPin: String = "",
     val assistExpiresAt: Long = 0L,
     val pendingRequest: PendingAssistRequest? = null,
-    val activeSession: IncomingSession? = null,
+    val hostMode: String = "assist",
+    val activeSessions: List<IncomingSession> = emptyList(),
     val trustedControllers: List<TrustedController> = emptyList(),
     val lastEvent: String? = null,
-)
+) {
+    val activeSession: IncomingSession? get() = activeSessions.firstOrNull()
+}
 
 internal data class HostDevice(
     val id: String,
@@ -77,14 +81,14 @@ internal object HostProtocol {
         .put("supportsHdr", false)
         .put("codecs", JSONArray())
 
-    fun device(device: HostDevice) = JSONObject()
+    fun device(device: HostDevice, mode: String = "assist") = JSONObject()
         .put("deviceId", device.id)
         .put("name", device.name)
         .put("hostname", device.hostname)
         .put("platform", "android")
         .put("arch", device.arch)
         .put("osVersion", device.osVersion)
-        .put("mode", "assist")
+        .put("mode", mode)
         .put("endpoints", JSONArray())
         .put("stream", stream())
 
@@ -94,13 +98,17 @@ internal object HostProtocol {
         trustIdentity: String,
         trustedIds: List<String>,
         pin: String,
-    ): JSONObject = device(device)
-        .put("type", "agent.register")
-        .put("allowAssistCode", true)
-        .put("assistPin", pin)
-        .put("trustIdentity", trustIdentity)
-        .put("trustedIds", JSONArray(trustedIds))
-        .apply { ownerToken?.let { put("ownerToken", it) } }
+        ownedMode: Boolean = false,
+    ): JSONObject {
+        val useOwnedMode = ownedMode && !ownerToken.isNullOrBlank()
+        return device(device, if (useOwnedMode) "owned" else "assist")
+            .put("type", "agent.register")
+            .put("allowAssistCode", true)
+            .put("assistPin", pin)
+            .put("trustIdentity", trustIdentity)
+            .put("trustedIds", JSONArray(trustedIds))
+            .apply { ownerToken?.let { put("ownerToken", it) } }
+    }
 
     fun newPin(): String = (100_000 + random.nextInt(899_999)).toString()
 
