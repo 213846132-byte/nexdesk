@@ -25,6 +25,7 @@
         android:supportsRtl="true">
         <activity
             android:name=".ui.MainActivity"
+            android:launchMode="singleTop"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:exported="true">
             <intent-filter>

@@ -1,10 +1,14 @@
 package com.nexdesk.companion.ui
 
 import android.app.Activity
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -42,6 +46,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -56,6 +61,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import com.nexdesk.companion.data.NexDeskSignalingClient
 import com.nexdesk.companion.host.NexDeskAccessibilityService
 import com.nexdesk.companion.host.NexDeskHostManager
@@ -69,7 +78,26 @@ fun HostTab(
     onToast: (String) -> Unit,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = context as LifecycleOwner
     val hostState by NexDeskHostManager.state.collectAsState()
+    var notificationPermissionGranted by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED,
+        )
+    }
+    var continueToCaptureAfterPermission by remember { mutableStateOf(false) }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                notificationPermissionGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(Unit) {
         NexDeskHostManager.refreshPermissions(context)
@@ -103,6 +131,34 @@ fun HostTab(
             )
         } else {
             onToast("已取消屏幕共享授权")
+        }
+    }
+
+    fun launchScreenCapture() {
+        val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        projectionLauncher.launch(mgr.createScreenCaptureIntent())
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        notificationPermissionGranted = granted
+        if (continueToCaptureAfterPermission) {
+            continueToCaptureAfterPermission = false
+            if (!granted) Toast.makeText(context, "未允许通知，后台请求提醒可能无法弹出", Toast.LENGTH_SHORT).show()
+            launchScreenCapture()
+        }
+    }
+
+    fun requestNotificationPermissionThenCapture() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            continueToCaptureAfterPermission = true
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            notificationPermissionGranted = true
+            launchScreenCapture()
         }
     }
 
@@ -199,14 +255,24 @@ fun HostTab(
                         ready = hostState.projectionReady,
                         actionLabel = if (hostState.projectionReady) "已授权" else "待授权",
                         onClick = {
-                            if (!hostState.running) {
-                                val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                                projectionLauncher.launch(mgr.createScreenCaptureIntent())
-                            }
+                            if (!hostState.running) requestNotificationPermissionThenCapture()
                         },
                         modifier = Modifier.weight(1f),
                     )
                 }
+
+                PermissionTile(
+                    title = "后台协助横幅通知",
+                    ready = notificationPermissionGranted,
+                    actionLabel = if (notificationPermissionGranted) "已允许" else "去允许",
+                    onClick = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            continueToCaptureAfterPermission = false
+                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (!hostState.running) {
@@ -217,8 +283,7 @@ fun HostTab(
                                     onOpenSettings()
                                     return@Button
                                 }
-                                val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                                projectionLauncher.launch(mgr.createScreenCaptureIntent())
+                                requestNotificationPermissionThenCapture()
                             },
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = NexColors.Cyan,
@@ -345,15 +410,6 @@ fun HostTab(
         item { Spacer(modifier = Modifier.height(8.dp)) }
     }
 
-    // Incoming assist approval modal
-    val pending = hostState.pendingRequest
-    if (pending != null) {
-        AssistApprovalDialog(
-            request = pending,
-            onApprove = { rememberCtrl -> NexDeskHostManager.approvePending(rememberCtrl) },
-            onReject = { NexDeskHostManager.rejectPending() },
-        )
-    }
 }
 
 @Composable
@@ -462,7 +518,7 @@ private fun TrustedControllerRow(
 }
 
 @Composable
-private fun AssistApprovalDialog(
+internal fun AssistApprovalDialog(
     request: PendingAssistRequest,
     onApprove: (Boolean) -> Unit,
     onReject: () -> Unit,

@@ -13,6 +13,7 @@ import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
 import androidx.core.content.IntentCompat
+import com.nexdesk.companion.ui.MainActivity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,8 +25,15 @@ import kotlinx.coroutines.launch
 class NexDeskHostService : Service() {
     companion object {
         private const val CHANNEL_ID = "nexdesk_host"
+        private const val ALERT_CHANNEL_ID = "nexdesk_host_assist_alert"
         private const val NOTIF_ID = 101
+        private const val ALERT_NOTIF_ID = 102
         private const val STOP = "com.nexdesk.companion.host.STOP"
+        private const val ACTION_APPROVE_ASSIST = "com.nexdesk.companion.host.APPROVE_ASSIST"
+        private const val ACTION_REJECT_ASSIST = "com.nexdesk.companion.host.REJECT_ASSIST"
+        private const val EXTRA_REQUEST_ID = "assistRequestId"
+        private const val EXTRA_REMEMBER_CONTROLLER = "rememberController"
+        private const val EXTRA_OPEN_HOST_TAB = "com.nexdesk.companion.OPEN_HOST_TAB"
         private const val TOKEN = "hostRunToken"
         private const val RESULT_CODE = "resultCode"
         private const val PROJECTION_DATA = "projectionData"
@@ -55,10 +63,30 @@ class NexDeskHostService : Service() {
     private var capture: ScreenCaptureManager? = null
     private var startJob: Job? = null
     private var notificationJob: Job? = null
+    private var lastAlertRequestId: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_APPROVE_ASSIST -> {
+                val requestId = intent.getStringExtra(EXTRA_REQUEST_ID).orEmpty()
+                NexDeskHostManager.approvePendingIfMatching(
+                    requestId,
+                    intent.getBooleanExtra(EXTRA_REMEMBER_CONTROLLER, true),
+                )
+                cancelAssistAlert()
+                lastAlertRequestId = requestId
+                return START_NOT_STICKY
+            }
+            ACTION_REJECT_ASSIST -> {
+                val requestId = intent.getStringExtra(EXTRA_REQUEST_ID).orEmpty()
+                NexDeskHostManager.rejectPendingIfMatching(requestId)
+                cancelAssistAlert()
+                lastAlertRequestId = requestId
+                return START_NOT_STICKY
+            }
+        }
         if (intent?.action == STOP) {
             NexDeskHostManager.stopHost(applicationContext)
             return START_NOT_STICKY
@@ -87,6 +115,12 @@ class NexDeskHostService : Service() {
         val notifications = requireNotNull(getSystemService(NotificationManager::class.java))
         notifications.createNotificationChannel(
             NotificationChannel(CHANNEL_ID, "NexDesk 被控", NotificationManager.IMPORTANCE_LOW),
+        )
+        notifications.createNotificationChannel(
+            NotificationChannel(ALERT_CHANNEL_ID, "远程协助请求提醒", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "收到远程协助请求时弹出高优先级横幅提醒"
+                enableVibration(true)
+            },
         )
         startJob = scope.launch {
             try {
@@ -120,6 +154,13 @@ class NexDeskHostService : Service() {
                             notifications.notify(NOTIF_ID, buildNotification(text))
                             lastText = text
                         }
+                        val pending = state.pendingRequest
+                        if (pending == null) {
+                            cancelAssistAlert()
+                        } else if (pending.requestId != lastAlertRequestId) {
+                            notifications.notify(ALERT_NOTIF_ID, buildAssistAlert(pending))
+                            lastAlertRequestId = pending.requestId
+                        }
                     }
                 }
             } catch (error: CancellationException) {
@@ -150,7 +191,52 @@ class NexDeskHostService : Service() {
             .build()
     }
 
+    private fun buildAssistAlert(request: PendingAssistRequest): Notification {
+        val open = PendingIntent.getActivity(
+            this,
+            2,
+            Intent(this, MainActivity::class.java)
+                .putExtra(EXTRA_OPEN_HOST_TAB, true)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val approve = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, NexDeskHostService::class.java)
+                .setAction(ACTION_APPROVE_ASSIST)
+                .putExtra(EXTRA_REQUEST_ID, request.requestId)
+                .putExtra(EXTRA_REMEMBER_CONTROLLER, true),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val reject = PendingIntent.getService(
+            this,
+            4,
+            Intent(this, NexDeskHostService::class.java)
+                .setAction(ACTION_REJECT_ASSIST)
+                .putExtra(EXTRA_REQUEST_ID, request.requestId),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return Notification.Builder(this, ALERT_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setContentTitle("远程协助请求")
+            .setContentText("${request.controllerLabel.ifBlank { request.controllerId }} 请求查看并操控本机")
+            .setCategory(Notification.CATEGORY_CALL)
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(false)
+            .setContentIntent(open)
+            .addAction(Notification.Action.Builder(null, "允许并记住", approve).build())
+            .addAction(Notification.Action.Builder(null, "拒绝", reject).build())
+            .build()
+    }
+
+    private fun cancelAssistAlert() {
+        getSystemService(NotificationManager::class.java)?.cancel(ALERT_NOTIF_ID)
+        lastAlertRequestId = null
+    }
+
     override fun onDestroy() {
+        cancelAssistAlert()
         scope.cancel()
         capture?.close()
         capture = null

@@ -387,27 +387,49 @@ object NexDeskHostManager {
     fun approvePending(rememberController: Boolean) {
         main.launch {
             val request = state.value.pendingRequest ?: return@launch
-            val config = configuration ?: return@launch
-            clearSession()
-            val now = System.currentTimeMillis()
-            val scopes = HostProtocol.scopes(request.requestedScopes)
-            val trust = if (rememberController) TrustedController(
-                "trust_${UUID.randomUUID()}", request.controllerId, request.controllerLabel,
-                HostProtocol.newToken(), scopes, now,
-            ) else null
-            val session = IncomingSession(request.sessionId, request.controllerId, request.controllerLabel, scopes, now)
-            if (sendDecision(request, true, scopes, trust?.let { HostProtocol.trustGrant(config.device, it) })) {
-                waitForSession(AuthorizedSession(session, trust))
-            } else event("无法发送协助授权，信令连接已断开")
+            approveRequest(request, rememberController)
         }
+    }
+
+    fun approvePendingIfMatching(requestId: String, rememberController: Boolean) {
+        main.launch {
+            val request = state.value.pendingRequest?.takeIf { it.requestId == requestId } ?: return@launch
+            approveRequest(request, rememberController)
+        }
+    }
+
+    private fun approveRequest(request: PendingAssistRequest, rememberController: Boolean) {
+        val config = configuration ?: return
+        clearSession()
+        val now = System.currentTimeMillis()
+        val scopes = HostProtocol.scopes(request.requestedScopes)
+        val trust = if (rememberController) TrustedController(
+            "trust_${UUID.randomUUID()}", request.controllerId, request.controllerLabel,
+            HostProtocol.newToken(), scopes, now,
+        ) else null
+        val session = IncomingSession(request.sessionId, request.controllerId, request.controllerLabel, scopes, now)
+        if (sendDecision(request, true, scopes, trust?.let { HostProtocol.trustGrant(config.device, it) })) {
+            waitForSession(AuthorizedSession(session, trust))
+        } else event("无法发送协助授权，信令连接已断开")
     }
 
     fun rejectPending() {
         main.launch {
             val request = state.value.pendingRequest ?: return@launch
-            clearSession()
-            sendDecision(request, false, reason = "被控端用户拒绝协助请求")
+            rejectRequest(request)
         }
+    }
+
+    fun rejectPendingIfMatching(requestId: String) {
+        main.launch {
+            val request = state.value.pendingRequest?.takeIf { it.requestId == requestId } ?: return@launch
+            rejectRequest(request)
+        }
+    }
+
+    private fun rejectRequest(request: PendingAssistRequest) {
+        clearSession()
+        sendDecision(request, false, reason = "被控端用户拒绝协助请求")
     }
 
     private fun verifyTrust(frame: JSONObject) {

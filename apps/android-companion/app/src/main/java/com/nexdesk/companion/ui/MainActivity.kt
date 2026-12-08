@@ -72,6 +72,9 @@ import com.nexdesk.companion.data.NexDeskSignalingClient
 import com.nexdesk.companion.data.QuickParsers
 import com.nexdesk.companion.data.SavedHost
 import com.nexdesk.companion.data.UpdateState
+import com.nexdesk.companion.host.NexDeskHostManager
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -83,18 +86,31 @@ private enum class MainTab(val label: String) {
 }
 
 class MainActivity : ComponentActivity() {
+    private val openHostTabRequests = MutableStateFlow(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (intent.getBooleanExtra(EXTRA_OPEN_HOST_TAB, false)) openHostTabRequests.value++
         setContent {
             NexDeskTheme {
-                NexDeskApp()
+                NexDeskApp(openHostTabRequests.asStateFlow())
             }
         }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_OPEN_HOST_TAB, false)) openHostTabRequests.value++
+    }
+
+    companion object {
+        private const val EXTRA_OPEN_HOST_TAB = "com.nexdesk.companion.OPEN_HOST_TAB"
     }
 }
 
 @Composable
-private fun NexDeskApp() {
+private fun NexDeskApp(openHostTabRequests: kotlinx.coroutines.flow.StateFlow<Int>) {
     val activityContext = LocalContext.current
     val context = activityContext.applicationContext
     val scope = rememberCoroutineScope()
@@ -106,10 +122,16 @@ private fun NexDeskApp() {
     val lastNotice by client.lastNotice.collectAsState()
     val session by client.session.collectAsState()
     val updateState by updater.state.collectAsState()
+    val hostState by NexDeskHostManager.state.collectAsState()
+    val openHostTabRequest by openHostTabRequests.collectAsState()
 
     var currentTab by remember { mutableStateOf(MainTab.REMOTE) }
     var localToast by remember { mutableStateOf<String?>(null) }
     var showUpdateDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(openHostTabRequest) {
+        if (openHostTabRequest > 0) currentTab = MainTab.HOST
+    }
 
     LaunchedEffect(Unit) {
         val url = client.store.serverUrl.trim()
@@ -134,17 +156,13 @@ private fun NexDeskApp() {
         }
     }
 
-    // Active remote session takes over the full screen
     val activeSession = session
     if (activeSession != null) {
         RemoteDesktopScreen(
             client = client,
             session = activeSession,
         )
-        return
-    }
-
-    Scaffold(
+    } else Scaffold(
         containerColor = NexColors.BgCanvas,
         topBar = {
             Surface(
@@ -392,6 +410,17 @@ private fun NexDeskApp() {
                 }
             },
             onDismiss = { showUpdateDialog = false },
+        )
+    }
+
+    val pending = hostState.pendingRequest
+    if (pending != null) {
+        AssistApprovalDialog(
+            request = pending,
+            onApprove = { rememberController ->
+                NexDeskHostManager.approvePendingIfMatching(pending.requestId, rememberController)
+            },
+            onReject = { NexDeskHostManager.rejectPendingIfMatching(pending.requestId) },
         )
     }
 }
