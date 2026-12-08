@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1105,4 +1106,158 @@ test('信令跨重启保留信任设备并拒绝冒用、旧凭据与撤销后�
   assert.deepEqual(await query(nextController, trustGrant.trustToken), []);
   connect();
   assert.equal((await nextController.nextOfType('session.rejected')).code, 'TRUST_DENIED');
+});
+
+
+async function postJson(url: string, body?: object, token?: string): Promise<JsonResponse> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      ...(body ? { 'content-type': 'application/json' } : {}),
+      ...(token ? { authorization: 'Bearer ' + token } : {}),
+    },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  return { status: response.status, headers: response.headers, body: await response.json() };
+}
+
+test('account registration is atomic, login issues a new token, and revoked tokens stay revoked after restart', async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nexdesk-account-state-'));
+  const previous = process.env.NEXDESK_ALLOW_REGISTER;
+  delete process.env.NEXDESK_ALLOW_REGISTER;
+  let restarted: Harness | undefined;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.NEXDESK_ALLOW_REGISTER;
+    else process.env.NEXDESK_ALLOW_REGISTER = previous;
+    await restarted?.signaling.stop();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+  const harness = await startHarness(t, { dataDir });
+  const base = harness.httpUrl + '/api/accounts/';
+  const credentials = { username: '测试-' + randomUUID(), password: randomUUID(), displayName: '测试设备' };
+  assert.deepEqual((await getJson(base + 'status')).body, { ok: true, hasAccounts: false, registrationOpen: true });
+  const registrations = await Promise.all(
+    [credentials, { username: randomUUID(), password: randomUUID() }].map((input) => postJson(base + 'register', input)),
+  );
+  assert.deepEqual(registrations.map((result) => result.status).sort(), [201, 403]);
+  const winner = registrations.findIndex((result) => result.status === 201);
+  const signup = registrations[winner]!;
+  const firstToken = signup.body.token as string;
+  assert.match(firstToken, /^nxa_[0-9a-f]{64}$/);
+  assert.equal(registrations[1 - winner]?.body.error, '当前账号中心未开放公开注册');
+  assert.deepEqual((await getJson(base + 'status')).body, { ok: true, hasAccounts: true, registrationOpen: false });
+  assert.deepEqual((await getJson(base + 'me', firstToken)).body, { ok: true, account: signup.body.account });
+
+  const loginFixture = { username: signup.body.account.username, password: randomUUID() };
+  assert.equal((await postJson(base + 'login', loginFixture)).status, 401);
+  // First-owner setup was contested, so use an explicitly registered fixture for the login round trip.
+  process.env.NEXDESK_ALLOW_REGISTER = '1';
+  const added = await postJson(base + 'register', { ...credentials, username: credentials.username + '-login' });
+  assert.equal(added.status, 201);
+  const login = await postJson(base + 'login', { username: added.body.account.username, password: credentials.password });
+  assert.equal(login.status, 200);
+  assert.deepEqual(login.body.account, added.body.account);
+  assert.notEqual(login.body.token, added.body.token);
+  const raw = await fs.readFile(path.join(dataDir, 'accounts.json'), 'utf8');
+  assert.equal(raw.includes(credentials.password), false);
+  assert.equal(raw.includes(login.body.token), false);
+  assert.ok(raw.includes(createHash('sha256').update(login.body.token).digest('hex')));
+
+  const controller = await TestClient.connect(harness.wsUrl);
+  await authController(controller, 'account-controller', 'Controller', firstToken);
+  assert.deepEqual((await controller.nextOfType('controller.auth.ok')).account, signup.body.account);
+  assert.equal((await postJson(base + 'logout', undefined, firstToken)).status, 200);
+  await controller.waitForClose();
+  assert.equal((await getJson(base + 'me', firstToken)).status, 401);
+
+  await harness.signaling.stop();
+  restarted = await startHarness(t, { dataDir });
+  const restartedMe = restarted.httpUrl + '/api/accounts/me';
+  assert.equal((await getJson(restartedMe, firstToken)).status, 401);
+  assert.deepEqual((await getJson(restartedMe, login.body.token)).body, { ok: true, account: login.body.account });
+});
+
+test('accounts isolate owned devices, audits and WOL while owned hosts can still approve assistance', async (t) => {
+  const previous = process.env.NEXDESK_ALLOW_REGISTER;
+  process.env.NEXDESK_ALLOW_REGISTER = '1';
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nexdesk-tenant-state-'));
+  let restarted: Harness | undefined;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.NEXDESK_ALLOW_REGISTER;
+    else process.env.NEXDESK_ALLOW_REGISTER = previous;
+    await restarted?.signaling.stop();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+  const harness = await startHarness(t, { dataDir });
+  const register = () => postJson(harness.httpUrl + '/api/accounts/register', { username: randomUUID(), password: randomUUID() });
+  const [first, second] = await Promise.all([register(), register()]);
+  assert.equal(first.status, 201);
+  assert.equal(second.status, 201);
+  const addHost = async (deviceId: string, ownerToken: string) => {
+    const connection = await TestClient.connect(harness.wsUrl);
+    connection.send(ownedRegistration({
+      deviceId, ownerToken, allowAssistCode: true, trustIdentity: createHash('sha256').update(deviceId).digest('hex'),
+    }));
+    await connection.nextOfType('agent.registered');
+    return connection;
+  };
+
+  const host = await addHost('first-device', first.body.token);
+  const otherHost = await addHost('second-device', second.body.token);
+  await addHost('legacy-device', OWNER_TOKEN);
+  const owner = await TestClient.connect(harness.wsUrl);
+  const foreign = await TestClient.connect(harness.wsUrl);
+  await authController(owner, 'first-controller', 'First controller', first.body.token);
+  await authController(foreign, 'second-controller', 'Second controller', second.body.token);
+  owner.send({ type: 'devices.list', requestId: 'list' });
+  assert.deepEqual((await owner.nextOfType('devices.list.result')).devices.map((device: any) => device.deviceId), ['first-device']);
+  const devices = (await getJson(harness.httpUrl + '/api/devices', second.body.token)).body.devices;
+  assert.deepEqual(devices.map((device: any) => device.deviceId), ['second-device']);
+
+  owner.send({ type: 'session.connect_owned', requestId: 'own', deviceId: 'first-device' });
+  assert.ok((await owner.nextOfType('session.ready')).sessionId);
+  foreign.send({ type: 'session.connect_owned', requestId: 'blocked', deviceId: 'first-device' });
+  assert.equal((await foreign.nextOfType('session.rejected')).code, 'FORBIDDEN');
+  const wol = harness.httpUrl + '/api/wol';
+  const mac = '00:11:22:33:44:55';
+  assert.equal((await postJson(wol, { deviceId: 'first-device', mac }, second.body.token)).status, 404);
+  assert.equal((await postJson(wol, { relayDeviceId: 'second-device', mac }, first.body.token)).status, 404);
+
+  host.send({ type: 'audit.push', event: {
+    id: 'tenant-audit', timestamp: Date.now(), deviceId: 'first-device', sessionId: 'test',
+    actor: 'human:test', method: 'sys.info', summary: 'owned fixture', riskLevel: 'safe', status: 'ok',
+  } });
+  assert.equal((await owner.nextOfType('audit.push')).event.id, 'tenant-audit');
+  assert.deepEqual((await getJson(harness.httpUrl + '/api/audit', second.body.token)).body.events, []);
+  await owner.close();
+
+  host.send({ type: 'assist.refresh', deviceId: 'first-device' });
+  const { invite } = await host.nextOfType('assist.invite');
+  foreign.send({ type: 'session.connect_assist', requestId: 'assist-owned', assistCode: invite.assistCode,
+    pin: invite.pin, requestedScopes: ['shell_exec'] });
+  const pending = await host.nextOfType('assist.request');
+  host.send({ type: 'assist.decision', requestId: pending.requestId, sessionId: pending.sessionId,
+    approved: true, grantedScopes: ['shell_exec'] });
+  const session = await foreign.nextOfType('session.ready');
+  foreign.send({ type: 'rpc.request', requestId: 'foreign-wol', sessionId: session.sessionId,
+    method: 'power.wol', actor: 'human:test', params: { mac } });
+  assert.equal((await foreign.nextOfType('rpc.response')).error.code, 'FORBIDDEN');
+
+  const logout = await postJson(harness.httpUrl + '/api/accounts/logout', undefined, second.body.token);
+  assert.equal(logout.status, 200);
+  await Promise.all([foreign.waitForClose(), otherHost.waitForClose()]);
+  assert.equal((await getJson(harness.httpUrl + '/api/accounts/me', first.body.token)).status, 200);
+  await harness.signaling.stop();
+
+  const statePath = path.join(dataDir, 'state.json');
+  const state = JSON.parse(await fs.readFile(statePath, 'utf8'));
+  delete state.devices.find((device: any) => device.deviceId === 'legacy-device').ownerId;
+  await fs.writeFile(statePath, JSON.stringify(state));
+  restarted = await startHarness(t, { dataDir });
+  const persisted = (await getJson(restarted.httpUrl + '/api/devices', first.body.token)).body.devices;
+  assert.equal(persisted[0].ownerId, first.body.account.userId);
+  assert.equal(persisted[0].online, false);
+  assert.equal(persisted[0].identityHash, undefined);
+  const legacy = (await getJson(restarted.httpUrl + '/api/devices', OWNER_TOKEN)).body.devices;
+  assert.deepEqual(legacy.map((device: any) => device.deviceId), ['legacy-device']);
 });

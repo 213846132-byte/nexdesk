@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { readVideoHeader } from './messages.js';
 import assert from 'node:assert/strict';
 import {
   assessCommandRisk,
@@ -37,6 +38,20 @@ test('scope checking enforces ai_automation for non-readonly AI calls', () => {
   assert.equal(hasRequiredScope(['input_control', 'ai_automation'], 'input.tap_target', true), true);
   assert.equal(hasRequiredScope(['input_control', 'ai_automation'], 'act.and_observe', true), true);
   assert.equal(hasRequiredScope(['input_control', 'ai_automation'], 'app.launch', true), true);
+});
+
+test('video RPC scope and NXV1 header match the wire format', () => {
+  for (const method of ['video.start', 'video.stop', 'video.keyframe'] as const) {
+    assert.equal(hasRequiredScope(['view_screen'], method), true);
+    assert.equal(hasRequiredScope(['input_control'], method), false);
+  }
+  const packet = Buffer.from('4e58563101000aa00578563412050000000000000165', 'hex');
+  assert.deepEqual(readVideoHeader(packet), {
+    keyFrame: true, width: 2560, height: 1440, timestampMs: 0x12345678, payloadLen: 5,
+  });
+  assert.equal(readVideoHeader(packet.subarray(0, 16)), undefined);
+  packet.writeUInt32LE(0xffffffff, 13);
+  assert.equal(readVideoHeader(packet), undefined);
 });
 
 test('formatHostForUrl wraps IPv6', () => {

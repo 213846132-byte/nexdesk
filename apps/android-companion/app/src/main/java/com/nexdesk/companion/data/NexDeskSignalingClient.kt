@@ -3,6 +3,7 @@ package com.nexdesk.companion.data
 import android.content.Context
 import android.os.SystemClock
 import android.util.Base64
+import com.nexdesk.companion.host.NexDeskHostManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -15,6 +16,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Callback
@@ -38,6 +42,9 @@ class NexDeskSignalingClient(context: Context) {
     val store = LocalStore(context)
 
     private val http = OkHttpClient.Builder().pingInterval(25, TimeUnit.SECONDS).build()
+    private val accountHttp = http.newBuilder()
+        .followRedirects(false).followSslRedirects(false).callTimeout(10, TimeUnit.SECONDS).build()
+    private val accountMutex = Mutex()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     // Socket callbacks, session transitions, and the RPC table share this instance's monitor.
@@ -55,6 +62,8 @@ class NexDeskSignalingClient(context: Context) {
     val connected: StateFlow<Boolean> = _connected.asStateFlow()
     private val _hasOwnerAccess = MutableStateFlow(false)
     val hasOwnerAccess: StateFlow<Boolean> = _hasOwnerAccess.asStateFlow()
+    private val _account = MutableStateFlow<AccountInfo?>(null)
+    val account: StateFlow<AccountInfo?> = _account.asStateFlow()
     private val _devices = MutableStateFlow<List<Device>>(emptyList())
     val devices: StateFlow<List<Device>> = _devices.asStateFlow()
     private val _savedHosts = MutableStateFlow(store.savedHosts)
@@ -84,7 +93,7 @@ class NexDeskSignalingClient(context: Context) {
             return false
         }
         val request = try {
-            Request.Builder().url(normalized).build()
+            signalingRequest(normalized)
         } catch (_: IllegalArgumentException) {
             showNotice("信令地址无效")
             return false
@@ -94,6 +103,9 @@ class NexDeskSignalingClient(context: Context) {
         clearNotice()
         val authToken = token?.trim()?.takeIf(String::isNotEmpty)
         val authLabel = label?.trim()?.takeIf(String::isNotEmpty) ?: store.controllerLabel
+        if (store.serverUrl != normalized || store.ownerToken != authToken.orEmpty()) {
+            store.saveAccount(normalized, authToken.orEmpty(), null)
+        }
         store.saveConnection(normalized, authToken.orEmpty(), authLabel)
         ownerToken = authToken
         _statusText.value = "正在连接信令…"
@@ -107,6 +119,107 @@ class NexDeskSignalingClient(context: Context) {
         socket = null
         resetConnection("未连接")
         previous?.close(1000, "user disconnect")
+    }
+
+    suspend fun fetchAccountStatus(serverUrl: String): Result<AccountServerStatus> = accountResult {
+        val result = requestAccount(serverUrl, "status")
+        AccountServerStatus(result.getBoolean("hasAccounts"), result.getBoolean("registrationOpen"))
+    }
+
+    suspend fun loginAccount(serverUrl: String, username: String, password: String): Result<AccountInfo> =
+        authenticateAccount(serverUrl, "login", username, password, null)
+
+    suspend fun registerAccount(
+        serverUrl: String, username: String, password: String, displayName: String? = null
+    ): Result<AccountInfo> = authenticateAccount(serverUrl, "register", username, password, displayName)
+
+    suspend fun logoutAccount(): Result<Unit> = accountResult {
+        accountMutex.withLock {
+            val serverUrl = store.serverUrl
+            val token = store.ownerToken
+            if (token.startsWith("nxa_")) {
+                requestAccount(serverUrl, "logout", token = token, acceptUnauthorized = true)
+            }
+            synchronized(this) {
+                store.saveAccount(serverUrl, "", null)
+                if (serverUrl.isBlank()) disconnect() else connect(serverUrl, null)
+            }
+            if (serverUrl.isNotBlank()) NexDeskHostManager.reconfigureAccount(serverUrl, null)
+        }
+    }
+
+    private suspend fun authenticateAccount(
+        serverUrl: String, action: String, username: String, password: String, displayName: String?
+    ): Result<AccountInfo> = accountResult {
+        accountMutex.withLock {
+            val normalized = serverUrl.trim()
+            val body = JSONObject().put("username", username.trim()).put("password", password)
+                .put("label", store.controllerLabel)
+            if (displayName != null) body.put("displayName", displayName)
+            val result = requestAccount(normalized, action, body)
+            val account = readAccount(result.optJSONObject("account"))
+                ?: throw IOException("账号中心未返回有效账号")
+            val token = result.optString("token")
+            if (!Regex("nxa_[0-9a-f]{64}").matches(token)) throw IOException("账号中心未返回有效令牌")
+            synchronized(this) {
+                store.saveAccount(normalized, token, account)
+                if (!connect(normalized, token)) throw IOException("信令地址无效")
+                _account.value = account
+            }
+            NexDeskHostManager.reconfigureAccount(normalized, token)
+            account
+        }
+    }
+
+    private suspend fun requestAccount(
+        serverUrl: String, action: String, body: JSONObject? = null, token: String? = null,
+        acceptUnauthorized: Boolean = false,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val signalUrl = signalingRequest(serverUrl.trim()).url
+        val basePath = signalUrl.encodedPath.trimEnd('/').removeSuffix("/ws")
+        val apiUrl = signalUrl.newBuilder().encodedPath("$basePath/api/accounts/$action")
+            .query(null).fragment(null).build()
+        val builder = Request.Builder().url(apiUrl)
+        if (action != "status") {
+            builder.post((body?.toString() ?: "{}").toRequestBody("application/json; charset=utf-8".toMediaType()))
+        }
+        token?.let { builder.header("Authorization", "Bearer $it") }
+        accountHttp.newCall(builder.build()).execute().use { response ->
+            if (acceptUnauthorized && response.code == 401) return@use JSONObject()
+            val result = runCatching { JSONObject(response.body?.string().orEmpty()) }.getOrNull()
+            if (!response.isSuccessful || result?.optBoolean("ok") != true) {
+                throw IOException(result?.optString("error")?.takeIf(String::isNotBlank)
+                    ?: "账号中心请求失败 (HTTP " + response.code + ")")
+            }
+            result
+        }
+    }
+
+    private fun signalingRequest(serverUrl: String): Request {
+        require(serverUrl.startsWith("ws://", true) || serverUrl.startsWith("wss://", true)) {
+            "信令地址需以 ws:// 或 wss:// 开头"
+        }
+        val request = Request.Builder().url(serverUrl).build()
+        require(request.url.username.isEmpty() && request.url.password.isEmpty()) { "信令地址不能包含凭据" }
+        return if (request.url.encodedPath == "/") {
+            request.newBuilder().url(request.url.newBuilder().encodedPath("/ws").build()).build()
+        } else request
+    }
+
+    private fun readAccount(value: JSONObject?): AccountInfo? {
+        if (value == null) return null
+        val userId = value.optionalString("userId") ?: return null
+        val username = value.optionalString("username") ?: return null
+        val displayName = value.optionalString("displayName") ?: return null
+        return AccountInfo(userId, username, displayName)
+    }
+
+    private suspend fun <T> accountResult(block: suspend () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: Exception) {
+        Result.failure(error)
     }
 
     @Synchronized
@@ -382,12 +495,14 @@ class NexDeskSignalingClient(context: Context) {
     private fun handleSignal(webSocket: WebSocket, message: JSONObject) {
         val requestId = message.optString("requestId")
         when (message.optString("type")) {
-            "controller.authed" -> {
+            "controller.auth.ok", "controller.authed" -> {
+                val firstResponse = !_connected.value
                 val owner = message.optBoolean("hasOwnerAccess")
                 _hasOwnerAccess.value = owner
+                _account.value = readAccount(message.optJSONObject("account"))
                 _connected.value = true
                 _statusText.value = if (owner) "已鉴权 · 自有设备权限" else "已鉴权 · 临时协助权限"
-                refreshAll()
+                if (firstResponse) refreshAll()
             }
             "devices.list.result" -> if (_hasOwnerAccess.value) {
                 _devices.value = parseDevices(message)
@@ -527,6 +642,7 @@ class NexDeskSignalingClient(context: Context) {
         trustedDevices = emptyMap()
         _connected.value = false
         _hasOwnerAccess.value = false
+        _account.value = null
         _devices.value = emptyList()
         _statusText.value = reason
         publishSavedHosts()

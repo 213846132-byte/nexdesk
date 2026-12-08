@@ -98,6 +98,7 @@ export interface RpcExecutorOptions {
   onAudit?: (event: AuditEvent) => void;
   now?: () => number;
   maxAuditEvents?: number;
+  videoRpc?: (sessionId: string, method: 'video.start' | 'video.stop' | 'video.keyframe', params: unknown) => Promise<unknown>;
 }
 
 const RPC_METHODS = new Set<string>(Object.keys(REQUIRED_SCOPE_BY_METHOD));
@@ -442,6 +443,11 @@ export class RpcExecutor {
         return this.fsDownloadChunk(params as FsChunkDownloadParams);
       case 'screen.displays':
         return this.screenDisplays();
+      case 'video.start':
+      case 'video.stop':
+      case 'video.keyframe':
+        if (!this.options.videoRpc) throw new RpcError('video_unavailable', 'H.264 video is unavailable');
+        return this.options.videoRpc(context.sessionId, method, params);
       case 'screen.capture':
         return this.options.bridge.screenshot(params as ScreenCaptureParams);
       case 'ui.windows':

@@ -5,8 +5,12 @@ import path from 'node:path';
 import WebSocket from 'ws';
 import {
   ALL_PERMISSION_SCOPES,
+  NXV1_HEADER_BYTES,
+  NXV1_MAX_PAYLOAD_BYTES,
+  readVideoHeader,
   normalizeAssistCode,
   type AgentMode,
+  type AccountInfo,
   type AuditEvent,
   type DeviceInfo,
   type FsChunkDownloadResult,
@@ -78,6 +82,7 @@ export interface NexDeskClientEvents {
   connected: { hasOwnerAccess: boolean };
   disconnected: { code: number; reason: string };
   audit: AuditEvent;
+  videoFrame: [sessionId: string, packet: Buffer];
   sessionOpened: ActiveSession;
   'trust.granted': TrustGrantPayload;
   sessionClosed: SessionClosedEvent;
@@ -137,12 +142,13 @@ interface DirectAuthWaiter {
 
 interface AuthWaiter {
   fallBack?: () => void;
-  resolve: (message: Extract<WireMessage, { type: 'controller.authed' }>) => void;
+  resolve: (message: Extract<WireMessage, { type: 'controller.authed' | 'controller.auth.ok' }>) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
 }
 
-type Listener<K extends NexDeskClientEventName> = (payload: NexDeskClientEvents[K]) => void;
+type EventArgs<K extends NexDeskClientEventName> = K extends 'videoFrame' ? NexDeskClientEvents[K] : [NexDeskClientEvents[K]];
+type Listener<K extends NexDeskClientEventName> = (...args: EventArgs<K>) => void;
 
 /**
  * 校验并去重权限位。空数组视为“未显式请求”，交由服务端默认策略。
@@ -182,7 +188,7 @@ export class NexDeskClient {
   private readonly transferTimeoutMs: number;
   private readonly assistTimeoutMs: number;
   private readonly defaultActor: string;
-  private readonly listeners = new Map<NexDeskClientEventName, Set<(payload: never) => void>>();
+  private readonly listeners = new Map<NexDeskClientEventName, Set<unknown>>();
   private readonly pending = new Map<string, PendingRequest>();
   private readonly sessions = new Map<string, ActiveSession>();
   private readonly directSockets = new Map<string, WebSocket>();
@@ -193,6 +199,7 @@ export class NexDeskClient {
   private connecting: Promise<void> | null = null;
   private heartbeat: NodeJS.Timeout | null = null;
   private hasOwner = false;
+  private currentAccount: AccountInfo | null = null;
 
   constructor(options: NexDeskClientOptions) {
     this.serverUrl = options.serverUrl;
@@ -216,6 +223,10 @@ export class NexDeskClient {
     return this.hasOwner;
   }
 
+  get account(): AccountInfo | null {
+    return this.currentAccount;
+  }
+
   get activeSessions(): ActiveSession[] {
     return [...this.sessions.values()];
   }
@@ -230,20 +241,20 @@ export class NexDeskClient {
       bucket = new Set();
       this.listeners.set(event, bucket);
     }
-    bucket.add(listener as (payload: never) => void);
+    bucket.add(listener);
     return () => {
-      bucket?.delete(listener as (payload: never) => void);
+      bucket?.delete(listener);
     };
   }
 
-  private emit<K extends NexDeskClientEventName>(event: K, payload: NexDeskClientEvents[K]): void {
+  private emit<K extends NexDeskClientEventName>(event: K, ...args: EventArgs<K>): void {
     const bucket = this.listeners.get(event);
     if (!bucket) {
       return;
     }
     for (const listener of bucket) {
       try {
-        (listener as Listener<K>)(payload);
+        (listener as Listener<K>)(...args);
       } catch (error) {
         if (event !== 'error') {
           this.emit('error', error instanceof Error ? error : new Error(String(error)));
@@ -276,6 +287,7 @@ export class NexDeskClient {
     this.socket = socket;
     this.isAuthed = false;
     this.hasOwner = false;
+    this.currentAccount = null;
 
     socket.on('message', (data: WebSocket.RawData) => {
       this.handleIncoming(data);
@@ -350,11 +362,12 @@ export class NexDeskClient {
     const authMessage = await this.authenticate(socket);
     this.isAuthed = true;
     this.hasOwner = authMessage.hasOwnerAccess;
+    this.currentAccount = authMessage.account ?? null;
     this.startHeartbeat(socket);
     this.emit('connected', { hasOwnerAccess: this.hasOwner });
   }
 
-  private authenticate(socket: WebSocket): Promise<Extract<WireMessage, { type: 'controller.authed' }>> {
+  private authenticate(socket: WebSocket): Promise<Extract<WireMessage, { type: 'controller.authed' | 'controller.auth.ok' }>> {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.authWaiter = null;
@@ -432,6 +445,7 @@ export class NexDeskClient {
     }
 
     switch (message.type) {
+      case 'controller.auth.ok':
       case 'controller.authed': {
         const waiter = this.authWaiter;
         if (!waiter) {
@@ -447,6 +461,25 @@ export class NexDeskClient {
           return;
         }
         waiter.resolve(message);
+        return;
+      }
+      case 'video.frame': {
+        const { sessionId, keyFrame, width, height, timestampMs, dataBase64 } = message;
+        if (!this.sessions.has(sessionId) || typeof dataBase64 !== 'string' ||
+            dataBase64.length > 4 * Math.ceil(NXV1_MAX_PAYLOAD_BYTES / 3) ||
+            !Number.isInteger(width) || width < 1 || width > 65535 ||
+            !Number.isInteger(height) || height < 1 || height > 65535 ||
+            !Number.isInteger(timestampMs) || timestampMs < 0 || timestampMs > 0xffffffff) return;
+        const payload = Buffer.from(dataBase64, 'base64');
+        if (!payload.length || payload.length > NXV1_MAX_PAYLOAD_BYTES) return;
+        const header = Buffer.alloc(NXV1_HEADER_BYTES);
+        header.write('NXV1');
+        header[4] = keyFrame === true ? 1 : 0;
+        header.writeUInt16LE(width, 5);
+        header.writeUInt16LE(height, 7);
+        header.writeUInt32LE(timestampMs, 9);
+        header.writeUInt32LE(payload.length, 13);
+        this.emit('videoFrame', sessionId, Buffer.concat([header, payload]));
         return;
       }
       case 'audit.push': {
@@ -672,7 +705,16 @@ export class NexDeskClient {
             timer,
           };
           this.directAuthWaiters.set(session.sessionId, waiter);
-          socket.on('message', (raw: WebSocket.RawData) => {
+          socket.on('message', (raw: WebSocket.RawData, binary: boolean) => {
+            if (binary) {
+              if (!Buffer.isBuffer(raw) || this.directSockets.get(session.sessionId) !== socket ||
+                  this.directAuthWaiters.has(session.sessionId) || !this.sessions.has(session.sessionId)) return;
+              const header = readVideoHeader(raw);
+              if (header && raw.length === NXV1_HEADER_BYTES + header.payloadLen) {
+                this.emit('videoFrame', session.sessionId, raw);
+              }
+              return;
+            }
             try {
               const message = JSON.parse(raw.toString()) as WireMessage;
               if (message.type === 'direct.authed' && message.sessionId === session.sessionId) this.handleIncoming(raw);
@@ -738,6 +780,7 @@ export class NexDeskClient {
     this.socket = null;
     this.isAuthed = false;
     this.hasOwner = false;
+    this.currentAccount = null;
     this.stopHeartbeat();
 
     const closeError = new NexDeskClientError(
@@ -774,6 +817,7 @@ export class NexDeskClient {
     this.socket = null;
     this.isAuthed = false;
     this.hasOwner = false;
+    this.currentAccount = null;
     this.stopHeartbeat();
     if (this.authWaiter) {
       this.authWaiter.reject(new NexDeskClientError('CONNECTION_CLOSED', `连接被替换: ${reason}`));

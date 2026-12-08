@@ -5,6 +5,7 @@ import { ALL_PERMISSION_SCOPES, type AuditEvent, type DeviceInfo, type Permissio
 export type PersistedDevice = Pick<
   DeviceInfo,
   | 'deviceId'
+  | 'ownerId'
   | 'name'
   | 'hostname'
   | 'platform'
@@ -14,7 +15,7 @@ export type PersistedDevice = Pick<
   | 'lastSeenAt'
   | 'endpoints'
   | 'stream'
-> & { mode?: DeviceInfo['mode'] };
+> & { mode?: DeviceInfo['mode']; identityHash?: string };
 
 export interface TrustedBinding {
   trustId: string;
@@ -26,10 +27,12 @@ export interface TrustedBinding {
   identityHash: string;
 }
 
+export type PersistedAuditEvent = AuditEvent & { ownerIds?: string[] };
+
 export interface PersistedState {
   devices: PersistedDevice[];
   trustedBindings: TrustedBinding[];
-  auditEvents: AuditEvent[];
+  auditEvents: PersistedAuditEvent[];
 }
 
 export interface StateStore {
@@ -99,12 +102,13 @@ function isTrustedBinding(value: unknown): value is TrustedBinding {
     Array.isArray(value.scopes) && value.scopes.every((scope) => ALL_PERMISSION_SCOPES.includes(scope));
 }
 
-function isAuditEvent(value: unknown): value is AuditEvent {
+function isAuditEvent(value: unknown): value is PersistedAuditEvent {
   return isRecord(value) && typeof value.id === 'string' && typeof value.timestamp === 'number' &&
     typeof value.deviceId === 'string' && typeof value.sessionId === 'string' &&
     typeof value.actor === 'string' && typeof value.method === 'string' &&
     typeof value.summary === 'string' && typeof value.riskLevel === 'string' &&
-    typeof value.status === 'string';
+    typeof value.status === 'string' &&
+    (value.ownerIds === undefined || (Array.isArray(value.ownerIds) && value.ownerIds.every((id) => typeof id === 'string')));
 }
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {

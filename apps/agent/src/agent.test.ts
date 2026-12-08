@@ -33,12 +33,32 @@ import { RpcError, RpcExecutor, type RpcCallContext, type RpcExecutorOptions } f
 import { prepareStream } from './stream.js';
 import { TrustStore } from './trust-store.js';
 import { buildMagicPacket } from './wol.js';
+import { videoPacketReader } from './winbridge.js';
 import type {
   AssistDialogRequest,
   AssistDialogResult,
   DesktopBridge,
   StatusBarHandle,
 } from './winbridge.js';
+
+test('video stdout handles split and coalesced NXV1 packets and rejects corrupt lengths', () => {
+  const key = Buffer.from('4e58563101000aa00578563412050000000000000165', 'hex');
+  const delta = Buffer.from(key);
+  delta[4] = 0;
+  delta[21] = 0x41;
+  const frames: Buffer[] = [];
+  const consume = videoPacketReader((packet) => frames.push(packet));
+  consume(key.subarray(0, 8));
+  consume(key.subarray(8, 18));
+  assert.deepEqual(frames, []);
+  consume(Buffer.concat([key.subarray(18), delta, key.subarray(0, 2)]));
+  assert.deepEqual(frames, [key, delta]);
+  consume(key.subarray(2));
+  assert.deepEqual(frames, [key, delta, key]);
+  const invalid = Buffer.from(key);
+  invalid.writeUInt32LE(0xffffffff, 13);
+  assert.throws(() => consume(invalid), /Invalid NXV1 header/);
+});
 
 function sha256(data: string | Buffer): string {
   return crypto.createHash('sha256').update(data).digest('hex');
@@ -1018,4 +1038,78 @@ test('收到 4002 (device replaced) 时 Agent 停止自动重连，避免双实�
 
   await new Promise((resolve) => setTimeout(resolve, 1_500));
   assert.equal(connections, 1, 'Agent should not reconnect after 4002 device replaced');
+});
+
+
+test('Agent reconfigure persists account binding and refreshes assist codes in owned mode', { timeout: 10_000 }, async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'nexdesk-agent-config-'));
+  const previous = process.env.NEXDESK_CONFIG_DIR;
+  process.env.NEXDESK_CONFIG_DIR = directory;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.NEXDESK_CONFIG_DIR;
+    else process.env.NEXDESK_CONFIG_DIR = previous;
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  const initial = await startTestAgent(t);
+  assert.equal(initial.frame.mode, 'assist');
+  const nextServer = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  t.after(async () => {
+    for (const socket of nextServer.clients) socket.terminate();
+    await new Promise<void>((resolve) => nextServer.close(() => resolve()));
+  });
+  await once(nextServer, 'listening');
+  const address = nextServer.address();
+  assert.ok(address && typeof address === 'object');
+  const serverUrl = 'ws://127.0.0.1:' + address.port + '/ws';
+  const localApi = 'http://127.0.0.1:' + initial.agent.getStatus().localApiPort + '/api/agent/';
+  const ownerToken = 'nxa_' + crypto.randomBytes(32).toString('hex');
+  const account = { userId: crypto.randomUUID(), username: crypto.randomUUID(), displayName: 'Test account' };
+  await fs.writeFile(path.join(directory, 'config.json'), JSON.stringify({ serverUrl, ownerToken, account }));
+  const reconfigure = (body: object, origin?: string) => fetch(localApi + 'reconfigure', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...(origin ? { origin } : {}) },
+    body: JSON.stringify(body),
+  });
+  assert.equal((await reconfigure({ mode: 'owned', ownerToken: null })).status, 400);
+  assert.equal((await reconfigure({ mode: 'owned', ownerToken, serverUrl }, 'https://example.invalid')).status, 403);
+  const registerNext = () => new Promise<{ socket: WebSocket; frame: Frame<'agent.register'> }>((resolve, reject) => {
+    nextServer.once('connection', (socket) => {
+      void receive(socket, 'agent.register').then((frame) => resolve({ socket, frame }), reject);
+    });
+  });
+
+  const initialClosed = once(initial.socket, 'close');
+  const ownedRegistration = registerNext();
+  assert.equal((await reconfigure({ mode: 'owned', serverUrl, ownerToken })).status, 200);
+  const owned = await ownedRegistration;
+  await initialClosed;
+  assert.equal(owned.frame.deviceId, initial.frame.deviceId);
+  assert.equal(owned.frame.ownerToken, ownerToken);
+  assert.equal(owned.frame.mode, 'owned');
+  assert.equal(owned.frame.allowAssistCode, true);
+  const invite = { deviceId: owned.frame.deviceId, assistCode: '123-456-789', pin: '654321', expiresAt: Date.now() + 60_000 };
+  const registered = receive(owned.socket, 'agent.heartbeat');
+  send(owned.socket, { type: 'agent.registered', deviceId: invite.deviceId, serverTime: Date.now(), assistInvite: invite });
+  await registered;
+  assert.equal(initial.agent.getStatus().assistCode, invite.assistCode);
+
+  const refresh = receive(owned.socket, 'assist.refresh');
+  const refreshing = fetch(localApi + 'assist/refresh', { method: 'POST' });
+  const request = await refresh;
+  const newInvite = { ...invite, assistCode: '987-654-321' };
+  send(owned.socket, { type: 'assist.invite', requestId: request.requestId, invite: newInvite });
+  const refreshed = await (await refreshing).json() as { assistCode: string };
+  assert.equal(refreshed.assistCode, newInvite.assistCode);
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(directory, 'config.json'), 'utf8')).account, account);
+
+  const ownedClosed = once(owned.socket, 'close');
+  const guestRegistration = registerNext();
+  assert.equal((await reconfigure({ mode: 'assist', ownerToken: null })).status, 200);
+  const guest = await guestRegistration;
+  await ownedClosed;
+  assert.equal(guest.frame.mode, 'assist');
+  assert.equal(guest.frame.ownerToken, undefined);
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(directory, 'config.json'), 'utf8')), {
+    mode: 'assist', ownerToken: null, serverUrl,
+  });
 });

@@ -118,6 +118,7 @@ private fun NexDeskApp(openHostTabRequests: kotlinx.coroutines.flow.StateFlow<In
     val updater = remember { AppUpdater(context, client.store) }
 
     val connected by client.connected.collectAsState()
+    val account by client.account.collectAsState()
     val statusText by client.statusText.collectAsState()
     val lastNotice by client.lastNotice.collectAsState()
     val session by client.session.collectAsState()
@@ -199,7 +200,7 @@ private fun NexDeskApp(openHostTabRequests: kotlinx.coroutines.flow.StateFlow<In
                             Column {
                                 Text("NexDesk", style = MaterialTheme.typography.titleMedium)
                                 Text(
-                                    text = statusText,
+                                    text = account?.let { "${it.displayName} · $statusText" } ?: statusText,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = NexColors.TextMuted,
                                 )
@@ -745,6 +746,7 @@ private fun SettingsTab(
     val activityContext = LocalContext.current
     val scope = rememberCoroutineScope()
     val connected by client.connected.collectAsState()
+    val account by client.account.collectAsState()
     val updateState by updater.state.collectAsState()
 
     var serverUrl by remember { mutableStateOf(client.store.serverUrl) }
@@ -753,11 +755,158 @@ private fun SettingsTab(
     var updateMirror by remember { mutableStateOf(client.store.updateMirror) }
     var showToken by remember { mutableStateOf(false) }
 
+    var accountUsername by remember { mutableStateOf(client.store.accountUsername) }
+    var accountPassword by remember { mutableStateOf("") }
+    var accountDisplayName by remember { mutableStateOf("") }
+    var registerMode by remember { mutableStateOf(false) }
+    var registrationOpen by remember { mutableStateOf(true) }
+    var accountBusy by remember { mutableStateOf(false) }
+
+    LaunchedEffect(serverUrl) {
+        val clean = serverUrl.trim()
+        if (clean.startsWith("ws://", true) || clean.startsWith("wss://", true)) {
+            client.fetchAccountStatus(clean).onSuccess { st ->
+                registrationOpen = st.registrationOpen
+                if (!st.hasAccounts && st.registrationOpen) {
+                    registerMode = true
+                }
+            }
+        }
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        item {
+            NexCard(
+                borderColor = if (account != null) NexColors.CyanBorder else NexColors.Border,
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("账号与设备自动绑定", style = MaterialTheme.typography.titleMedium)
+                    if (account != null) {
+                        NexStatusPill(
+                            label = account!!.displayName,
+                            accent = NexColors.Cyan,
+                            background = NexColors.CyanDim,
+                            showDot = true,
+                        )
+                    }
+                }
+
+                if (account != null) {
+                    Text(
+                        text = "@${account!!.username} · 已绑定到名下设备池",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NexColors.TextSecondary,
+                    )
+                    OutlinedButton(
+                        enabled = !accountBusy,
+                        onClick = {
+                            accountBusy = true
+                            scope.launch {
+                                client.logoutAccount()
+                                    .onSuccess {
+                                        ownerToken = ""
+                                        onToast("已退出账号")
+                                    }
+                                    .onFailure { onToast(it.message ?: "退出失败") }
+                                accountBusy = false
+                            }
+                        },
+                        border = BorderStroke(1.dp, NexColors.DangerBorder),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("退出登录", color = NexColors.Danger)
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = accountUsername,
+                        onValueChange = { accountUsername = it },
+                        label = { Text("账号") },
+                        colors = nexTextFieldColors(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (registerMode) {
+                        OutlinedTextField(
+                            value = accountDisplayName,
+                            onValueChange = { accountDisplayName = it },
+                            label = { Text("昵称（可选）") },
+                            colors = nexTextFieldColors(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    OutlinedTextField(
+                        value = accountPassword,
+                        onValueChange = { accountPassword = it },
+                        label = { Text("密码") },
+                        colors = nexTextFieldColors(),
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            enabled = !accountBusy && serverUrl.isNotBlank() && accountUsername.isNotBlank() && accountPassword.isNotEmpty(),
+                            onClick = {
+                                val cleanUrl = serverUrl.trim()
+                                client.store.serverUrl = cleanUrl
+                                client.store.controllerLabel = controllerLabel.trim().ifEmpty { "Android" }
+                                accountBusy = true
+                                scope.launch {
+                                    val res = if (registerMode) {
+                                        client.registerAccount(
+                                            cleanUrl,
+                                            accountUsername.trim(),
+                                            accountPassword,
+                                            accountDisplayName.trim().ifEmpty { null },
+                                        )
+                                    } else {
+                                        client.loginAccount(cleanUrl, accountUsername.trim(), accountPassword)
+                                    }
+                                    res.onSuccess {
+                                        ownerToken = client.store.ownerToken
+                                        accountPassword = ""
+                                        onToast("已登录 ${it.displayName}，设备已自动绑定")
+                                    }.onFailure {
+                                        onToast(it.message ?: "登录失败")
+                                    }
+                                    accountBusy = false
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = NexColors.Cyan,
+                                contentColor = Color(0xFF041411),
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(if (accountBusy) "处理中…" else if (registerMode) "创建并绑定" else "登录并绑定", fontWeight = FontWeight.SemiBold)
+                        }
+
+                        if (registrationOpen) {
+                            OutlinedButton(
+                                onClick = { registerMode = !registerMode },
+                                border = BorderStroke(1.dp, NexColors.BorderStrong),
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text(if (registerMode) "去登录" else "首次注册", color = NexColors.TextPrimary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             NexCard {
                 Text("信令连接", style = MaterialTheme.typography.titleMedium)

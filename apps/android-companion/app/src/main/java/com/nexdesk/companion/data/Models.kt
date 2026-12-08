@@ -1,5 +1,9 @@
 package com.nexdesk.companion.data
 
+data class AccountInfo(val userId: String, val username: String, val displayName: String)
+
+data class AccountServerStatus(val hasAccounts: Boolean, val registrationOpen: Boolean)
+
 data class Endpoint(val kind: String, val host: String, val port: Int, val priority: Int)
 
 data class DisplayInfo(

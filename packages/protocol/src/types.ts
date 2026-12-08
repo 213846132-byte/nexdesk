@@ -119,7 +119,14 @@ export interface SavedHostRecord {
   serverUrl?: string;
 }
 
+export interface AccountInfo {
+  userId: string;
+  username: string;
+  displayName: string;
+}
+
 export interface DeviceInfo {
+  ownerId?: string;
   deviceId: string;
   name: string;
   hostname: string;

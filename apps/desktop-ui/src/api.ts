@@ -35,10 +35,23 @@ export interface ActiveSessionView {
   trusted?: boolean;
 }
 
+export interface AccountInfo {
+  userId: string;
+  username: string;
+  displayName: string;
+}
+
+export interface AccountServerStatus {
+  ok: boolean;
+  hasAccounts: boolean;
+  registrationOpen: boolean;
+}
+
 export interface GatewayStatus {
   connectedToSignaling: boolean;
   serverUrl: string;
   hasOwnerAccess: boolean;
+  account?: AccountInfo | null;
   controllerId?: string;
   controllerLabel?: string;
   activeSessions: ActiveSessionView[];
@@ -543,6 +556,35 @@ export class GatewayApi {
     return requestJson(`${this.baseUrl}/api/mesh/launch`, {
       method: 'POST',
       body: JSON.stringify({}),
+    });
+  }
+
+  getAccountStatus(): Promise<AccountServerStatus> {
+    return requestJson(`${this.baseUrl}/api/account/status`);
+  }
+
+  loginAccount(username: string, password: string): Promise<{ ok: boolean; account: AccountInfo }> {
+    return requestJson(`${this.baseUrl}/api/account/login`, {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    });
+  }
+
+  registerAccount(
+    username: string,
+    password: string,
+    displayName?: string,
+  ): Promise<{ ok: boolean; account: AccountInfo }> {
+    return requestJson(`${this.baseUrl}/api/account/register`, {
+      method: 'POST',
+      body: JSON.stringify({ username, password, ...(displayName ? { displayName } : {}) }),
+    });
+  }
+
+  logoutAccount(): Promise<{ ok: boolean }> {
+    return requestJson(`${this.baseUrl}/api/account/logout`, {
+      method: 'POST',
+      body: '{}',
     });
   }
 }

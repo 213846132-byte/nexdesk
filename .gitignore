@@ -20,4 +20,8 @@ native/NexDesk.App/publish-sc/
 vendor/
 apps/desktop-ui/dist/
 .nexdesk/
+accounts.json
+accounts.json.*.tmp
+server-data/
 release/
+.gradle/

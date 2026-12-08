@@ -1,4 +1,5 @@
 import type {
+  AccountInfo,
   AgentMode,
   ArtemisConnectProfile,
   AssistInvite,
@@ -278,7 +279,43 @@ export interface PowerWolResult {
   port: number;
 }
 
+export const NXV1_HEADER_BYTES = 17;
+export const NXV1_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
+
+export function readVideoHeader(data: Uint8Array) {
+  if (data.byteLength < NXV1_HEADER_BYTES) return undefined;
+  const header = new DataView(data.buffer, data.byteOffset, NXV1_HEADER_BYTES);
+  if (header.getUint32(0) !== 0x4e585631) return undefined;
+  const payloadLen = header.getUint32(13, true);
+  const width = header.getUint16(5, true);
+  const height = header.getUint16(7, true);
+  if (!width || !height || !payloadLen || payloadLen > NXV1_MAX_PAYLOAD_BYTES) return undefined;
+  return { keyFrame: (header.getUint8(4) & 1) !== 0, width, height,
+    timestampMs: header.getUint32(9, true), payloadLen };
+}
+
+export interface VideoStartParams {
+  streamId: string;
+  displayIndex?: number;
+  fps?: number;
+  bitrateKbps?: number;
+  maxWidth?: number;
+}
+
+export interface VideoStartResult {
+  ok: boolean;
+  streamId: string;
+  codec: 'h264';
+  encoder: string;
+  width: number;
+  height: number;
+  fps: number;
+}
+
 export interface RpcMethodMap {
+  'video.start': { params: VideoStartParams; result: VideoStartResult };
+  'video.stop': { params: { streamId?: string }; result: { ok: boolean } };
+  'video.keyframe': { params: { streamId?: string }; result: { ok: boolean } };
   'sys.info': {
     params: Record<string, never> | undefined;
     result: {
@@ -460,6 +497,8 @@ export interface RpcResponseFrame<M extends RpcMethod = RpcMethod> {
 }
 
 export type WireMessage =
+  | { type: 'video.frame'; sessionId: string; seq: number; keyFrame: boolean;
+      width: number; height: number; timestampMs: number; dataBase64: string }
   // Handshake & Agent lifecycle
   | {
       type: 'agent.register';
@@ -567,6 +606,14 @@ export type WireMessage =
       type: 'controller.authed';
       controllerId: string;
       hasOwnerAccess: boolean;
+      account?: AccountInfo;
+      serverTime: number;
+    }
+  | {
+      type: 'controller.auth.ok';
+      controllerId: string;
+      hasOwnerAccess: boolean;
+      account?: AccountInfo;
       serverTime: number;
     }
   | {

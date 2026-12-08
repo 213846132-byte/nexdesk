@@ -18,6 +18,23 @@ class LocalStore(context: Context) {
         get() = prefs.getString("ownerToken", "").orEmpty()
         set(value) { prefs.edit().putString("ownerToken", value).apply() }
 
+    var accountUsername: String
+        get() = prefs.getString("accountUsername", "").orEmpty()
+        set(value) { prefs.edit().putString("accountUsername", value).apply() }
+
+    var accountDisplayName: String
+        get() = prefs.getString("accountDisplayName", "").orEmpty()
+        set(value) { prefs.edit().putString("accountDisplayName", value).apply() }
+
+    internal fun saveAccount(serverUrl: String, ownerToken: String, account: AccountInfo?) {
+        prefs.edit()
+            .putString("serverUrl", serverUrl)
+            .putString("ownerToken", ownerToken)
+            .putString("accountUsername", account?.username.orEmpty())
+            .putString("accountDisplayName", account?.displayName.orEmpty())
+            .apply()
+    }
+
     var allowOwnedDirect: Boolean
         get() = prefs.getBoolean("allowOwnedDirect", true)
         set(value) { prefs.edit().putBoolean("allowOwnedDirect", value).apply() }

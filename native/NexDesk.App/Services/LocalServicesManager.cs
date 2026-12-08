@@ -57,7 +57,7 @@ internal sealed class LocalServicesManager
         try
         {
             var runtime = ResolveRuntime();
-            var (serverUrl, ownerToken) = ReadConfig();
+            var (configDir, serverUrl, ownerToken) = ReadConfig();
             var server = new Uri(serverUrl);
             bool localServer = server.Port == SignalingPort &&
                 (server.Host == "127.0.0.1" || server.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase));
@@ -80,8 +80,14 @@ internal sealed class LocalServicesManager
                 {
                     ["NEXDESK_HOST"] = "127.0.0.1",
                     ["NEXDESK_PORT"] = SignalingPort.ToString(),
+                    ["NEXDESK_DATA_DIR"] = Path.Combine(configDir, "server-data"),
                 };
-                if (ownerToken != null) signalingEnvironment["NEXDESK_OWNER_TOKEN"] = ownerToken;
+                var legacyToken = Environment.GetEnvironmentVariable("NEXDESK_OWNER_TOKEN")?.Trim();
+                if (legacyToken?.StartsWith("nxa_", StringComparison.Ordinal) == true) legacyToken = null;
+                if (ownerToken != null && !ownerToken.StartsWith("nxa_", StringComparison.Ordinal))
+                    legacyToken = ownerToken;
+                // Account tokens must be resolved by the persisted account store.
+                signalingEnvironment["NEXDESK_OWNER_TOKEN"] = legacyToken ?? "";
                 StartChild("信令服务", runtime, runtime.Signaling, signalingEnvironment);
             }
 
@@ -98,8 +104,10 @@ internal sealed class LocalServicesManager
                 if (EasyTierLocator.Find() is { } easyTier)
                     agentEnvironment["NEXDESK_EASYTIER_PATH"] = easyTier.CorePath;
 
+                agentEnvironment["NEXDESK_OWNER_TOKEN"] = ownerToken ?? "";
                 StartChild("本机 Agent", runtime, runtime.Agent, agentEnvironment,
-                    "--mode", "assist", "--server", serverUrl, "--local-api-port", agentPort.ToString());
+                    "--mode", ownerToken != null ? "owned" : "assist",
+                    "--server", serverUrl, "--local-api-port", agentPort.ToString());
             }
 
             await WaitUntilReadyAsync(localServer, cancellationToken);
@@ -116,7 +124,7 @@ internal sealed class LocalServicesManager
         }
     }
 
-    private static (string ServerUrl, string? OwnerToken) ReadConfig()
+    private static (string ConfigDir, string ServerUrl, string? OwnerToken) ReadConfig()
     {
         string? configDir = Environment.GetEnvironmentVariable("NEXDESK_CONFIG_DIR")?.Trim();
         if (string.IsNullOrEmpty(configDir))
@@ -125,6 +133,7 @@ internal sealed class LocalServicesManager
 
         string? configuredUrl = null;
         string? configuredToken = null;
+        bool signedOut = false;
         if (File.Exists(path))
         {
             try
@@ -132,6 +141,8 @@ internal sealed class LocalServicesManager
                 using var config = JsonDocument.Parse(File.ReadAllText(path));
                 configuredUrl = GetString(config.RootElement, "serverUrl");
                 configuredToken = GetString(config.RootElement, "ownerToken");
+                signedOut = config.RootElement.TryGetProperty("ownerToken", out var token) &&
+                    token.ValueKind == JsonValueKind.Null;
             }
             catch (Exception error) when (error is IOException or JsonException or InvalidOperationException)
             {
@@ -146,7 +157,12 @@ internal sealed class LocalServicesManager
             !string.IsNullOrEmpty(server.UserInfo))
             throw new InvalidOperationException("NexDesk 信令地址必须是有效的 ws:// 或 wss:// 地址。");
 
-        return (url, FirstValue(Environment.GetEnvironmentVariable("NEXDESK_OWNER_TOKEN"), configuredToken));
+        var environmentToken = Environment.GetEnvironmentVariable("NEXDESK_OWNER_TOKEN");
+        bool savedAccount = configuredToken?.StartsWith("nxa_", StringComparison.Ordinal) == true;
+        var ownerToken = signedOut ? null :
+            savedAccount && (configuredUrl == null || configuredUrl.Trim() == url) ? configuredToken!.Trim() :
+            FirstValue(environmentToken, savedAccount ? null : configuredToken);
+        return (configDir, url, ownerToken);
     }
 
     private static string? GetString(JsonElement config, string name) =>

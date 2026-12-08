@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 
 import {
   type DisplayInfo,
+  type VideoStartParams,
   type InputClickParams,
   type InputHotkeyParams,
   type InputMoveParams,
@@ -21,6 +22,7 @@ import {
   type AssistDialogResult,
   type DesktopBridge,
   type StatusBarHandle,
+  type VideoProcess,
 } from './winbridge.js';
 
 interface PendingCall {
@@ -78,6 +80,10 @@ export class ServeDesktopBridge implements DesktopBridge {
       ...(options.executablePath ? { executablePath: options.executablePath } : {}),
       ...(options.defaultTimeoutMs ? { defaultTimeoutMs: options.defaultTimeoutMs } : {}),
     });
+  }
+
+  startVideo(params: VideoStartParams, onFrame: (packet: Buffer) => void): VideoProcess {
+    return this.fallback.startVideo(params, onFrame);
   }
 
   private executable(): string {

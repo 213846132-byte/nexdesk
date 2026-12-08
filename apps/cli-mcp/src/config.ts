@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ALL_PERMISSION_SCOPES, type SavedHostRecord } from '@nexdesk/protocol';
+import { ALL_PERMISSION_SCOPES, type AccountInfo, type SavedHostRecord } from '@nexdesk/protocol';
 
 /** 默认信令服地址（本机开发模式）。 */
 export const DEFAULT_SERVER_URL = 'ws://127.0.0.1:18790/ws';
@@ -16,11 +16,18 @@ export interface NexDeskConfig {
   serverUrl: string;
   /** 自有设备（owned）模式的共享令牌。 */
   ownerToken: string;
+  account?: AccountInfo;
   /** 本机主控显示名称，默认使用主机名。 */
   controllerLabel: string;
   controllerId: string;
   savedHosts: SavedHostRecord[];
 }
+
+type ConfigPatch = Partial<Omit<NexDeskConfig, 'ownerToken' | 'account'>> & {
+  ownerToken?: string | null;
+  account?: AccountInfo | null;
+};
+type FileConfig = Omit<ConfigPatch, 'account'> & { account?: AccountInfo; mode?: 'owned' | 'assist' };
 
 export class NexDeskConfigError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {
@@ -54,6 +61,15 @@ function cleanString(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+export function parseAccountInfo(value: unknown): AccountInfo | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const account = value as Partial<AccountInfo>;
+  const userId = cleanString(account.userId);
+  const username = cleanString(account.username);
+  const displayName = cleanString(account.displayName);
+  return userId && username && displayName ? { userId, username, displayName } : undefined;
+}
+
 function isSavedHost(value: unknown): value is SavedHostRecord {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const host = value as Partial<SavedHostRecord>;
@@ -75,7 +91,7 @@ function firstDefined(...values: Array<string | undefined>): string | undefined 
 }
 
 /** 读取配置文件；文件不存在时返回空对象。 */
-export function readConfigFile(): Partial<NexDeskConfig> {
+export function readConfigFile(): FileConfig {
   const filePath = configPath();
   let raw: string;
   try {
@@ -100,16 +116,19 @@ export function readConfigFile(): Partial<NexDeskConfig> {
   }
 
   const record = parsed as Record<string, unknown>;
-  const result: Partial<NexDeskConfig> = {};
+  const result: FileConfig = {};
   const serverUrl = cleanString(record.serverUrl);
   const ownerToken = cleanString(record.ownerToken);
   const controllerLabel = cleanString(record.controllerLabel);
   if (serverUrl) {
     result.serverUrl = serverUrl;
   }
-  if (ownerToken) {
-    result.ownerToken = ownerToken;
+  if (ownerToken || record.ownerToken === null) {
+    result.ownerToken = ownerToken ?? null;
   }
+  const account = parseAccountInfo(record.account);
+  if (account) result.account = account;
+  if (record.mode === 'owned' || record.mode === 'assist') result.mode = record.mode;
   if (controllerLabel) {
     result.controllerLabel = controllerLabel;
   }
@@ -135,13 +154,13 @@ export function loadConfig(overrides: Partial<NexDeskConfig> = {}): NexDeskConfi
       DEFAULT_SERVER_URL,
     ) ?? DEFAULT_SERVER_URL;
 
-  const ownerToken =
-    firstDefined(
-      cleanString(overrides.ownerToken),
-      cleanString(env.NEXDESK_OWNER_TOKEN),
-      fileConfig.ownerToken,
-      DEFAULT_OWNER_TOKEN,
-    ) ?? DEFAULT_OWNER_TOKEN;
+  const sameServer = fileConfig.serverUrl === undefined || fileConfig.serverUrl === serverUrl;
+  const fileToken = sameServer || !fileConfig.ownerToken?.startsWith('nxa_') ? fileConfig.ownerToken : undefined;
+  // A saved login or logout takes precedence over inherited legacy credentials.
+  const accountToken = fileToken === null ? '' : fileToken?.startsWith('nxa_') ? fileToken : undefined;
+  const ownerToken = overrides.ownerToken ?? accountToken ??
+    firstDefined(cleanString(env.NEXDESK_OWNER_TOKEN), fileToken ?? undefined, DEFAULT_OWNER_TOKEN) ?? DEFAULT_OWNER_TOKEN;
+  const account = overrides.account ?? (sameServer && ownerToken === fileConfig.ownerToken ? fileConfig.account : undefined);
 
   const controllerLabel =
     firstDefined(
@@ -157,7 +176,7 @@ export function loadConfig(overrides: Partial<NexDeskConfig> = {}): NexDeskConfi
   if (!fileConfig.controllerId && !overrides.controllerId) {
     writeConfigFile({ ...fileConfig, controllerId, savedHosts: fileConfig.savedHosts ?? [] });
   }
-  return { serverUrl, ownerToken, controllerLabel, controllerId, savedHosts };
+  return { serverUrl, ownerToken, controllerLabel, controllerId, savedHosts, ...(account ? { account } : {}) };
 }
 
 /**
@@ -165,15 +184,24 @@ export function loadConfig(overrides: Partial<NexDeskConfig> = {}): NexDeskConfi
  * 注意：环境变量只影响运行时生效值，不会被写进配置文件。
  * 传入空字符串表示从配置文件中删除该项。
  */
-export function saveConfig(patch: Partial<NexDeskConfig>): NexDeskConfig {
-  const next: Partial<NexDeskConfig> = { ...readConfigFile() };
+export function saveConfig(patch: ConfigPatch): NexDeskConfig {
+  const next: FileConfig = { ...readConfigFile() };
+  if ('account' in patch) {
+    if (patch.account) next.account = patch.account;
+    else delete next.account;
+  } else if (('ownerToken' in patch && patch.ownerToken !== next.ownerToken) ||
+             ('serverUrl' in patch && patch.serverUrl !== next.serverUrl)) {
+    delete next.account;
+  }
 
   for (const key of ['serverUrl', 'ownerToken', 'controllerLabel', 'controllerId'] as const) {
     if (!(key in patch)) {
       continue;
     }
     const cleaned = cleanString(patch[key]);
-    if (cleaned !== undefined) {
+    if (key === 'ownerToken' && patch.ownerToken === null) {
+      next.ownerToken = null;
+    } else if (cleaned !== undefined) {
       next[key] = cleaned;
     } else {
       delete next[key];
@@ -186,7 +214,7 @@ export function saveConfig(patch: Partial<NexDeskConfig>): NexDeskConfig {
   return loadConfig();
 }
 
-function writeConfigFile(next: Partial<NexDeskConfig>): void {
+function writeConfigFile(next: FileConfig): void {
   const directory = configDir();
   const target = configPath();
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });

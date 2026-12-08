@@ -7,7 +7,7 @@ import path from 'node:path';
 import { once } from 'node:events';
 import test from 'node:test';
 import type { AddressInfo } from 'node:net';
-import { WebSocketServer } from 'ws';
+import WebSocket, { WebSocketServer } from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { CallToolResultSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js';
@@ -191,6 +191,20 @@ async function startMockServer(trustGrant?: TrustGrantPayload): Promise<MockServ
         case 'rpc.request': {
           const params = message.params as Record<string, any>;
           switch (message.method) {
+            case 'video.start': {
+              rpcOk({ ok: true, streamId: params.streamId, codec: 'h264', encoder: 'mock H.264', width: 2560, height: 1440, fps: params.fps });
+              return;
+            }
+            case 'video.keyframe': {
+              rpcOk({ ok: true });
+              reply({ type: 'video.frame', sessionId: message.sessionId, seq: 0, keyFrame: true,
+                width: 2560, height: 1440, timestampMs: 0x12345678, dataBase64: 'AAAAAWU=' });
+              return;
+            }
+            case 'video.stop': {
+              rpcOk({ ok: true });
+              return;
+            }
             case 'screen.capture': {
               rpcOk({ format: 'jpeg', width: 2, height: 2, dataBase64: 'aW1hZ2U=' });
               return;
@@ -670,6 +684,56 @@ test('local gateway exposes MCP config, status and CORS preflight', async () => 
   }
 });
 
+test('gateway checks video origin and PIN, sends ready before relay NXV1, and stops by stream ID', { timeout: 5000 }, async () => {
+  const backend = await startMockServer();
+  const gateway = await createLocalGateway({
+    host: '127.0.0.1', port: 0, mobileAccess: true, accessPin: '124680',
+    config: { serverUrl: 'ws://127.0.0.1:' + backend.port + '/ws' }, autoConnect: false,
+  });
+  try {
+    await gateway.client.connect();
+    const session = await gateway.client.connectOwned('dev-1');
+    const url = gateway.url.replace('http:', 'ws:') + '/api/sessions/' + session.sessionId + '/video';
+    for (const [query, origin, reason] of [
+      ['', gateway.url, /401/],
+      ['?pin=124680', 'http://example.invalid', /403/],
+    ] as const) {
+      const denied = new WebSocket(url + query, { origin });
+      const [error] = await once(denied, 'error');
+      assert.match(String(error), reason);
+    }
+    const socket = new WebSocket(url + '?pin=124680', { origin: gateway.url });
+    const frames = new Promise<Array<{ data: Buffer; binary: boolean }>>((resolve, reject) => {
+      const received: Array<{ data: Buffer; binary: boolean }> = [];
+      socket.on('message', (data: Buffer, binary) => {
+        received.push({ data, binary });
+        if (received.length === 2) resolve(received);
+      });
+      socket.once('error', reject);
+    });
+    const [ready, packet] = await frames;
+    assert.equal(ready!.binary, false);
+    assert.deepEqual(JSON.parse(ready!.data.toString()), {
+      type: 'video.ready', codec: 'h264', encoder: 'mock H.264', width: 2560, height: 1440, fps: 60,
+    });
+    assert.equal(packet!.binary, true);
+    assert.equal(packet!.data.toString('hex'), '4e58563101000aa00578563412050000000000000165');
+    const closed = once(socket, 'close');
+    socket.close();
+    await closed;
+    const rpc = (method: string) => backend.messages.find((message) => message.method === method)?.params;
+    const deadline = Date.now() + 1000;
+    while (!rpc('video.stop') && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    const start = rpc('video.start') as { streamId: string };
+    assert.deepEqual(start, { streamId: start.streamId, fps: 60, bitrateKbps: 6000, maxWidth: 0 });
+    assert.deepEqual(rpc('video.keyframe'), { streamId: start.streamId });
+    assert.deepEqual(rpc('video.stop'), { streamId: start.streamId });
+  } finally {
+    await gateway.close();
+    await backend.close();
+  }
+});
+
 test('gateway proxies RPC and exposes full session/device views to the desktop UI', async () => {
   const server = await startMockServer();
   const gateway = await createLocalGateway({
@@ -1001,7 +1065,7 @@ test('NexDeskClient authenticates, runs RPC and transfers files via mock signali
   }
 });
 
-test('NexDeskClient upgrades to direct transport, routes RPC directly and falls back on disconnect', async () => {
+test('NexDeskClient upgrades to direct transport, routes RPC directly and falls back on disconnect', { timeout: 5000 }, async () => {
   const directServer = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await once(directServer, 'listening');
   const directPort = (directServer.address() as AddressInfo).port;
@@ -1043,6 +1107,12 @@ test('NexDeskClient upgrades to direct transport, routes RPC directly and falls 
     assert.equal((directResult as unknown as { direct: boolean }).direct, true);
     assert.equal(directRequests.some((message) => message.type === 'rpc.request'), true);
     assert.equal(relayRequests.some((message) => message.type === 'rpc.request'), false);
+    const packet = Buffer.from('4e58563101000aa00578563412050000000000000165', 'hex');
+    const binaryVideo = new Promise<[string, Buffer]>((resolve) => {
+      const off = client.on('videoFrame', (...frame) => { off(); resolve(frame); });
+    });
+    directPeer!.send(packet);
+    assert.deepEqual(await binaryVideo, [session.sessionId, packet]);
     directPeer?.close();
     const fallbackDeadline = Date.now() + 1_000;
     while (client.getSession(session.sessionId)?.transport !== 'relay' && Date.now() < fallbackDeadline) await new Promise((resolve) => setTimeout(resolve, 10));
@@ -1193,4 +1263,120 @@ test('gateway forwards agent and mesh requests and reports unavailable loopback 
     if (previousMesh === undefined) delete process.env.NEXDESK_MESH_API_PORT;
     else process.env.NEXDESK_MESH_API_PORT = previousMesh;
   }
+});
+
+
+test('local account endpoints persist credentials, reconnect the controller and rebind the Agent', async (t) => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'nexdesk-gateway-account-'));
+  const keys = ['NEXDESK_CONFIG_DIR', 'NEXDESK_AGENT_API_PORT', 'NEXDESK_OWNER_TOKEN', 'NEXDESK_SERVER'] as const;
+  const oldEnv = keys.map((key) => process.env[key]);
+  const tokens = Array.from({ length: 2 }, () => 'nxa_' + crypto.randomBytes(32).toString('hex'));
+  const account = { userId: crypto.randomUUID(), username: crypto.randomUUID(), displayName: 'Test account' };
+  const password = crypto.randomUUID();
+  const agentChanges: unknown[] = [];
+  const authTokens: unknown[] = [];
+  const accountRequests: Array<{ url?: string; token?: string; body: unknown }> = [];
+  const upstream = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : undefined;
+    const reply = (status: number, data: object) => {
+      response.writeHead(status, { 'content-type': 'application/json' });
+      response.end(JSON.stringify(data));
+    };
+    if (request.url === '/api/agent/reconfigure') {
+      agentChanges.push(body);
+      reply(200, { ok: true });
+      return;
+    }
+    accountRequests.push({ url: request.url, token: request.headers.authorization, body });
+    switch (request.url) {
+      case '/api/accounts/status':
+        reply(200, { ok: true, hasAccounts: false, registrationOpen: true });
+        break;
+      case '/api/accounts/register':
+        reply(201, { ok: true, account, token: tokens[0] });
+        break;
+      case '/api/accounts/login':
+        if (body.password === password) reply(200, { ok: true, account, token: tokens[1] });
+        else reply(401, { ok: false, error: 'Invalid credentials' });
+        break;
+      case '/api/accounts/logout':
+        reply(200, { ok: true });
+        break;
+      default:
+        reply(404, { ok: false });
+    }
+  });
+  const wss = new WebSocketServer({ server: upstream });
+  wss.on('connection', (socket) => {
+    socket.on('message', (raw) => {
+      const hello = JSON.parse(raw.toString());
+      if (hello.type !== 'controller.hello') return;
+      authTokens.push(hello.ownerToken);
+      const owned = tokens.includes(hello.ownerToken);
+      socket.send(JSON.stringify({
+        type: owned ? 'controller.auth.ok' : 'controller.authed',
+        controllerId: hello.controllerId, hasOwnerAccess: owned, ...(owned ? { account } : {}), serverTime: Date.now(),
+      }));
+    });
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const port = (upstream.address() as AddressInfo).port;
+  const serverUrl = 'ws://127.0.0.1:' + port + '/ws';
+  process.env.NEXDESK_CONFIG_DIR = directory;
+  process.env.NEXDESK_AGENT_API_PORT = String(port);
+  process.env.NEXDESK_OWNER_TOKEN = crypto.randomUUID();
+  delete process.env.NEXDESK_SERVER;
+  const gateway = await createLocalGateway({ port: 0, autoConnect: false, config: { serverUrl }, logger: () => undefined });
+  t.after(async () => {
+    await gateway.close();
+    wss.close();
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    for (const [index, key] of keys.entries()) {
+      if (oldEnv[index] === undefined) delete process.env[key];
+      else process.env[key] = oldEnv[index]!;
+    }
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  });
+  const endpoint = gateway.url + '/api/account/';
+  const credentials = { username: account.username, password };
+  const post = (route: string, data?: object) => fetch(endpoint + route, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: data ? JSON.stringify(data) : undefined,
+  });
+  assert.equal((await fetch(endpoint + 'status', { headers: { origin: 'https://example.invalid' } })).status, 403);
+  assert.deepEqual(await (await fetch(endpoint + 'status')).json(), { ok: true, hasAccounts: false, registrationOpen: true });
+  assert.equal((await post('login', { ...credentials, password: crypto.randomUUID() })).status, 401);
+  assert.deepEqual(agentChanges, []);
+  assert.deepEqual(authTokens, []);
+
+  const registration = await post('register', { ...credentials, displayName: account.displayName });
+  assert.equal(registration.status, 201);
+  const publicReply = await registration.json() as Record<string, unknown>;
+  assert.deepEqual(publicReply.account, account);
+  assert.equal(publicReply.token, undefined);
+  assert.deepEqual(gateway.client.account, account);
+  assert.deepEqual(loadConfig().account, account);
+  assert.equal(loadConfig().ownerToken, tokens[0]);
+  assert.equal((await post('login', credentials)).status, 200);
+  assert.equal(loadConfig().ownerToken, tokens[1]);
+  const status = await (await fetch(gateway.url + '/api/status')).json() as Record<string, unknown>;
+  assert.deepEqual(status.account, account);
+
+  assert.equal((await post('logout')).status, 200);
+  assert.equal(accountRequests.at(-1)?.token, 'Bearer ' + tokens[1]);
+  assert.deepEqual(authTokens, [tokens[0], tokens[1], undefined]);
+  assert.deepEqual(agentChanges, [
+    { mode: 'owned', ownerToken: tokens[0], serverUrl },
+    { mode: 'owned', ownerToken: tokens[1], serverUrl },
+    { mode: 'assist', ownerToken: null, serverUrl },
+  ]);
+  assert.equal(gateway.client.account, null);
+  assert.equal(loadConfig().account, undefined);
+  assert.equal(loadConfig().ownerToken, '');
+  const saved = await fs.promises.readFile(path.join(directory, 'config.json'), 'utf8');
+  assert.equal(saved.includes(password), false);
+  assert.equal(tokens.some((token) => saved.includes(token)), false);
 });

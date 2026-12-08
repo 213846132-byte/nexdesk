@@ -6,6 +6,10 @@ import { fileURLToPath } from 'node:url';
 
 import {
   ALL_PERMISSION_SCOPES,
+  NXV1_HEADER_BYTES,
+  readVideoHeader,
+  type VideoStartParams,
+  type VideoStartResult,
   type DisplayInfo,
   type InputClickParams,
   type InputHotkeyParams,
@@ -59,8 +63,16 @@ export interface DesktopBridge {
     scopes: PermissionScope[],
     onRevoke: () => void,
   ): StatusBarHandle;
+  startVideo?(params: VideoStartParams, onFrame: (packet: Buffer) => void): VideoProcess;
   /** Optional teardown for bridges that keep a warm worker process alive. */
   dispose?(): void;
+}
+
+export interface VideoProcess {
+  ready: Promise<VideoStartResult>;
+  closed: Promise<void>;
+  keyframe(): boolean;
+  stop(): void;
 }
 
 export class WinBridgeUnavailableError extends Error {
@@ -234,6 +246,93 @@ function killProcessTree(child: ChildProcess): void {
   }
 }
 
+/** Consume arbitrary stdout chunk boundaries with one allocation per complete packet. */
+export function videoPacketReader(onFrame: (packet: Buffer) => void): (chunk: Buffer) => void {
+  const header = Buffer.alloc(NXV1_HEADER_BYTES);
+  let packet: Buffer | undefined;
+  let used = 0;
+  return (chunk) => {
+    let offset = 0;
+    while (offset < chunk.length) {
+      const target = packet ?? header;
+      const count = Math.min(chunk.length - offset, target.length - used);
+      chunk.copy(target, used, offset, offset + count);
+      offset += count;
+      used += count;
+      if (used !== target.length) continue;
+      if (!packet) {
+        const frame = readVideoHeader(header);
+        if (!frame) throw new Error('Invalid NXV1 header from WinBridge');
+        packet = Buffer.allocUnsafe(NXV1_HEADER_BYTES + frame.payloadLen);
+        header.copy(packet);
+      } else {
+        const complete = packet;
+        packet = undefined;
+        used = 0;
+        onFrame(complete);
+      }
+    }
+  };
+}
+
+function spawnVideo(executable: string, params: VideoStartParams, onFrame: (packet: Buffer) => void): VideoProcess {
+  const child = spawn(executable, ['stream-h264',
+    '--display', String(params.displayIndex ?? 0), '--fps', String(params.fps ?? 60),
+    '--bitrate', String((params.bitrateKbps ?? 6000) * 1000), '--max-width', String(params.maxWidth ?? 0),
+  ], { windowsHide: true, stdio: 'pipe' });
+  let stopping = false;
+  let killTimer: NodeJS.Timeout | undefined;
+  const stop = (): void => {
+    if (stopping || child.exitCode !== null || child.signalCode !== null) return;
+    stopping = true;
+    child.stdin.end('stop\n');
+    killTimer = setTimeout(() => child.kill(), 750);
+    killTimer.unref();
+  };
+  child.stdin.on('error', () => stop());
+  const closed = new Promise<void>((resolve) => child.once('close', () => {
+    clearTimeout(killTimer);
+    resolve();
+  }));
+  const ready = new Promise<VideoStartResult>((resolve, reject) => {
+    let diagnostic = '';
+    const timer = setTimeout(() => { reject(new Error('WinBridge video startup timed out')); stop(); }, 8_000);
+    const lines = readline.createInterface({ input: child.stderr });
+    lines.on('line', (line) => {
+      try {
+        const info = JSON.parse(line) as Partial<VideoStartResult> & { error?: unknown };
+        if (typeof info.error === 'string') {
+          diagnostic = info.error.slice(0, 400);
+          return;
+        }
+        const { encoder, width, height, fps } = info;
+        if (info.ok === true && typeof encoder === 'string' && typeof width === 'number' && width > 0 &&
+            typeof height === 'number' && height > 0 && typeof fps === 'number' && fps > 0) {
+          clearTimeout(timer);
+          resolve({ ok: true, streamId: params.streamId, codec: 'h264', encoder, width, height, fps });
+          return;
+        }
+      } catch { /* Save text diagnostics for startup failures. */ }
+      if (line.trim()) diagnostic = line.slice(0, 400);
+    });
+    child.on('error', reject);
+    child.once('close', (code) => {
+      clearTimeout(timer);
+      reject(new Error(diagnostic || 'WinBridge video exited (' + code + ')'));
+    });
+    const consume = videoPacketReader(onFrame);
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (stopping) return;
+      try { consume(chunk); } catch (error) { reject(error); stop(); }
+    });
+  });
+  return { ready, closed, stop, keyframe: () => {
+    if (stopping || !child.stdin.writable || child.stdin.writableLength > 0) return false;
+    child.stdin.write('keyframe\n');
+    return true;
+  } };
+}
+
 export interface ProcessDesktopBridgeOptions {
   executablePath?: string;
   defaultTimeoutMs?: number;
@@ -245,6 +344,10 @@ export interface ProcessDesktopBridgeOptions {
  * object on stdout.
  */
 export class ProcessDesktopBridge implements DesktopBridge {
+  startVideo(params: VideoStartParams, onFrame: (packet: Buffer) => void): VideoProcess {
+    return spawnVideo(this.executable(), params, onFrame);
+  }
+
   private readonly options: ProcessDesktopBridgeOptions;
 
   constructor(options: ProcessDesktopBridgeOptions = {}) {

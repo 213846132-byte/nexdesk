@@ -166,6 +166,7 @@ object NexDeskHostManager {
         if (ownsRun(token)) stop("屏幕共享服务已停止")
     }
 
+    @Suppress("UNUSED_PARAMETER")
     internal fun projectionStarted(
         token: String,
         manager: ScreenCaptureManager,
@@ -186,7 +187,7 @@ object NexDeskHostManager {
         val device = HostDevice(state.value.deviceId, deviceName.trim().ifBlank { model }, model,
             Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown", Build.VERSION.RELEASE)
         val cleanOwnerToken = ownerToken?.trim()?.takeIf(String::isNotEmpty)
-        val ownedMode = allowOwnedDirect && cleanOwnerToken != null
+        val ownedMode = cleanOwnerToken != null
         configuration = Connection(request, device, cleanOwnerToken, ownedMode)
         capture = manager
         reconnectDelay = 1_000L
@@ -194,6 +195,24 @@ object NexDeskHostManager {
             it.copy(projectionReady = true, hostMode = if (ownedMode) "owned" else "assist", statusText = "正在连接信令…")
         }
         connect(token)
+    }
+
+    internal fun reconfigureAccount(serverUrl: String, ownerToken: String?) {
+        main.launch {
+            val token = runToken ?: return@launch
+            val current = configuration ?: return@launch
+            val request = signalRequest(serverUrl) ?: return@launch
+            if (current.request.url == request.url && current.ownerToken == ownerToken) return@launch
+            configuration = current.copy(request = request, ownerToken = ownerToken, allowOwnedDirect = ownerToken != null)
+            val previous = socket
+            socket = null
+            previous?.cancel()
+            reconnectJob?.cancel()
+            clearConnection("正在连接信令…")
+            reconnectDelay = 1_000L
+            mutableState.update { it.copy(hostMode = if (ownerToken != null) "owned" else "assist") }
+            connect(token)
+        }
     }
 
     private fun signalRequest(serverUrl: String): Request? {

@@ -1,12 +1,15 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import WebSocket, { WebSocketServer } from 'ws';
 import {
   REQUIRED_SCOPE_BY_METHOD,
+  type AccountInfo,
   type AuditEvent,
   type DeviceInfo,
   type PermissionScope,
@@ -19,6 +22,7 @@ import {
   DEFAULT_GATEWAY_PORT,
   listSavedHosts,
   loadConfig,
+  parseAccountInfo,
   removeSavedHost,
   upsertSavedHost,
   saveConfig,
@@ -60,6 +64,27 @@ export interface LocalGatewayOptions {
   defaultActor?: string;
   /** 日志输出函数（默认写 stderr）。 */
   logger?: (message: string) => void;
+}
+
+const buildSessionView = (session: ActiveSession) => ({
+  sessionId: session.sessionId,
+  mode: session.mode,
+  device: session.device,
+  grantedScopes: session.grantedScopes,
+  ...(session.trusted ? { trusted: true } : {}),
+  connectedAt: session.connectedAt,
+  ...(session.directControlUrl ? { directControlUrl: session.directControlUrl } : {}),
+  transport: session.transport,
+  ...(session.directEndpoint ? { directEndpoint: session.directEndpoint } : {}),
+  ...(session.directRttMs !== undefined ? { directRttMs: session.directRttMs } : {}),
+});
+
+export interface GatewayStatus {
+  connectedToSignaling: boolean;
+  serverUrl: string;
+  hasOwnerAccess: boolean;
+  account?: AccountInfo | null;
+  activeSessions: ReturnType<typeof buildSessionView>[];
 }
 
 export interface LocalGateway {
@@ -261,14 +286,14 @@ function proxyLoopback(
   });
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJsonBody(req: IncomingMessage, limit = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buffer.length;
-    if (total > MAX_BODY_BYTES) {
-      throw new HttpError(413, `请求体超过 ${MAX_BODY_BYTES} 字节限制`);
+    if (total > limit) {
+      throw new HttpError(413, `请求体超过 ${limit} 字节限制`);
     }
     chunks.push(buffer);
   }
@@ -482,6 +507,13 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
   let closed = false;
   let eventSequence = 0;
   let reconnectTimer: NodeJS.Timeout | null = null;
+  let configQueue: Promise<unknown> = Promise.resolve();
+
+  const changeConfig = <T>(change: () => Promise<T>): Promise<T> => {
+    const pending = configQueue.then(change);
+    configQueue = pending.catch(() => undefined);
+    return pending;
+  };
 
   const broadcast = (payload: { type: string } & Record<string, unknown>): void => {
     eventSequence += 1;
@@ -502,25 +534,13 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
     }
   };
 
-  const buildSessionView = (session: ActiveSession) => ({
-    sessionId: session.sessionId,
-    mode: session.mode,
-    device: session.device,
-    grantedScopes: session.grantedScopes,
-    ...(session.trusted ? { trusted: true } : {}),
-    connectedAt: session.connectedAt,
-    ...(session.directControlUrl ? { directControlUrl: session.directControlUrl } : {}),
-    transport: session.transport,
-    ...(session.directEndpoint ? { directEndpoint: session.directEndpoint } : {}),
-    ...(session.directRttMs !== undefined ? { directRttMs: session.directRttMs } : {}),
-  });
-
   let client: NexDeskClient;
 
-  const buildStatus = () => ({
+  const buildStatus = (): GatewayStatus => ({
     connectedToSignaling: client.connected,
     serverUrl: config.serverUrl,
     hasOwnerAccess: client.hasOwnerAccess,
+    account: client.connected ? client.account : config.account ?? null,
     activeSessions: [...activeSessions.values()].map(buildSessionView),
   });
 
@@ -631,6 +651,8 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
       reconnectTimer = null;
     }
     activeSessions.clear();
+    connectingByDevice.clear();
+    audits.length = 0;
     const previous = client;
     await previous.close().catch(() => undefined);
     client = makeClient();
@@ -640,6 +662,52 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
     } catch (error) {
       scheduleReconnect();
       return (error as Error).message;
+    }
+  };
+
+  const requestAccount = async (
+    action: 'status' | 'register' | 'login' | 'logout',
+    body?: Record<string, unknown>,
+    token?: string,
+  ): Promise<{ status: number; data: Record<string, unknown> }> => {
+    try {
+      const url = new URL(config.serverUrl);
+      if (url.username || url.password) throw new Error('Signaling URL contains credentials');
+      url.protocol = url.protocol === 'wss:' ? 'https:' : 'http:';
+      url.pathname = url.pathname.replace(/\/+$/, '').replace(/\/ws$/, '') + '/api/accounts/' + action;
+      url.search = '';
+      url.hash = '';
+      const response = await fetch(url, {
+        method: action === 'status' ? 'GET' : 'POST',
+        headers: {
+          ...(body ? { 'content-type': 'application/json' } : {}),
+          ...(token ? { authorization: 'Bearer ' + token } : {}),
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+        redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
+      });
+      return { status: response.status, data: asRecord(await response.json()) };
+    } catch {
+      throw new HttpError(502, '无法访问账号中心', 'ACCOUNT_SERVICE_UNAVAILABLE');
+    }
+  };
+
+  const reconfigureAgent = async (ownerToken: string | null): Promise<string | undefined> => {
+    const port = Number(process.env.NEXDESK_AGENT_API_PORT || 18794);
+    try {
+      const response = await fetch('http://127.0.0.1:' + port + '/api/agent/reconfigure', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mode: ownerToken ? 'owned' : 'assist', ownerToken, serverUrl: config.serverUrl }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(3000),
+      });
+      await response.body?.cancel();
+      if (!response.ok) return '本机 Agent 未能更新配置（HTTP ' + response.status + '）';
+    } catch (error) {
+      const code = ((error as Error).cause as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== 'ECONNREFUSED') return '本机 Agent 未能更新配置';
     }
   };
 
@@ -700,7 +768,8 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
     const meshProxy = url.pathname.startsWith('/api/mesh/');
     const savedHostPath = url.pathname.startsWith('/api/saved-hosts/');
     const privateRoute = agentProxy || meshProxy || savedHostPath ||
-      url.pathname === '/api/saved-hosts' || url.pathname === '/api/connect/trusted';
+      url.pathname.startsWith('/api/account/') || url.pathname === '/api/saved-hosts' ||
+      url.pathname === '/api/connect/trusted' || url.pathname === '/api/mcp-config';
     if (privateRoute && !local) throw new HttpError(403, '接口仅向本机访问开放', 'LOCAL_ACCESS_REQUIRED');
 
     if (agentProxy) {
@@ -731,6 +800,55 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
 
       case 'GET /api/status': {
         sendJson(res, 200, buildStatus());
+        return;
+      }
+
+      case 'GET /api/account/status': {
+        const { status, data } = await requestAccount('status');
+        sendJson(res, status, data);
+        return;
+      }
+
+      case 'POST /api/account/register':
+      case 'POST /api/account/login': {
+        const body = await readJsonBody(req, 8192);
+        await changeConfig(async () => {
+          const action = route.endsWith('/register') ? 'register' : 'login';
+          const { status, data } = await requestAccount(action, {
+            username: body.username,
+            password: body.password,
+            ...(action === 'register' ? { displayName: body.displayName } : {}),
+            label: optionalString(body.label) ?? config.controllerLabel,
+          });
+          if (status >= 400) {
+            sendJson(res, status, { ok: false, error: optionalString(data.error) ?? '账号操作失败' });
+            return;
+          }
+          const account = parseAccountInfo(data.account);
+          const ownerToken = optionalString(data.token);
+          if (data.ok !== true || !account || !ownerToken || !/^nxa_[0-9a-f]{64}$/.test(ownerToken)) {
+            throw new HttpError(502, '账号中心返回的数据无效', 'INVALID_ACCOUNT_RESPONSE');
+          }
+          config = saveConfig({ serverUrl: config.serverUrl, ownerToken, account });
+          const [connectionError, agentError] = await Promise.all([replaceClient(), reconfigureAgent(ownerToken)]);
+          sendJson(res, status, { ok: true, ...buildStatus(), account, connectionError, agentError });
+        });
+        return;
+      }
+
+      case 'POST /api/account/logout': {
+        await changeConfig(async () => {
+          if (config.ownerToken.startsWith('nxa_')) {
+            const { status, data } = await requestAccount('logout', undefined, config.ownerToken);
+            if (data.ok !== true && status !== 401) {
+              sendJson(res, status, { ok: false, error: optionalString(data.error) ?? '退出账号失败' });
+              return;
+            }
+          }
+          config = saveConfig({ serverUrl: config.serverUrl, ownerToken: null, account: null });
+          const [connectionError, agentError] = await Promise.all([replaceClient(), reconfigureAgent(null)]);
+          sendJson(res, 200, { ok: true, ...buildStatus(), connectionError, agentError });
+        });
         return;
       }
 
@@ -783,7 +901,8 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
           lanHosts,
           artemisHint: '使用 Artemis/Moonlight 串流；先在 NexDesk 控制台为在线设备运行串流体检或引导。',
           devices,
-          ...(url.searchParams.get('includeToken') === '1' ? { ownerToken: config.ownerToken } : {}),
+          ...(local && url.searchParams.get('includeToken') === '1' && !config.ownerToken.startsWith('nxa_')
+            ? { ownerToken: config.ownerToken } : {}),
         });
         return;
       }
@@ -804,11 +923,18 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
         if (Object.keys(patch).length === 0) {
           throw new HttpError(400, '没有可更新的配置字段（serverUrl / ownerToken / controllerLabel）');
         }
-        config = saveConfig(patch);
-        const connectionError = await replaceClient();
-        sendJson(res, 200, {
-          ...buildStatus(),
-          ...(connectionError ? { connectionError } : {}),
+        await changeConfig(async () => {
+          const serverChanged = nextServerUrl !== undefined && nextServerUrl !== config.serverUrl;
+          if (serverChanged && patch.ownerToken === undefined && config.ownerToken.startsWith('nxa_')) {
+            config = saveConfig({ ...patch, ownerToken: null, account: null });
+          } else {
+            config = saveConfig(patch);
+          }
+          const connectionError = await replaceClient();
+          sendJson(res, 200, {
+            ...buildStatus(),
+            ...(connectionError ? { connectionError } : {}),
+          });
         });
         return;
       }
@@ -997,7 +1123,7 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
               args: [mcpScript],
               env: {
                 NEXDESK_SERVER: config.serverUrl,
-                NEXDESK_OWNER_TOKEN: config.ownerToken,
+                ...(!config.ownerToken.startsWith('nxa_') ? { NEXDESK_OWNER_TOKEN: config.ownerToken } : {}),
                 NEXDESK_CONTROLLER_LABEL: config.controllerLabel,
               },
             },
@@ -1066,6 +1192,90 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
     });
   });
 
+  const videoServer = new WebSocketServer({ noServer: true, maxPayload: 1024 });
+  const videoSockets = new Map<string, WebSocket>();
+
+  server.on('upgrade', (req, socket, head) => {
+    try {
+      const url = new URL(req.url ?? '/', 'http://' + req.headers.host);
+      const route = /^\/api\/sessions\/([^/]+)\/video$/.exec(url.pathname);
+      if (!route) { socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n'); return; }
+      const origin = req.headers.origin ? new URL(req.headers.origin) : undefined;
+      const sameOrigin = !origin || ((origin.protocol === 'http:' || origin.protocol === 'https:') && origin.host === url.host);
+      if (!sameOrigin || (!mobileAccess && !isLocalBrowserRequest(req))) {
+        socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        return;
+      }
+      if (mobileAccess && accessPin && url.searchParams.get('pin') !== accessPin) {
+        socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        return;
+      }
+      const sessionId = decodeURIComponent(route[1]!);
+      const streamId = randomUUID();
+      const display = url.searchParams.get('displayIndex');
+      const params = {
+        streamId, ...(display === null ? {} : { displayIndex: Number(display) }),
+        fps: Number(url.searchParams.get('fps') ?? 60),
+        bitrateKbps: Number(url.searchParams.get('bitrateKbps') ?? 6000),
+        maxWidth: Number(url.searchParams.get('maxWidth') ?? 0),
+      };
+      videoServer.handleUpgrade(req, socket, head, (ws) => {
+        const connection = client;
+        ws.on('error', () => ws.terminate());
+        videoSockets.get(sessionId)?.close(1000);
+        videoSockets.set(sessionId, ws);
+        let ready = false;
+        let needsKeyframe = true;
+        let lastKeyframeRequest = 0;
+        const keyframe = (): void => {
+          if (!ready || Date.now() - lastKeyframeRequest < 250) return;
+          lastKeyframeRequest = Date.now();
+          void connection.rpc(sessionId, 'video.keyframe', { streamId }, defaultActor).catch(() => {});
+        };
+        const offVideo = connection.on('videoFrame', (id, packet) => {
+          if (id !== sessionId || !ready || ws.readyState !== WebSocket.OPEN ||
+              videoSockets.get(sessionId) !== ws) return;
+          const key = (packet[4]! & 1) !== 0;
+          if (ws.bufferedAmount >= 2 * 1024 * 1024) { needsKeyframe = true; return; }
+          if (needsKeyframe && !key) { keyframe(); return; }
+          ws.send(packet);
+          needsKeyframe = false;
+        });
+        const offSession = connection.on('sessionClosed', (info) => {
+          if (info.sessionId === sessionId) ws.close(1000, 'Session closed');
+        });
+        const startup = connection.rpc(sessionId, 'video.start', params, defaultActor);
+        ws.on('message', (data, binary) => {
+          if (binary) return;
+          try { if (JSON.parse(data.toString())?.type === 'keyframe') keyframe(); }
+          catch { /* Ignore malformed control messages. */ }
+        });
+        ws.once('close', () => {
+          offVideo();
+          offSession();
+          if (videoSockets.get(sessionId) === ws) videoSockets.delete(sessionId);
+          // Start can finish after an early WebSocket close. The stream ID guards replacements.
+          void startup.then(() => connection.rpc(sessionId, 'video.stop', { streamId }, defaultActor)).catch(() => {});
+        });
+        void startup.then((result) => {
+          if (!result.ok) throw new Error('H.264 video is unavailable');
+          if (ws.readyState !== WebSocket.OPEN || videoSockets.get(sessionId) !== ws) return;
+          const { codec, encoder, width, height, fps } = result;
+          ws.send(JSON.stringify({ type: 'video.ready', codec, encoder, width, height, fps }));
+          ready = true;
+          keyframe();
+        }).catch((error: unknown) => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          const reason = error instanceof Error ? error.message : String(error);
+          ws.send(JSON.stringify({ type: 'video.unavailable', reason }));
+          ws.close(1000);
+        });
+      });
+    } catch {
+      socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+    }
+  });
+
   const heartbeat = setInterval(() => {
     for (const sse of sseClients) {
       if (sse.res.writableEnded || sse.res.destroyed) {
@@ -1118,6 +1328,8 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
       }
     }
     sseClients.clear();
+    for (const ws of videoServer.clients) ws.terminate();
+    videoServer.close();
     await client.close().catch(() => undefined);
     await new Promise<void>((resolve) => {
       server.close(() => resolve());

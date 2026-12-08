@@ -29,6 +29,7 @@ import type { AuditEvent, DeviceInfo, FsEntry, StreamStatusReport } from '@nexde
 import {
   DEFAULT_GATEWAY_URL,
   GatewayApi,
+  type AccountServerStatus,
   type ActiveSessionView,
   type GatewayStatus,
   type LocalAgentStatus,
@@ -156,6 +157,15 @@ export function App() {
   const [showServerConfig, setShowServerConfig] = useState(false);
   const [serverUrlDraft, setServerUrlDraft] = useState('');
   const [ownerTokenDraft, setOwnerTokenDraft] = useState('');
+
+  // Tailscale-style account login & auto-binding
+  const [showAccountPanel, setShowAccountPanel] = useState(false);
+  const [accountServerStatus, setAccountServerStatus] = useState<AccountServerStatus | null>(null);
+  const [accountMode, setAccountMode] = useState<'login' | 'register'>('login');
+  const [accountUsername, setAccountUsername] = useState('');
+  const [accountPassword, setAccountPassword] = useState('');
+  const [accountDisplayName, setAccountDisplayName] = useState('');
+  const [accountBusy, setAccountBusy] = useState(false);
 
   // UU-style single-box quick connect + optional custom host PIN
   const [quickInput, setQuickInput] = useState('');
@@ -295,6 +305,60 @@ export function App() {
       await refreshAll();
     } catch (err) {
       setNotice(`切换信令中心失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function openAccountPanel() {
+    const next = !showAccountPanel;
+    setShowAccountPanel(next);
+    if (next) {
+      try {
+        const status = await gatewayApi.getAccountStatus();
+        setAccountServerStatus(status);
+        if (!status.hasAccounts && status.registrationOpen) {
+          setAccountMode('register');
+        }
+      } catch {
+        // ignore if offline
+      }
+    }
+  }
+
+  async function handleAccountSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!accountUsername.trim() || !accountPassword) return;
+    setAccountBusy(true);
+    try {
+      const res =
+        accountMode === 'register'
+          ? await gatewayApi.registerAccount(
+              accountUsername.trim(),
+              accountPassword,
+              accountDisplayName.trim() || undefined,
+            )
+          : await gatewayApi.loginAccount(accountUsername.trim(), accountPassword);
+      setAccountPassword('');
+      setShowAccountPanel(false);
+      setNotice(`已登录账号 ${res.account.displayName}（@${res.account.username}），本机已自动绑定`);
+      await refreshAll();
+    } catch (err) {
+      setNotice(`账号操作失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setAccountBusy(false);
+    }
+  }
+
+  async function handleAccountLogout() {
+    setAccountBusy(true);
+    try {
+      await gatewayApi.logoutAccount();
+      setShowAccountPanel(false);
+      setNotice('已退出账号并解绑本机');
+      await refreshAll();
+    } catch (err) {
+      setNotice(`退出失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setAccountBusy(false);
     }
   }
 
@@ -630,6 +694,14 @@ export function App() {
               {gatewayStatus?.serverUrl || '未配置信令中心'}
               <Settings size={11} />
             </button>
+            <button
+              className={`pill clickable ${gatewayStatus?.account ? 'cyan' : ''}`}
+              onClick={() => void openAccountPanel()}
+              title="登录账号自动绑定名下所有电脑和手机"
+            >
+              <UserCheck size={12} />
+              {gatewayStatus?.account ? gatewayStatus.account.displayName : '登录账号'}
+            </button>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
             {meshStatus?.running && meshStatus.virtualIpv4 && (
@@ -648,6 +720,80 @@ export function App() {
         </header>
 
         <div className="content">
+          {showAccountPanel && (
+            <section className="panel">
+              <div className="panel-head">
+                <div className="panel-title">
+                  <UserCheck size={15} color="#34e8c6" />
+                  {gatewayStatus?.account ? '账号与自动绑定' : accountMode === 'register' ? '初始化本机账号' : '登录账号'}
+                </div>
+                <span className="muted">
+                  {gatewayStatus?.account
+                    ? '同账号下的电脑与手机自动绑定，无需发码即可直连'
+                    : '账号仅保存在本机信令中心，不上传仓库'}
+                </span>
+              </div>
+              {gatewayStatus?.account ? (
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <span className="pill cyan">{gatewayStatus.account.displayName}</span>
+                    <span className="muted mono">@{gatewayStatus.account.username}</span>
+                    <span className="pill blue">本机已自动绑定</span>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button className="btn danger" disabled={accountBusy} onClick={() => void handleAccountLogout()}>
+                      退出登录
+                    </button>
+                    <button className="btn" onClick={() => setShowAccountPanel(false)}>
+                      关闭
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <form className="config-bar" onSubmit={handleAccountSubmit}>
+                  <input
+                    className="input"
+                    placeholder="用户名"
+                    value={accountUsername}
+                    onChange={(e) => setAccountUsername(e.target.value)}
+                    required
+                  />
+                  {accountMode === 'register' && (
+                    <input
+                      className="input"
+                      placeholder="昵称（可选）"
+                      value={accountDisplayName}
+                      onChange={(e) => setAccountDisplayName(e.target.value)}
+                    />
+                  )}
+                  <input
+                    className="input"
+                    type="password"
+                    placeholder="密码"
+                    value={accountPassword}
+                    onChange={(e) => setAccountPassword(e.target.value)}
+                    required
+                  />
+                  <button className="btn primary" type="submit" disabled={accountBusy}>
+                    {accountBusy ? '处理中…' : accountMode === 'register' ? '创建并绑定本机' : '登录并绑定本机'}
+                  </button>
+                  {(!accountServerStatus || accountServerStatus.registrationOpen) && (
+                    <button
+                      className="btn"
+                      type="button"
+                      onClick={() => setAccountMode((m) => (m === 'login' ? 'register' : 'login'))}
+                    >
+                      {accountMode === 'login' ? '首次创建账号' : '已有账号登录'}
+                    </button>
+                  )}
+                  <button className="btn" type="button" onClick={() => setShowAccountPanel(false)}>
+                    取消
+                  </button>
+                </form>
+              )}
+            </section>
+          )}
+
           {showServerConfig && (
             <section className="panel">
               <div className="panel-head">
@@ -1195,14 +1341,16 @@ export function App() {
                     <div className="panel-head">
                       <div className="panel-title">
                         <Cpu size={15} color="#4ea1ff" />
-                        自有设备
+                        {gatewayStatus?.account ? `我的设备 · ${gatewayStatus.account.displayName}` : '自有设备'}
                       </div>
                       <span className="muted mono">{ownedOnlyDevices.length} 台</span>
                     </div>
                     <div className="device-list">
                       {ownedOnlyDevices.length === 0 && (
                         <div className="muted" style={{ padding: '12px 6px', fontSize: 12.5 }}>
-                          暂无自有设备
+                          {gatewayStatus?.account
+                            ? '当前账号下暂无其他设备，在另一台电脑或手机登录同一账号即可自动出现'
+                            : '点击顶部「登录账号」后，名下多台电脑和手机会自动绑定到这里，点一下即可免码直连'}
                         </div>
                       )}
                       {ownedOnlyDevices.map((dev) => {

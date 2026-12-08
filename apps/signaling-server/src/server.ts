@@ -5,6 +5,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import {
   ALL_PERMISSION_SCOPES,
   DEFAULT_ASSIST_SCOPES,
+  NXV1_MAX_PAYLOAD_BYTES,
   REQUIRED_SCOPE_BY_METHOD,
   assessCommandRisk,
   formatHostForUrl,
@@ -29,8 +30,9 @@ import type {
   TrustGrantPayload,
   WireMessage,
 } from '@nexdesk/protocol';
+import { AccountError, AccountStore, LEGACY_OWNER_ID, type ResolvedOwner } from './accounts.js';
 import { createStateStore } from './store.js';
-import type { PersistedDevice, TrustedBinding } from './store.js';
+import type { PersistedAuditEvent, PersistedDevice, TrustedBinding } from './store.js';
 
 export const SIGNALING_SERVER_VERSION = '0.1.0';
 
@@ -122,6 +124,8 @@ interface AgentState {
   arch: string;
   osVersion: string;
   mode: AgentMode;
+  ownerId?: string;
+  accountTokenHash?: string;
   allowAssistCode: boolean;
   identityHash?: string;
   macAddresses?: string[];
@@ -139,7 +143,8 @@ interface ControllerState {
   ws: WebSocket;
   controllerId: string;
   label: string;
-  hasOwnerAccess: boolean;
+  ownerId?: string;
+  accountTokenHash?: string;
   legacy: boolean;
   authedAt: number;
 }
@@ -159,6 +164,7 @@ interface SessionState {
   status: SessionStatus;
   deviceId: string;
   controller: WebSocket;
+  videoNeedsKeyframe?: boolean;
   controllerId: string;
   controllerLabel: string;
   requestedScopes: PermissionScope[];
@@ -376,6 +382,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
   const directTokenTtlMs = options.directTokenTtlMs ?? DEFAULT_DIRECT_TOKEN_TTL_MS;
   const dataDir = options.dataDir ?? process.env.NEXDESK_DATA_DIR;
   const store = dataDir ? createStateStore(dataDir) : undefined;
+  const accounts = new AccountStore(dataDir, ownerToken);
   const logger = options.logger ?? ((message: string) => console.warn(message));
 
   const createdAt = Date.now();
@@ -390,7 +397,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
   const sessions = new Map<string, SessionState>();
   const assistCodes = new Map<string, AssistRecord>();
   const pendingRpc = new Map<string, PendingRpc>();
-  const auditEvents: AuditEvent[] = [];
+  const auditEvents: PersistedAuditEvent[] = [];
   const offlineDevices = new Map<string, PersistedDevice>();
   const trustedBindings = new Map<string, Map<string, TrustedBinding>>();
   const pendingTrust = new Map<string, SessionState>();
@@ -493,12 +500,19 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       return;
     }
 
+    if (url.pathname.startsWith('/api/accounts/')) {
+      res.setHeader('cache-control', 'no-store');
+      void handleAccountRequest(req, res, url.pathname);
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/wol') {
-      if (!isHttpAuthorized(req, url)) {
+      const owner = resolveHttpOwner(req, url);
+      if (!owner) {
         writeJson(res, 401, { error: 'unauthorized' });
         return;
       }
-      void handleWolRequest(req, res);
+      void handleWolRequest(req, res, owner.ownerId);
       return;
     }
 
@@ -520,25 +534,29 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     }
 
     if (url.pathname === '/api/devices') {
-      if (!isHttpAuthorized(req, url)) {
+      const owner = resolveHttpOwner(req, url);
+      if (!owner) {
         writeJson(res, 401, { error: 'unauthorized' });
         return;
       }
-      writeJson(res, 200, { devices: getDevices() });
+      writeJson(res, 200, { devices: getOwnedDevices(owner.ownerId) });
       return;
     }
 
     if (url.pathname === '/api/audit') {
-      if (!isHttpAuthorized(req, url)) {
+      const owner = resolveHttpOwner(req, url);
+      if (!owner) {
         writeJson(res, 401, { error: 'unauthorized' });
         return;
       }
-      writeJson(res, 200, { events: getAuditEvents() });
+      const events = auditEvents.filter((event) => auditVisibleTo(event, owner.ownerId))
+        .map(({ ownerIds: _ownerIds, ...event }) => event);
+      writeJson(res, 200, { events });
       return;
     }
 
     if (url.pathname === '/api/stats') {
-      if (!isHttpAuthorized(req, url)) {
+      if (resolveHttpOwner(req, url)?.ownerId !== LEGACY_OWNER_ID) {
         writeJson(res, 401, { error: 'unauthorized' });
         return;
       }
@@ -558,23 +576,83 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     res.end(payload);
   }
 
-  function isHttpAuthorized(req: http.IncomingMessage, url: URL): boolean {
-    const candidates: string[] = [];
-    const header = req.headers.authorization;
-    if (typeof header === 'string') {
-      const match = /^Bearer\s+(.+)$/i.exec(header.trim());
-      if (match?.[1]) {
-        candidates.push(match[1].trim());
-      }
-    }
-    const queryToken = url.searchParams.get('token');
-    if (queryToken) {
-      candidates.push(queryToken);
-    }
-    return candidates.some((candidate) => secureEqualString(candidate, ownerToken));
+  function bearerToken(req: http.IncomingMessage): string | undefined {
+    return /^Bearer\s+(\S+)$/i.exec(req.headers.authorization?.trim() ?? '')?.[1];
   }
 
-  async function handleWolRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  function resolveHttpOwner(req: http.IncomingMessage, url: URL): ResolvedOwner | null {
+    const bearer = accounts.resolveOwner(bearerToken(req));
+    if (bearer) return bearer;
+    const legacy = accounts.resolveOwner(url.searchParams.get('token'));
+    return legacy?.ownerId === LEGACY_OWNER_ID ? legacy : null;
+  }
+
+  async function handleAccountRequest(
+    req: http.IncomingMessage, res: http.ServerResponse, pathname: string,
+  ): Promise<void> {
+    try {
+      switch (req.method + ' ' + pathname) {
+        case 'GET /api/accounts/status':
+          writeJson(res, 200, { ok: true, ...accounts.status() });
+          return;
+        case 'GET /api/accounts/me': {
+          const account = accounts.resolveOwner(bearerToken(req))?.account;
+          if (!account) throw new AccountError(401, '账号令牌无效');
+          writeJson(res, 200, { ok: true, account });
+          return;
+        }
+        case 'POST /api/accounts/logout': {
+          const token = bearerToken(req);
+          if (!token || !accounts.revoke(token)) throw new AccountError(401, '账号令牌无效');
+          const hash = hashSecret(token);
+          const sockets = [...agentsBySocket.values(), ...controllers.values()]
+            .filter((connection) => connection.accountTokenHash === hash)
+            .map((connection) => connection.ws);
+          for (const socket of new Set(sockets)) {
+            handleSocketClosed(socket);
+            socket.close(4003, 'account token revoked');
+          }
+          writeJson(res, 200, { ok: true });
+          return;
+        }
+        case 'POST /api/accounts/register':
+        case 'POST /api/accounts/login': {
+          const chunks: Buffer[] = [];
+          let size = 0;
+          for await (const chunk of req) {
+            const buffer = Buffer.from(chunk);
+            size += buffer.length;
+            if (size > 8192) throw new AccountError(413, '请求体过大');
+            chunks.push(buffer);
+          }
+          let input: unknown;
+          try {
+            input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          } catch {
+            throw new AccountError(400, '请求体必须是 JSON 对象');
+          }
+          if (!isRecord(input)) throw new AccountError(400, '请求体必须是 JSON 对象');
+          const register = pathname.endsWith('/register');
+          const result = register ? accounts.register(input) : accounts.login(input);
+          writeJson(res, register ? 201 : 200, { ok: true, ...result });
+          return;
+        }
+        default:
+          writeJson(res, 404, { ok: false, error: '接口不存在' });
+      }
+    } catch (error) {
+      if (error instanceof AccountError) {
+        writeJson(res, error.status, { ok: false, error: error.message });
+      } else {
+        logger('[signaling] account request failed');
+        writeJson(res, 500, { ok: false, error: '账号中心暂时不可用' });
+      }
+    }
+  }
+
+  async function handleWolRequest(
+    req: http.IncomingMessage, res: http.ServerResponse, ownerId: string,
+  ): Promise<void> {
     let rawBody = '';
     try {
       for await (const chunk of req) {
@@ -593,6 +671,10 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       const target = targetId ? (agents.get(targetId)?.mode === 'owned'
         ? toPersistedDevice(agents.get(targetId)!)
         : offlineDevices.get(targetId)) : undefined;
+      if (targetId && (!target || target.mode === 'assist' || (target.ownerId ?? LEGACY_OWNER_ID) !== ownerId)) {
+        writeJson(res, 404, { error: 'device_not_found' });
+        return;
+      }
       const mac = isNonEmptyString(body.mac) ? body.mac.trim() : target?.macAddresses?.[0];
       if (!mac || !isValidMac(mac)) {
         writeJson(res, 400, { error: 'bad_request', message: 'A valid mac or known deviceId is required' });
@@ -600,7 +682,8 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       }
       const relayId = isNonEmptyString(body.relayDeviceId) ? body.relayDeviceId.trim() : undefined;
       const candidates = [...agents.values()].filter((candidate) =>
-        candidate.mode === 'owned' && candidate.deviceId !== targetId && isOpen(candidate.ws) &&
+        candidate.mode === 'owned' && candidate.ownerId === ownerId &&
+        candidate.deviceId !== targetId && isOpen(candidate.ws) &&
         (!target || shareLocalNetwork(target.endpoints, candidate.endpoints)));
       const relay = relayId ? candidates.find((candidate) => candidate.deviceId === relayId) : candidates[0];
       if (!relay) {
@@ -757,6 +840,9 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       case 'rpc.request':
         handleRpcRequest(ws, frame);
         break;
+      case 'video.frame':
+        handleVideoFrame(ws, frame);
+        return;
       case 'rpc.response':
         handleRpcResponse(ws, frame);
         break;
@@ -792,7 +878,8 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     const deviceId = frame.deviceId.trim();
     const mode: AgentMode = frame.mode;
 
-    if (mode === 'owned' && !isOwnerToken(frame.ownerToken)) {
+    const owner = mode === 'owned' ? accounts.resolveOwner(frame.ownerToken) : null;
+    if (mode === 'owned' && !owner) {
       const rejection: WireMessage = {
         type: 'error',
         code: 'UNAUTHORIZED',
@@ -824,8 +911,13 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       ? hashSecret(frame.trustIdentity)
       : undefined;
     const bindings = trustedBindings.get(deviceId);
-    const expectedIdentity = bindings?.values().next().value?.identityHash ?? existing?.identityHash;
-    if (expectedIdentity && (!identityHash || !secureEqualString(identityHash, expectedIdentity))) {
+    const history = offlineDevices.get(deviceId);
+    const expectedIdentity = bindings?.values().next().value?.identityHash ?? existing?.identityHash ?? history?.identityHash;
+    const previousOwner = existing?.ownerId ??
+      (history && history.mode !== 'assist' ? history.ownerId ?? LEGACY_OWNER_ID : undefined);
+    const matchesIdentity = Boolean(expectedIdentity && identityHash && secureEqualString(identityHash, expectedIdentity));
+    if ((expectedIdentity && !matchesIdentity) ||
+        (previousOwner && previousOwner !== owner?.ownerId && !matchesIdentity)) {
       sendError(ws, 'UNAUTHORIZED', 'Device identity does not match the registered host');
       ws.close(4001, 'invalid device identity');
       return;
@@ -850,6 +942,8 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       arch: isNonEmptyString(frame.arch) ? frame.arch.trim() : 'unknown',
       osVersion: isNonEmptyString(frame.osVersion) ? frame.osVersion.trim() : 'unknown',
       mode,
+      ownerId: owner?.ownerId,
+      accountTokenHash: owner?.account && frame.ownerToken ? hashSecret(frame.ownerToken) : undefined,
       allowAssistCode: mode === 'assist' || frame.allowAssistCode === true,
       identityHash,
       ...(Array.isArray(frame.macAddresses)
@@ -973,21 +1067,26 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       return;
     }
     const controllerId = suppliedId?.trim() ?? ('ctrl_' + crypto.randomUUID());
+    const owner = accounts.resolveOwner(frame.ownerToken);
+    cleanupControllerConnection(ws, 'controller_reauthenticated');
     const controller: ControllerState = {
       ws,
       controllerId,
       label: isNonEmptyString(frame.label) ? frame.label.trim() : controllerId,
       legacy: frame.type === 'controller.auth',
-      hasOwnerAccess: isOwnerToken(frame.ownerToken),
+      ownerId: owner?.ownerId,
+      accountTokenHash: owner?.account && frame.ownerToken ? hashSecret(frame.ownerToken) : undefined,
       authedAt: Date.now(),
     };
     controllers.set(ws, controller);
-    sendFrame(ws, {
-      type: 'controller.authed',
+    const auth = {
       controllerId: controller.controllerId,
-      hasOwnerAccess: controller.hasOwnerAccess,
+      hasOwnerAccess: Boolean(owner),
+      account: owner?.account,
       serverTime: Date.now(),
-    });
+    };
+    if (auth.account) sendFrame(ws, { type: 'controller.auth.ok', ...auth });
+    sendFrame(ws, { type: 'controller.authed', ...auth });
   }
 
   function handleDevicesList(ws: WebSocket, requestId: unknown): void {
@@ -996,11 +1095,11 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       return;
     }
     const controller = controllers.get(ws);
-    if (!controller?.hasOwnerAccess) {
+    if (!controller?.ownerId) {
       sendError(ws, 'FORBIDDEN', 'Owner access is required to list devices', id);
       return;
     }
-    sendFrame(ws, { type: 'devices.list.result', requestId: id, devices: getDevices() });
+    sendFrame(ws, { type: 'devices.list.result', requestId: id, devices: getOwnedDevices(controller.ownerId) });
   }
 
   // ============================================================
@@ -1016,7 +1115,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       return;
     }
     const controller = controllers.get(ws);
-    if (!controller?.hasOwnerAccess) {
+    if (!controller?.ownerId) {
       sendRejected(ws, requestId, 'FORBIDDEN', 'Owner access is required to connect to an owned device');
       return;
     }
@@ -1025,7 +1124,14 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       return;
     }
 
-    const agent = agents.get(frame.deviceId.trim());
+    const deviceId = frame.deviceId.trim();
+    const agent = agents.get(deviceId);
+    const history = offlineDevices.get(deviceId);
+    if ((agent?.mode === 'owned' && agent.ownerId !== controller.ownerId) ||
+        (history && history.mode !== 'assist' && (history.ownerId ?? LEGACY_OWNER_ID) !== controller.ownerId)) {
+      sendRejected(ws, requestId, 'FORBIDDEN', 'Target device belongs to another owner');
+      return;
+    }
     if (!agent || !isOpen(agent.ws)) {
       sendRejected(ws, requestId, 'DEVICE_OFFLINE', 'Target device is not online');
       return;
@@ -1681,6 +1787,11 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       return;
     }
 
+    if (frame.method === 'power.wol' && (agent.mode !== 'owned' || agent.ownerId !== controllers.get(ws)?.ownerId)) {
+      respondRpcError(ws, frame, 'FORBIDDEN', 'WOL relay requires an owned device in the same account');
+      return;
+    }
+
     if (pendingRpc.has(frame.requestId)) {
       respondRpcError(ws, frame, 'DUPLICATE_REQUEST_ID', 'requestId is already in flight');
       return;
@@ -1712,6 +1823,20 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
         errorMessage: 'Failed to deliver RPC request',
       });
     }
+  }
+
+  function handleVideoFrame(ws: WebSocket, frame: Extract<WireMessage, { type: 'video.frame' }>): void {
+    const session = sessions.get(frame.sessionId);
+    const agent = agentsBySocket.get(ws);
+    if (!session || session.status !== 'active' || !agent || agent.deviceId !== session.deviceId ||
+        !hasRequiredScope(session.grantedScopes, 'video.start') || typeof frame.dataBase64 !== 'string' ||
+        frame.dataBase64.length > 4 * Math.ceil(NXV1_MAX_PAYLOAD_BYTES / 3)) return;
+    if (session.controller.bufferedAmount > 4 * 1024 * 1024) {
+      session.videoNeedsKeyframe = true;
+      return;
+    }
+    if (session.videoNeedsKeyframe && !frame.keyFrame) return;
+    if (sendFrame(session.controller, frame)) session.videoNeedsKeyframe = false;
   }
 
   function handleRpcResponse(ws: WebSocket, frame: RpcResponseFrame): void {
@@ -1825,7 +1950,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
   function handleAuditPush(ws: WebSocket, rawEvent: unknown): void {
     const agent = agentsBySocket.get(ws);
     const controller = controllers.get(ws);
-    if (!agent && !controller?.hasOwnerAccess) {
+    if (!agent && !controller?.ownerId) {
       sendError(ws, 'FORBIDDEN', 'Only registered agents or owner controllers can push audit events');
       return;
     }
@@ -1837,18 +1962,27 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     const agentSession = agent
       ? [...sessions.values()].find((session) => session.deviceId === agent.deviceId && session.status === 'active')
       : undefined;
-    pushAudit(normalizeAuditEvent(rawEvent, fallbackDeviceId, agentSession?.sessionId ?? ''));
+    pushAudit(normalizeAuditEvent(rawEvent, fallbackDeviceId, agentSession?.sessionId ?? ''),
+      agent ? agent.ownerId ?? LEGACY_OWNER_ID : controller?.ownerId);
   }
 
-  function pushAudit(event: AuditEvent): void {
-    auditEvents.unshift(event);
+  function auditVisibleTo(event: PersistedAuditEvent, ownerId: string): boolean {
+    return (event.ownerIds ?? [LEGACY_OWNER_ID]).includes(ownerId);
+  }
+
+  function pushAudit(event: AuditEvent, sourceOwner?: string): void {
+    const session = sessions.get(event.sessionId);
+    const hostOwner = sourceOwner ?? agents.get(event.deviceId)?.ownerId ?? LEGACY_OWNER_ID;
+    const controllerOwner = session ? controllers.get(session.controller)?.ownerId : undefined;
+    const persisted = { ...event, ownerIds: [...new Set([hostOwner, ...(controllerOwner ? [controllerOwner] : [])])] };
+    auditEvents.unshift(persisted);
     if (auditEvents.length > maxAuditEvents) {
       auditEvents.length = maxAuditEvents;
     }
     persistState();
     const payload: WireMessage = { type: 'audit.push', event };
     for (const [ws, controller] of controllers) {
-      if (controller.hasOwnerAccess && isOpen(ws)) {
+      if (controller.ownerId && auditVisibleTo(persisted, controller.ownerId) && isOpen(ws)) {
         sendFrame(ws, payload);
       }
     }
@@ -1923,10 +2057,6 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
   // Helpers
   // ============================================================
 
-  function isOwnerToken(token: unknown): boolean {
-    return typeof token === 'string' && secureEqualString(token, ownerToken);
-  }
-
   function requireRequestId(ws: WebSocket, value: unknown): string | undefined {
     if (!isNonEmptyString(value)) {
       sendError(ws, 'BAD_REQUEST', 'requestId is required');
@@ -1972,6 +2102,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       arch: agent.arch,
       osVersion: agent.osVersion,
       mode: agent.mode,
+      ...(agent.ownerId ? { ownerId: agent.ownerId } : {}),
       online: isOpen(agent.ws),
       lastSeenAt: agent.lastSeenAt,
       endpoints: agent.endpoints.map((endpoint) => ({ ...endpoint })),
@@ -2015,12 +2146,16 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     return `ws://${formatHostForUrl(host)}:${port}`;
   }
 
+  function getOwnedDevices(ownerId: string): DeviceInfo[] {
+    return getDevices().filter((device) => device.mode === 'owned' && (device.ownerId ?? LEGACY_OWNER_ID) === ownerId);
+  }
+
   function getDevices(includeOfflineAssist = false): DeviceInfo[] {
     const liveDevices = [...agents.values()].filter((agent) => isOpen(agent.ws)).map(buildDeviceInfo);
     const liveIds = new Set(liveDevices.map((device) => device.deviceId));
     const historyDevices: DeviceInfo[] = [...offlineDevices.values()]
       .filter((device) => !liveIds.has(device.deviceId) && (includeOfflineAssist || device.mode !== 'assist'))
-      .map((device) => ({
+      .map(({ identityHash: _identityHash, ...device }) => ({
         ...device,
         mode: device.mode ?? 'owned',
         online: false,
@@ -2047,6 +2182,8 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       arch: agent.arch,
       osVersion: agent.osVersion,
       mode: agent.mode,
+      ...(agent.ownerId ? { ownerId: agent.ownerId } : {}),
+      ...(agent.identityHash ? { identityHash: agent.identityHash } : {}),
       ...(agent.macAddresses ? { macAddresses: [...agent.macAddresses] } : {}),
       lastSeenAt: agent.lastSeenAt,
       endpoints: agent.endpoints.map((endpoint) => ({ ...endpoint })),
@@ -2071,7 +2208,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
   }
 
   function getAuditEvents(): AuditEvent[] {
-    return auditEvents.map((event) => ({ ...event }));
+    return auditEvents.map(({ ownerIds: _ownerIds, ...event }) => event);
   }
 
   function getStats(): SignalingStats {
@@ -2094,7 +2231,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     return {
       agentsOnline: [...agents.values()].filter((agent) => isOpen(agent.ws)).length,
       controllersOnline: controllers.size,
-      ownerControllers: [...controllers.values()].filter((controller) => controller.hasOwnerAccess).length,
+      ownerControllers: [...controllers.values()].filter((controller) => controller.ownerId).length,
       activeSessions,
       pendingSessions,
       assistCodesActive,
@@ -2124,6 +2261,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
 
   async function doStart(): Promise<SignalingAddress> {
     if (store && !stateLoaded) {
+      accounts.load();
       const persisted = await store.load();
       for (const entry of persisted.trustedBindings) {
         const bindings = trustedBindings.get(entry.deviceId) ?? new Map<string, TrustedBinding>();

@@ -49,6 +49,7 @@ export class DirectServer {
   private readonly server = createServer((_request, response) => {
     response.writeHead(404).end();
   });
+  private readonly videoNeedsKeyframe = new WeakSet<WebSocket>();
   private ipv4Only = false;
 
   private constructor(private readonly handleRpc: HandleRpc) {
@@ -106,6 +107,26 @@ export class DirectServer {
     };
     this.grants.set(frame.sessionId, grant);
     this.scheduleExpiry(grant);
+  }
+
+  /** Returns true when direct transport owns delivery, including dropped frames. */
+  sendBinary(sessionId: string, packet: Buffer): boolean {
+    const grant = this.grants.get(sessionId);
+    if (!grant || grant.expiresAt <= Date.now()) return false;
+    let direct = false;
+    const keyFrame = (packet[4]! & 1) !== 0;
+    for (const socket of grant.sockets) {
+      if (socket.readyState !== WebSocket.OPEN) continue;
+      direct = true;
+      if (socket.bufferedAmount >= (keyFrame ? 4 : 2) * 1024 * 1024) {
+        this.videoNeedsKeyframe.add(socket);
+        continue;
+      }
+      if (!keyFrame && this.videoNeedsKeyframe.has(socket)) continue;
+      socket.send(packet);
+      this.videoNeedsKeyframe.delete(socket);
+    }
+    return direct;
   }
 
   revoke(sessionId: string): void {
@@ -218,6 +239,7 @@ export class DirectServer {
 
         grant = candidate;
         grant.sockets.add(socket);
+        this.videoNeedsKeyframe.add(socket);
         clearTimeout(authTimeout);
         socket.send(JSON.stringify({ type: 'direct.authed', sessionId, ok: true } satisfies WireMessage));
         return;
