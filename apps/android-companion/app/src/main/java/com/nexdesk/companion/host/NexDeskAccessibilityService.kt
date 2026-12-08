@@ -52,6 +52,38 @@ class NexDeskAccessibilityService : AccessibilityService() {
                 "meta+l", "lock" -> GLOBAL_ACTION_LOCK_SCREEN
                 else -> null
             }
+
+        fun launchApp(context: Context, packageName: String?, appName: String?): JSONObject {
+            val packageManager = context.packageManager
+            val launchIntent: Intent
+            val resolvedPackage: String
+            val resolvedName: String
+            if (!packageName.isNullOrBlank()) {
+                launchIntent = packageManager.getLaunchIntentForPackage(packageName)
+                    ?: throw IllegalArgumentException("No launchable app: $packageName")
+                resolvedPackage = packageName
+                resolvedName = runCatching { packageManager.getApplicationLabel(packageManager.getApplicationInfo(packageName, 0)).toString() }
+                    .getOrDefault(appName.orEmpty())
+            } else {
+                require(!appName.isNullOrBlank()) { "packageName or appName is required" }
+                val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                val activities = if (Build.VERSION.SDK_INT >= 33) {
+                    packageManager.queryIntentActivities(query, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong()))
+                } else {
+                    @Suppress("DEPRECATION")
+                    packageManager.queryIntentActivities(query, PackageManager.MATCH_ALL)
+                }
+                val exact = activities.firstOrNull { it.loadLabel(packageManager).toString().equals(appName, true) }
+                val match = exact ?: activities.firstOrNull { it.loadLabel(packageManager).toString().contains(appName, true) }
+                    ?: throw IllegalArgumentException("No launchable app named: $appName")
+                launchIntent = packageManager.getLaunchIntentForPackage(match.activityInfo.packageName)
+                    ?: throw IllegalArgumentException("No launch intent for: $appName")
+                resolvedPackage = match.activityInfo.packageName
+                resolvedName = match.loadLabel(packageManager).toString()
+            }
+            context.startActivity(launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED))
+            return JSONObject().put("launched", true).put("packageName", resolvedPackage).put("appName", resolvedName)
+        }
     }
 
     override fun onServiceConnected() {
@@ -332,40 +364,6 @@ class NexDeskAccessibilityService : AccessibilityService() {
             }
             return false
         } finally { current?.recycle() }
-    }
-
-    companion object {
-        fun launchApp(context: Context, packageName: String?, appName: String?): JSONObject {
-            val packageManager = context.packageManager
-            val launchIntent: Intent
-            val resolvedPackage: String
-            val resolvedName: String
-            if (!packageName.isNullOrBlank()) {
-                launchIntent = packageManager.getLaunchIntentForPackage(packageName)
-                    ?: throw IllegalArgumentException("No launchable app: $packageName")
-                resolvedPackage = packageName
-                resolvedName = runCatching { packageManager.getApplicationLabel(packageManager.getApplicationInfo(packageName, 0)).toString() }
-                    .getOrDefault(appName.orEmpty())
-            } else {
-                require(!appName.isNullOrBlank()) { "packageName or appName is required" }
-                val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-                val activities = if (Build.VERSION.SDK_INT >= 33) {
-                    packageManager.queryIntentActivities(query, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong()))
-                } else {
-                    @Suppress("DEPRECATION")
-                    packageManager.queryIntentActivities(query, PackageManager.MATCH_ALL)
-                }
-                val exact = activities.firstOrNull { it.loadLabel(packageManager).toString().equals(appName, true) }
-                val match = exact ?: activities.firstOrNull { it.loadLabel(packageManager).toString().contains(appName, true) }
-                    ?: throw IllegalArgumentException("No launchable app named: $appName")
-                launchIntent = packageManager.getLaunchIntentForPackage(match.activityInfo.packageName)
-                    ?: throw IllegalArgumentException("No launch intent for: $appName")
-                resolvedPackage = match.activityInfo.packageName
-                resolvedName = match.loadLabel(packageManager).toString()
-            }
-            context.startActivity(launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED))
-            return JSONObject().put("launched", true).put("packageName", resolvedPackage).put("appName", resolvedName)
-        }
     }
 
     private fun insertText(node: AccessibilityNodeInfo, text: String): Boolean {

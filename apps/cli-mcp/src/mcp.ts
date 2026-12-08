@@ -4,7 +4,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import type { DeviceInfo, PermissionScope, RpcMethod, RpcMethodMap, SavedHostRecord, ScreenCaptureResult } from '@nexdesk/protocol';
-import { listSavedHosts, loadConfig, upsertSavedHost } from './config.js';
+import { listSavedHosts, loadConfig, readConfigFile, upsertSavedHost } from './config.js';
 import {
   NexDeskClient,
   NexDeskClientError,
@@ -26,6 +26,7 @@ let lastSessionId: string | null = null;
 let client: NexDeskClient | null = null;
 let connecting: Promise<NexDeskClient> | null = null;
 let gatewayUrl: string | undefined;
+let gatewayServerUrl: string | undefined;
 
 interface GatewayStatus {
   serverUrl: string;
@@ -33,6 +34,25 @@ interface GatewayStatus {
 }
 
 type SavedHostView = SavedHostRecord & { online: boolean; device?: DeviceInfo };
+
+function isRemoteWssUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'wss:' &&
+      parsed.hostname !== '127.0.0.1' &&
+      parsed.hostname !== 'localhost' &&
+      parsed.hostname !== '::1' &&
+      parsed.hostname !== '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+function gatewayMatchesConfig(statusServerUrl: string): boolean {
+  if (statusServerUrl === config.serverUrl) return true;
+  const configuredLocal = readConfigFile().serverUrl;
+  return Boolean(configuredLocal && configuredLocal === statusServerUrl && isRemoteWssUrl(config.serverUrl));
+}
 
 async function probeGateway(): Promise<string | undefined> {
   if (process.env.NEXDESK_MCP_NO_GATEWAY === '1') return undefined;
@@ -44,7 +64,10 @@ async function probeGateway(): Promise<string | undefined> {
     });
     if (response.status !== 200) return undefined;
     const status = await response.json() as GatewayStatus;
-    if (status.serverUrl === config.serverUrl && Array.isArray(status.activeSessions)) return url;
+    if (gatewayMatchesConfig(status.serverUrl) && Array.isArray(status.activeSessions)) {
+      gatewayServerUrl = status.serverUrl;
+      return url;
+    }
   } catch {
     // A standalone MCP client can connect even when the desktop Gateway is offline.
   }
@@ -55,7 +78,7 @@ async function gatewayRequest<T>(path: string, body?: object, timeoutMs = 45_000
   const response = await fetch(gatewayUrl + path, {
     method: body ? 'POST' : 'GET',
     headers: {
-      'X-NexDesk-Server': config.serverUrl,
+      'X-NexDesk-Server': gatewayServerUrl ?? config.serverUrl,
       ...(body ? { 'Content-Type': 'application/json' } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
@@ -78,9 +101,10 @@ async function gatewayRequest<T>(path: string, body?: object, timeoutMs = 45_000
 
 async function getGatewaySessions(): Promise<ActiveSession[]> {
   const status = await gatewayRequest<GatewayStatus>('/api/status');
-  if (status.serverUrl !== config.serverUrl) {
+  if (!gatewayMatchesConfig(status.serverUrl)) {
     throw new NexDeskClientError('GATEWAY_SERVER_CHANGED', 'Gateway 已切换到其他信令服');
   }
+  gatewayServerUrl = status.serverUrl;
   return status.activeSessions;
 }
 
