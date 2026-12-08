@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -13,6 +14,13 @@ namespace NexDesk.WinBridge.Cli
     {
         private static readonly object Gate = new object();
 
+        /// <summary>
+        /// Optional in-process sink used by the persistent `serve` host. When set,
+        /// command output is captured instead of written to the real stdout so the
+        /// host can wrap it in a single request/response envelope.
+        /// </summary>
+        private static TextWriter? target;
+
         private static readonly JsonSerializerOptions Options = new JsonSerializerOptions
         {
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -22,15 +30,24 @@ namespace NexDesk.WinBridge.Cli
             DefaultIgnoreCondition = JsonIgnoreCondition.Never
         };
 
+        public static void SetTarget(TextWriter? writer)
+        {
+            lock (Gate)
+            {
+                target = writer;
+            }
+        }
+
         public static void Write(object payload)
         {
             string json = JsonSerializer.Serialize(payload, payload.GetType(), Options);
 
             lock (Gate)
             {
-                Console.Out.Write(json);
-                Console.Out.Write('\n');
-                Console.Out.Flush();
+                TextWriter writer = target ?? Console.Out;
+                writer.Write(json);
+                writer.Write('\n');
+                writer.Flush();
             }
         }
 

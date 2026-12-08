@@ -59,6 +59,8 @@ export interface DesktopBridge {
     scopes: PermissionScope[],
     onRevoke: () => void,
   ): StatusBarHandle;
+  /** Optional teardown for bridges that keep a warm worker process alive. */
+  dispose?(): void;
 }
 
 export class WinBridgeUnavailableError extends Error {

@@ -800,6 +800,13 @@ body,
   cursor: crosshair;
 }
 
+/* The first-frame placeholder shares the holder with the (still empty) image. */
+.live-img-holder > .live-placeholder {
+  position: absolute;
+  inset: 0;
+  justify-content: center;
+}
+
 .live-stage:fullscreen .live-img-holder img {
   max-height: 100vh;
 }

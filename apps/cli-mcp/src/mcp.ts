@@ -741,6 +741,34 @@ function registerTools(server: McpServer): void {
   );
 
   server.registerTool(
+    'nexdesk_input_scroll',
+    {
+      title: '远端鼠标滚动',
+      description: '在远端屏幕滚动鼠标，可指定滚动量与屏幕坐标。',
+      inputSchema: {
+        deltaY: z.number().int().describe('垂直滚动量'),
+        deltaX: z.number().int().optional().describe('水平滚动量'),
+        x: z.number().int().min(0).optional().describe('远端屏幕 X 坐标'),
+        y: z.number().int().min(0).optional().describe('远端屏幕 Y 坐标'),
+        sessionId: sessionIdSchema,
+      },
+    },
+    withToolErrors(async ({ deltaY, deltaX, x, y, sessionId }) => {
+      const result = await rpc(
+        await resolveSessionId(sessionId),
+        'input.scroll',
+        {
+          deltaY,
+          ...(deltaX !== undefined ? { deltaX } : {}),
+          ...(x !== undefined ? { x } : {}),
+          ...(y !== undefined ? { y } : {}),
+        },
+      );
+      return textResult(result);
+    }),
+  );
+
+  server.registerTool(
     'nexdesk_input_type',
     {
       title: '远端键盘输入',

@@ -23,9 +23,12 @@ interface QualityProfile {
 }
 
 const QUALITY_PROFILES: QualityProfile[] = [
-  { id: 'smooth', label: '流畅', maxWidth: 1280, quality: 58, intervalMs: 90 },
-  { id: 'balanced', label: '高清', maxWidth: 1600, quality: 72, intervalMs: 110 },
-  { id: 'sharp', label: '超清', maxWidth: 1920, quality: 84, intervalMs: 140 },
+  // Capture cost is dominated by GDI + JPEG, and scaling costs more than a
+  // higher JPEG quality. Native resolution avoids the bicubic pass entirely:
+  // ~42 ms/frame on a 2560x1440 display, i.e. ~22 fps end to end.
+  { id: 'smooth', label: '流畅', maxWidth: 0, quality: 50, intervalMs: 33 },
+  { id: 'balanced', label: '高清', maxWidth: 0, quality: 68, intervalMs: 45 },
+  { id: 'sharp', label: '超清', maxWidth: 0, quality: 85, intervalMs: 66 },
 ];
 
 interface ClickRipple {
@@ -93,7 +96,7 @@ export function RemoteDesktopCanvas({
   const [profileId, setProfileId] = useState<QualityProfile['id']>('balanced');
   const [displayIndex, setDisplayIndex] = useState(0);
   const [displays, setDisplays] = useState<DisplayInfo[]>([]);
-  const [frameSrc, setFrameSrc] = useState<string | null>(null);
+  const [hasFrame, setHasFrame] = useState(false);
   const [frameSize, setFrameSize] = useState<{ width: number; height: number } | null>(null);
   const [fps, setFps] = useState<number>(0);
   const [frameMs, setFrameMs] = useState<number>(0);
@@ -106,7 +109,9 @@ export function RemoteDesktopCanvas({
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const hasFrameRef = useRef(false);
   const frameTimestamps = useRef<number[]>([]);
+  const lastStatsAt = useRef(0);
   const profileRef = useRef<QualityProfile>(QUALITY_PROFILES[1]);
   const streamingRef = useRef(streaming);
   const displayRef = useRef(displayIndex);
@@ -126,7 +131,8 @@ export function RemoteDesktopCanvas({
   // Query displays once per session
   useEffect(() => {
     let cancelled = false;
-    setFrameSrc(null);
+    hasFrameRef.current = false;
+    setHasFrame(false);
     setStreamError(null);
     setDisplayIndex(0);
     void api
@@ -142,10 +148,12 @@ export function RemoteDesktopCanvas({
     };
   }, [api, session.sessionId]);
 
-  // Continuous low-latency adaptive frame loop (no manual screenshot clicks needed)
+  // Continuous adaptive frame loop. Frames are written straight into the <img>
+  // element so React does not re-render the whole pane 20 times per second.
   useEffect(() => {
     let alive = true;
     let timerId: number | undefined;
+    const isRelay = session.transport === 'relay';
 
     const captureOnce = async () => {
       if (!alive || !streamingRef.current) return;
@@ -155,27 +163,46 @@ export function RemoteDesktopCanvas({
         const shot = await api.rpc(session.sessionId, 'screen.capture', {
           displayIndex: displayRef.current,
           format: 'jpeg',
-          quality: profile.quality,
-          maxWidth: profile.maxWidth,
+          quality: isRelay ? Math.min(profile.quality, 55) : profile.quality,
+          maxWidth: isRelay ? Math.min(profile.maxWidth || 1280, 1280) : profile.maxWidth,
         });
         if (!alive) return;
+
         const elapsed = Math.round(performance.now() - started);
-        setFrameMs(elapsed);
-        setFrameSrc(`data:${shot.mimeType};base64,${shot.base64}`);
-        setFrameSize({ width: shot.width, height: shot.height });
+        const image = imgRef.current;
+        if (image) {
+          image.src = `data:${shot.mimeType};base64,${shot.base64}`;
+        }
+        if (!hasFrameRef.current) {
+          hasFrameRef.current = true;
+          setHasFrame(true);
+        }
+        setFrameSize((prev) =>
+          prev && prev.width === shot.width && prev.height === shot.height
+            ? prev
+            : { width: shot.width, height: shot.height },
+        );
         setStreamError(null);
 
         const now = performance.now();
-        frameTimestamps.current.push(now);
-        frameTimestamps.current = frameTimestamps.current.filter((ts) => now - ts <= 2000);
-        setFps(Number((frameTimestamps.current.length / 2).toFixed(1)));
+        const stamps = frameTimestamps.current;
+        stamps.push(now);
+        while (stamps.length > 0 && now - (stamps[0] as number) > 2000) {
+          stamps.shift();
+        }
+        if (now - lastStatsAt.current > 500) {
+          lastStatsAt.current = now;
+          setFps(Number((stamps.length / 2).toFixed(1)));
+          setFrameMs(elapsed);
+        }
       } catch (err) {
         if (!alive) return;
         setStreamError(err instanceof Error ? err.message : String(err));
       }
 
       if (alive && streamingRef.current) {
-        const waitMs = Math.max(25, profileRef.current.intervalMs - 30);
+        const period = profileRef.current.intervalMs;
+        const waitMs = Math.max(0, period - (performance.now() - started));
         timerId = window.setTimeout(() => void captureOnce(), waitMs);
       }
     };
@@ -188,7 +215,7 @@ export function RemoteDesktopCanvas({
       alive = false;
       if (timerId !== undefined) window.clearTimeout(timerId);
     };
-  }, [api, session.sessionId, streaming]);
+  }, [api, session.sessionId, session.transport, streaming]);
 
   useEffect(() => {
     const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -247,6 +274,31 @@ export function RemoteDesktopCanvas({
     window.setTimeout(() => {
       setRipples((prev) => prev.filter((r) => r.id !== id));
     }, 450);
+  };
+
+  // Coalesce hover movement to ~33 Hz so a fast mouse cannot flood the RPC channel.
+  const moveState = useRef<{ timer?: number; x: number; y: number }>({ x: 0, y: 0 });
+  useEffect(
+    () => () => {
+      if (moveState.current.timer !== undefined) {
+        window.clearTimeout(moveState.current.timer);
+      }
+    },
+    [],
+  );
+
+  const handleMouseMove = (e: React.MouseEvent<HTMLImageElement>) => {
+    if (!canControl) return;
+    const pos = resolveRemoteCoords(e.clientX, e.clientY);
+    if (!pos) return;
+    const state = moveState.current;
+    state.x = pos.x;
+    state.y = pos.y;
+    if (state.timer !== undefined) return;
+    state.timer = window.setTimeout(() => {
+      state.timer = undefined;
+      void api.rpc(session.sessionId, 'input.move', { x: state.x, y: state.y }).catch(() => {});
+    }, 30);
   };
 
   const handleMouseClick = async (e: React.MouseEvent<HTMLImageElement>, doubleClick = false) => {
@@ -498,39 +550,39 @@ export function RemoteDesktopCanvas({
         onKeyDown={(e) => void handleKeyDown(e)}
         onContextMenu={(e) => e.preventDefault()}
       >
-        {frameSrc ? (
-          <div className="live-img-holder">
-            <img
-              ref={imgRef}
-              src={frameSrc}
-              alt="远端实时画面"
-              draggable={false}
-              onMouseDown={(e) => {
-                if (e.button === 2 || e.button === 1) {
-                  void handleMouseClick(e, false);
-                }
-              }}
-              onClick={(e) => void handleMouseClick(e, false)}
-              onDoubleClick={(e) => void handleMouseClick(e, true)}
-              onWheel={(e) => void handleWheel(e)}
+        <div className="live-img-holder">
+          <img
+            ref={imgRef}
+            alt="远端实时画面"
+            draggable={false}
+            style={hasFrame ? undefined : { visibility: 'hidden' }}
+            onMouseMove={handleMouseMove}
+            onMouseDown={(e) => {
+              if (e.button === 2 || e.button === 1) {
+                void handleMouseClick(e, false);
+              }
+            }}
+            onClick={(e) => void handleMouseClick(e, false)}
+            onDoubleClick={(e) => void handleMouseClick(e, true)}
+            onWheel={(e) => void handleWheel(e)}
+          />
+          {ripples.map((r) => (
+            <span
+              key={r.id}
+              className={`click-ripple ${r.button}`}
+              style={{ left: `${r.xPct}%`, top: `${r.yPct}%` }}
             />
-            {ripples.map((r) => (
-              <span
-                key={r.id}
-                className={`click-ripple ${r.button}`}
-                style={{ left: `${r.xPct}%`, top: `${r.yPct}%` }}
-              />
-            ))}
-          </div>
-        ) : (
-          <div className="live-placeholder">
-            <RefreshCw size={22} className="spin" color="#34e8c6" />
-            <div>正在拉取远端实时桌面画面...</div>
-            {streamError && <div className="banner-error">{streamError}</div>}
-          </div>
-        )}
+          ))}
+          {!hasFrame && (
+            <div className="live-placeholder">
+              <RefreshCw size={22} className="spin" color="#34e8c6" />
+              <div>正在拉取远端实时桌面画面...</div>
+              {streamError && <div className="banner-error">{streamError}</div>}
+            </div>
+          )}
+        </div>
 
-        {streamError && frameSrc && (
+        {streamError && hasFrame && (
           <div className="live-overlay-warn">
             画面传输中断：{streamError}（正在自动重连...）
           </div>

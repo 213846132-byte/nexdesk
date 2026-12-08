@@ -25,10 +25,10 @@ import {
 import { DirectServer, type DirectGrant } from './direct-server.js';
 import { collectMacAddresses, probeNetworkEndpoints } from './network.js';
 import { RpcError, RpcExecutor } from './rpc.js';
+import { ServeDesktopBridge } from './serve-bridge.js';
 import { detectStreamingCapabilities, type PrivacyScreenControl } from './stream.js';
 import { agentDataDir, loadAgentIdentity, TrustStore } from './trust-store.js';
 import {
-  ProcessDesktopBridge,
   type DesktopBridge,
   type StatusBarHandle,
 } from './winbridge.js';
@@ -239,7 +239,7 @@ export class NexDeskAgent {
     this.requestedDirectPort = config.directPort ?? DEFAULT_DIRECT_PORT;
     this.localApiPort = config.localApiPort ?? DEFAULT_LOCAL_API_PORT;
     this.autoApprove = config.autoApprove === true;
-    this.bridge = config.bridge ?? new ProcessDesktopBridge();
+    this.bridge = config.bridge ?? new ServeDesktopBridge();
     const directory = agentDataDir(config.dataDir);
     const identity = loadAgentIdentity(directory);
     this.deviceId = config.deviceId ?? identity.deviceId;
@@ -316,6 +316,7 @@ export class NexDeskAgent {
     this.directServer?.revokeAll();
     this.activeSessions.clear();
     this.closeStatusBar();
+    this.bridge.dispose?.();
 
     const socket = this.ws;
     this.ws = undefined;

@@ -267,6 +267,7 @@ export class RpcExecutor {
 
   private readonly options: RpcExecutorOptions;
   private readonly auditEvents: AuditEvent[] = [];
+  private readonly recentStreamAudit = new Map<string, number>();
   private readonly executableCache = new Map<string, boolean>();
 
   constructor(options: RpcExecutorOptions) {
@@ -377,6 +378,21 @@ export class RpcExecutor {
     startedAt: number;
     errorMessage?: string;
   }): void {
+    // Mouse-move and frame polling fire 20+ times per second. Keep one audit
+    // entry every two seconds so the status bar, audit log and controller
+    // WebSocket stay quiet during an active remote-desktop session.
+    if (
+      input.status === 'ok' &&
+      (input.method === 'screen.capture' || input.method === 'input.move')
+    ) {
+      const now = this.now();
+      const last = this.recentStreamAudit.get(input.method) ?? 0;
+      if (now - last < 2_000) {
+        return;
+      }
+      this.recentStreamAudit.set(input.method, now);
+    }
+
     const event: AuditEvent = {
       id: crypto.randomUUID(),
       timestamp: this.now(),
