@@ -192,6 +192,28 @@ export interface MeshGameGuide {
   ports: string;
 }
 
+export interface RemoteDiagnosticCheck {
+  id: string;
+  label: string;
+  status: 'ok' | 'warn' | 'fail' | 'info';
+  detail: string;
+  guide?: string;
+  fixId?: string;
+  fixLabel?: string;
+  fixPayload?: string;
+}
+
+export interface RemoteDiagnosticsResponse {
+  checks: RemoteDiagnosticCheck[];
+  trustPaths: string[];
+}
+
+export interface RemoteFixResponse {
+  ok: boolean;
+  message: string;
+  checks?: RemoteDiagnosticCheck[];
+}
+
 export interface MeshCheckResult {
   title: string;
   detail: string;
@@ -215,6 +237,8 @@ export interface LocalAgentStatus {
   deviceId: string;
   name: string;
   serverUrl: string;
+  lastError?: string | null;
+  lastCloseCode?: number | null;
   directPort?: number;
   assistCode?: string;
   pin?: string;
@@ -585,6 +609,20 @@ export class GatewayApi {
     return requestJson(`${this.baseUrl}/api/account/logout`, {
       method: 'POST',
       body: '{}',
+    });
+  }
+
+  runRemoteDiagnostics(): Promise<RemoteDiagnosticsResponse> {
+    return requestJson(`${this.baseUrl}/api/remote/diagnostics`, {
+      method: 'POST',
+      body: '{}',
+    });
+  }
+
+  runRemoteDiagnosticFix(fixId: string, payload = ''): Promise<RemoteFixResponse> {
+    return requestJson(`${this.baseUrl}/api/remote/diagnostics/fix`, {
+      method: 'POST',
+      body: JSON.stringify({ fixId, payload }),
     });
   }
 }

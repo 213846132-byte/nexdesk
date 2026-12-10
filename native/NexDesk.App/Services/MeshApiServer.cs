@@ -27,6 +27,7 @@ internal sealed class MeshApiServer : IAsyncDisposable
 
     private readonly HttpListener _listener = new();
     private readonly EasyTierEngine _engine = new();
+    private readonly RemoteDiagnostics _remoteDiagnostics;
     private readonly SemaphoreSlim _stateGate = new(1);
     private readonly SemaphoreSlim _tunerGate = new(1);
     private readonly CancellationTokenSource _shutdown = new();
@@ -52,8 +53,9 @@ internal sealed class MeshApiServer : IAsyncDisposable
     private EngineState State => _room == null ? EngineState.Stopped :
         _roomLifetime == null ? EngineState.Faulted : _engine.State;
 
-    public MeshApiServer()
+    public MeshApiServer(LocalServicesManager services)
     {
+        _remoteDiagnostics = new RemoteDiagnostics(services);
         string? configured = Environment.GetEnvironmentVariable("NEXDESK_MESH_API_PORT");
         Port = string.IsNullOrWhiteSpace(configured) ? DefaultPort :
             int.TryParse(configured, out int port) && port is > 0 and <= 65535 ? port :
@@ -188,6 +190,11 @@ internal sealed class MeshApiServer : IAsyncDisposable
                 return new { ok = true };
             case "POST /ping":
                 return await PingAsync(ReadString(body, "ip"), cancellationToken).ConfigureAwait(false);
+            case "POST /remote/diagnostics":
+                return await _remoteDiagnostics.RunAsync(cancellationToken).ConfigureAwait(false);
+            case "POST /remote/diagnostics/fix":
+                return await _remoteDiagnostics.FixAsync(ReadString(body, "fixId"), ReadString(body, "payload"), cancellationToken)
+                    .ConfigureAwait(false);
             case "POST /diagnostics":
                 return new
                 {

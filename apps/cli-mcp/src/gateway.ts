@@ -205,7 +205,11 @@ function parseServerUrl(value: unknown): string | undefined {
   if (url.protocol !== 'ws:' && url.protocol !== 'wss:') {
     throw new HttpError(400, 'serverUrl 必须使用 ws:// 或 wss:// 协议');
   }
-  return raw;
+  if (url.username || url.password || url.hash) {
+    throw new HttpError(400, 'serverUrl 不能包含账号、密码或片段');
+  }
+  if (url.pathname === '/') url.pathname = '/ws';
+  return url.toString();
 }
 
 function setCors(res: ServerResponse): void {
@@ -693,7 +697,7 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
     }
   };
 
-  const reconfigureAgent = async (ownerToken: string | null): Promise<string | undefined> => {
+  const reconfigureAgent = async (ownerToken: string | null, reportUnavailable = false): Promise<string | undefined> => {
     const port = Number(process.env.NEXDESK_AGENT_API_PORT || 18794);
     try {
       const response = await fetch('http://127.0.0.1:' + port + '/api/agent/reconfigure', {
@@ -707,6 +711,7 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
       if (!response.ok) return '本机 Agent 未能更新配置（HTTP ' + response.status + '）';
     } catch (error) {
       const code = ((error as Error).cause as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ECONNREFUSED' && reportUnavailable) return '本机 Agent 未运行，配置已保存';
       if (code !== 'ECONNREFUSED') return '本机 Agent 未能更新配置';
     }
   };
@@ -766,8 +771,10 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
     const local = isLocalBrowserRequest(req);
     const agentProxy = url.pathname.startsWith('/api/agent/');
     const meshProxy = url.pathname.startsWith('/api/mesh/');
+    const remoteDiagnostics = route === 'POST /api/remote/diagnostics' ||
+      route === 'POST /api/remote/diagnostics/fix';
     const savedHostPath = url.pathname.startsWith('/api/saved-hosts/');
-    const privateRoute = agentProxy || meshProxy || savedHostPath ||
+    const privateRoute = agentProxy || meshProxy || remoteDiagnostics || savedHostPath || route === 'POST /api/config' ||
       url.pathname.startsWith('/api/account/') || url.pathname === '/api/saved-hosts' ||
       url.pathname === '/api/connect/trusted' || url.pathname === '/api/mcp-config';
     if (privateRoute && !local) throw new HttpError(403, '接口仅向本机访问开放', 'LOCAL_ACCESS_REQUIRED');
@@ -783,6 +790,11 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
       if (route !== 'GET /api/mesh/status' && route !== 'POST /api/mesh/launch') {
         throw new HttpError(503, '本机 Mesh 服务未运行', 'MESH_UNAVAILABLE');
       }
+    }
+    if (remoteDiagnostics) {
+      const port = Number(process.env.NEXDESK_MESH_API_PORT || 18795);
+      if (await proxyLoopback(req, res, port, url.pathname.slice('/api'.length) + url.search)) return;
+      throw new HttpError(503, '本机远控诊断服务未运行', 'MESH_UNAVAILABLE');
     }
 
     if (req.method === 'DELETE' && savedHostPath) {
@@ -829,7 +841,8 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
           if (data.ok !== true || !account || !ownerToken || !/^nxa_[0-9a-f]{64}$/.test(ownerToken)) {
             throw new HttpError(502, '账号中心返回的数据无效', 'INVALID_ACCOUNT_RESPONSE');
           }
-          config = saveConfig({ serverUrl: config.serverUrl, ownerToken, account });
+          saveConfig({ serverUrl: config.serverUrl, ownerToken, account });
+          config = loadConfig({ serverUrl: config.serverUrl, ownerToken });
           const [connectionError, agentError] = await Promise.all([replaceClient(), reconfigureAgent(ownerToken)]);
           sendJson(res, status, { ok: true, ...buildStatus(), account, connectionError, agentError });
         });
@@ -845,7 +858,8 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
               return;
             }
           }
-          config = saveConfig({ serverUrl: config.serverUrl, ownerToken: null, account: null });
+          saveConfig({ serverUrl: config.serverUrl, ownerToken: null, account: null });
+          config = loadConfig({ serverUrl: config.serverUrl, ownerToken: '' });
           const [connectionError, agentError] = await Promise.all([replaceClient(), reconfigureAgent(null)]);
           sendJson(res, 200, { ok: true, ...buildStatus(), connectionError, agentError });
         });
@@ -910,12 +924,12 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
       case 'POST /api/config': {
         const body = await readJsonBody(req);
         const nextServerUrl = parseServerUrl(body.serverUrl);
-        const patch: Partial<NexDeskConfig> = {};
+        const patch: Parameters<typeof saveConfig>[0] = {};
         if (nextServerUrl !== undefined) {
           patch.serverUrl = nextServerUrl;
         }
-        if (typeof body.ownerToken === 'string') {
-          patch.ownerToken = body.ownerToken.trim();
+        if (typeof body.ownerToken === 'string' || body.ownerToken === null) {
+          patch.ownerToken = optionalString(body.ownerToken) ?? null;
         }
         if (typeof body.controllerLabel === 'string') {
           patch.controllerLabel = body.controllerLabel.trim();
@@ -924,16 +938,23 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
           throw new HttpError(400, '没有可更新的配置字段（serverUrl / ownerToken / controllerLabel）');
         }
         await changeConfig(async () => {
-          const serverChanged = nextServerUrl !== undefined && nextServerUrl !== config.serverUrl;
+          const nextUrl = nextServerUrl ?? config.serverUrl;
+          const serverChanged = nextUrl !== config.serverUrl;
           if (serverChanged && patch.ownerToken === undefined && config.ownerToken.startsWith('nxa_')) {
-            config = saveConfig({ ...patch, ownerToken: null, account: null });
-          } else {
-            config = saveConfig(patch);
+            patch.ownerToken = null;
           }
-          const connectionError = await replaceClient();
+          const nextOwnerToken = patch.ownerToken === undefined ? config.ownerToken : patch.ownerToken ?? '';
+          const agentBindingChanged = serverChanged || nextOwnerToken !== config.ownerToken;
+          saveConfig(patch);
+          config = loadConfig({ serverUrl: nextUrl, ownerToken: nextOwnerToken });
+          const [connectionError, agentError] = await Promise.all([
+            replaceClient(),
+            agentBindingChanged ? reconfigureAgent(nextOwnerToken || null, true) : undefined,
+          ]);
           sendJson(res, 200, {
             ...buildStatus(),
             ...(connectionError ? { connectionError } : {}),
+            ...(agentError ? { agentError } : {}),
           });
         });
         return;

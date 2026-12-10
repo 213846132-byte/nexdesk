@@ -1248,6 +1248,16 @@ test('gateway forwards agent and mesh requests and reports unavailable loopback 
     const mesh = await fetch(gateway.url + '/api/mesh/rooms/join?auto=1', { method: 'POST', body: '{"code":"test"}' });
     assert.equal(mesh.status, 202);
     assert.deepEqual(await mesh.json(), { method: 'POST', url: '/rooms/join?auto=1', body: '{"code":"test"}' });
+    for (const path of ['/remote/diagnostics', '/remote/diagnostics/fix']) {
+      const body = path.endsWith('/fix') ? '{"fixId":"sync_agent_server"}' : '{}';
+      const options = { method: 'POST', body };
+      const remote = await fetch(gateway.url + '/api' + path, options);
+      assert.equal(remote.status, 202);
+      assert.deepEqual(await remote.json(), { ...options, url: path });
+      assert.equal((await fetch(gateway.url + '/api' + path, {
+        ...options, headers: { Origin: 'https://example.invalid' },
+      })).status, 403);
+    }
     await closeDaemon();
     const unavailable = await fetch(gateway.url + '/api/agent/status');
     assert.equal(unavailable.status, 503);
@@ -1255,6 +1265,7 @@ test('gateway forwards agent and mesh requests and reports unavailable loopback 
     assert.equal(error.code, 'AGENT_UNAVAILABLE');
     assert.equal((await fetch(gateway.url + '/api/mesh/rooms/join')).status, 503);
     assert.equal((await fetch(gateway.url + '/api/mesh/status')).status, 200);
+    assert.equal((await fetch(gateway.url + '/api/remote/diagnostics', { method: 'POST' })).status, 503);
   } finally {
     await gateway.close();
     await closeDaemon();
@@ -1379,4 +1390,24 @@ test('local account endpoints persist credentials, reconnect the controller and 
   const saved = await fs.promises.readFile(path.join(directory, 'config.json'), 'utf8');
   assert.equal(saved.includes(password), false);
   assert.equal(tokens.some((token) => saved.includes(token)), false);
+
+  assert.equal((await post('login', credentials)).status, 200);
+  const switchTo = serverUrl + '?switched=1';
+  const patch = (body: object, origin?: string) => fetch(gateway.url + '/api/config', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...(origin ? { Origin: origin } : {}) },
+    body: JSON.stringify(body),
+  });
+  assert.equal((await patch({ serverUrl: switchTo }, 'https://example.invalid')).status, 403);
+  assert.equal((await patch({ serverUrl: switchTo })).status, 200);
+  assert.deepEqual(agentChanges.at(-1), { mode: 'assist', ownerToken: null, serverUrl: switchTo });
+  assert.equal(loadConfig().serverUrl, switchTo);
+  assert.equal(gateway.client.account, null);
+  assert.equal(authTokens.at(-1), undefined);
+
+  assert.equal((await patch({ ownerToken: tokens[0] })).status, 200);
+  assert.deepEqual(agentChanges.at(-1), { mode: 'owned', ownerToken: tokens[0], serverUrl: switchTo });
+  const updateCount = agentChanges.length;
+  assert.equal((await patch({ controllerLabel: 'Updated controller' })).status, 200);
+  assert.equal(agentChanges.length, updateCount);
 });

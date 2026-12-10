@@ -7,6 +7,7 @@ import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import {
   ALL_PERMISSION_SCOPES,
@@ -905,6 +906,9 @@ test('Agent 固定协助和当前会话，重启后免码验证并可撤销', { 
   }
   const bridge = new TrustBridge();
   const host = await startTestAgent(t, { dataDir, bridge, directPort: -1 });
+  const registered = receive(host.socket, 'agent.heartbeat');
+  send(host.socket, { type: 'agent.registered', deviceId: host.frame.deviceId, serverTime: Date.now() });
+  await registered;
   const assist = receive(host.socket, 'assist.decision');
   send(host.socket, {
     type: 'assist.request',
@@ -1038,6 +1042,13 @@ test('收到 4002 (device replaced) 时 Agent 停止自动重连，避免双实�
 
   await new Promise((resolve) => setTimeout(resolve, 1_500));
   assert.equal(connections, 1, 'Agent should not reconnect after 4002 device replaced');
+  const response = await fetch(`http://127.0.0.1:${agent.getStatus().localApiPort}/api/agent/status`);
+  assert.equal(response.status, 200);
+  const status = await response.json() as ReturnType<NexDeskAgent['getStatus']>;
+  assert.equal(status.online, false);
+  assert.equal(status.lastCloseCode, 4002);
+  assert.equal(status.lastError, 'device replaced');
+  assert.equal(status.serverUrl, `ws://127.0.0.1:${address.port}/ws`);
 });
 
 
@@ -1071,6 +1082,7 @@ test('Agent reconfigure persists account binding and refreshes assist codes in o
     body: JSON.stringify(body),
   });
   assert.equal((await reconfigure({ mode: 'owned', ownerToken: null })).status, 400);
+  assert.equal((await reconfigure({ serverUrl: 'https://example.invalid/ws' })).status, 400);
   assert.equal((await reconfigure({ mode: 'owned', ownerToken, serverUrl }, 'https://example.invalid')).status, 403);
   const registerNext = () => new Promise<{ socket: WebSocket; frame: Frame<'agent.register'> }>((resolve, reject) => {
     nextServer.once('connection', (socket) => {
@@ -1103,13 +1115,34 @@ test('Agent reconfigure persists account binding and refreshes assist codes in o
   assert.deepEqual(JSON.parse(await fs.readFile(path.join(directory, 'config.json'), 'utf8')).account, account);
 
   const ownedClosed = once(owned.socket, 'close');
+  owned.socket.close(4001, 'unauthorized');
+  await ownedClosed;
+  for (let retry = 0; initial.agent.getStatus().online && retry < 50; retry++) await delay(20);
+  assert.equal(initial.agent.getStatus().lastCloseCode, 4001);
+  assert.equal(initial.agent.getStatus().lastError, 'unauthorized');
+
   const guestRegistration = registerNext();
   assert.equal((await reconfigure({ mode: 'assist', ownerToken: null })).status, 200);
   const guest = await guestRegistration;
-  await ownedClosed;
   assert.equal(guest.frame.mode, 'assist');
   assert.equal(guest.frame.ownerToken, undefined);
+  assert.equal(initial.agent.getStatus().online, false);
+  assert.equal(initial.agent.getStatus().lastCloseCode, 4001);
+  const guestRegistered = receive(guest.socket, 'agent.heartbeat');
+  send(guest.socket, { type: 'agent.registered', deviceId: guest.frame.deviceId, serverTime: Date.now() });
+  await guestRegistered;
+  assert.equal(initial.agent.getStatus().online, true);
+  assert.equal(initial.agent.getStatus().lastCloseCode, null);
+  assert.equal(initial.agent.getStatus().lastError, null);
   assert.deepEqual(JSON.parse(await fs.readFile(path.join(directory, 'config.json'), 'utf8')), {
     mode: 'assist', ownerToken: null, serverUrl,
   });
+
+  const httpOnlyUrl = 'ws://127.0.0.1:' + initial.agent.getStatus().localApiPort + '/ws';
+  assert.equal((await reconfigure({ serverUrl: httpOnlyUrl })).status, 200);
+  for (let retry = 0; initial.agent.getStatus().lastCloseCode === null && retry < 50; retry++) await delay(20);
+  const failed = await (await fetch(localApi + 'status')).json() as ReturnType<NexDeskAgent['getStatus']>;
+  assert.equal(failed.online, false);
+  assert.equal(failed.lastCloseCode, 1006);
+  assert.match(failed.lastError ?? '', /Unexpected server response: 404/);
 });

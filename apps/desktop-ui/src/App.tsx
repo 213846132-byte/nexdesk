@@ -23,6 +23,7 @@ import {
   Trash2,
   UserCheck,
   Wifi,
+  Wrench,
   Zap,
 } from 'lucide-react';
 import type { AuditEvent, DeviceInfo, FsEntry, StreamStatusReport } from '@nexdesk/protocol';
@@ -35,10 +36,12 @@ import {
   type LocalAgentStatus,
   type MeshLocalStatus,
   type MobileConnectInfo,
+  type RemoteDiagnosticsResponse,
   type SavedHostView,
 } from './api';
 import { MeshWorkspace } from './components/MeshWorkspace';
 import { RemoteDesktopCanvas } from './components/RemoteDesktopCanvas';
+import { RemoteDiagnosticsPanel } from './components/RemoteDiagnosticsPanel';
 
 type NavView = 'remote' | 'mesh' | 'ai-mcp' | 'mobile-deploy' | 'telemetry';
 type SessionTab = 'desktop' | 'stream' | 'terminal' | 'files';
@@ -167,6 +170,11 @@ export function App() {
   const [accountDisplayName, setAccountDisplayName] = useState('');
   const [accountBusy, setAccountBusy] = useState(false);
 
+  // Remote diagnostics & guided recovery
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [remoteDiag, setRemoteDiag] = useState<RemoteDiagnosticsResponse | null>(null);
+  const [diagLoading, setDiagLoading] = useState(false);
+
   // UU-style single-box quick connect + optional custom host PIN
   const [quickInput, setQuickInput] = useState('');
   const [splitMode, setSplitMode] = useState(false);
@@ -203,6 +211,24 @@ export function App() {
   );
 
   const quickParsed = useMemo(() => previewQuickCode(quickInput), [quickInput]);
+
+  const runRemoteDiag = useCallback(async () => {
+    setDiagLoading(true);
+    try {
+      const res = await gatewayApi.runRemoteDiagnostics();
+      setRemoteDiag(res);
+    } catch {
+      // ignore if gateway itself is down
+    } finally {
+      setDiagLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (localAgent && !localAgent.online && !remoteDiag && !diagLoading) {
+      void runRemoteDiag();
+    }
+  }, [localAgent, remoteDiag, diagLoading, runRemoteDiag]);
 
   const showNotice = useCallback((msg: string) => {
     setNotice(msg);
@@ -702,6 +728,18 @@ export function App() {
               <UserCheck size={12} />
               {gatewayStatus?.account ? gatewayStatus.account.displayName : '登录账号'}
             </button>
+            <button
+              className={`pill clickable ${!localAgent?.online || !gatewayStatus?.connectedToSignaling || gatewayError ? 'amber' : ''}`}
+              onClick={() => {
+                const next = !showDiagnostics;
+                setShowDiagnostics(next);
+                if (next) void runRemoteDiag();
+              }}
+              title="检查本机服务、安全软件拦截、端口残留与防火墙"
+            >
+              <Wrench size={12} />
+              诊断
+            </button>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
             {meshStatus?.running && meshStatus.virtualIpv4 && (
@@ -720,6 +758,18 @@ export function App() {
         </header>
 
         <div className="content">
+          {showDiagnostics && (
+            <RemoteDiagnosticsPanel
+              api={gatewayApi}
+              diagnostics={remoteDiag}
+              loading={diagLoading}
+              onRefresh={runRemoteDiag}
+              onAfterFix={refreshAll}
+              onNotice={showNotice}
+              onClose={() => setShowDiagnostics(false)}
+            />
+          )}
+
           {showAccountPanel && (
             <section className="panel">
               <div className="panel-head">
@@ -956,8 +1006,42 @@ export function App() {
                       )}
                     </>
                   ) : (
-                    <div className="muted" style={{ fontSize: 12.5 }}>
-                      本机服务未运行
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <div style={{ fontSize: 13, color: '#f5b947', fontWeight: 500 }}>
+                        {localAgent?.lastError
+                          ? `本机被控服务未就绪：${localAgent.lastError}`
+                          : '本机被控服务未连接（常见原因：安全软件拦截、旧进程占端口或刚切换过信令地址）'}
+                      </div>
+                      {remoteDiag?.checks
+                        .filter((c) => c.status === 'fail' || c.status === 'warn')
+                        .slice(0, 2)
+                        .map((c) => (
+                          <div
+                            key={c.id}
+                            style={{
+                              padding: '8px 10px',
+                              borderRadius: 8,
+                              background: 'rgba(10, 16, 24, 0.72)',
+                              border: '1px solid var(--border-subtle)',
+                              fontSize: 12,
+                            }}
+                          >
+                            <div style={{ fontWeight: 600 }}>{c.label}：{c.detail}</div>
+                            {c.guide && <div className="muted" style={{ marginTop: 2 }}>{c.guide}</div>}
+                          </div>
+                        ))}
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        <button
+                          className="btn primary"
+                          onClick={() => {
+                            setShowDiagnostics(true);
+                            void runRemoteDiag();
+                          }}
+                        >
+                          <Wrench size={13} />
+                          打开故障诊断与一键修复
+                        </button>
+                      </div>
                     </div>
                   )}
                 </section>

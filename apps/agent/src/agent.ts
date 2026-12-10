@@ -73,6 +73,8 @@ export interface AgentStatusSnapshot {
   name: string;
   hostname: string;
   serverUrl: string;
+  lastError: string | null;
+  lastCloseCode: number | null;
   directPort: number;
   localApiPort: number;
   assistCode?: string;
@@ -238,7 +240,8 @@ export class NexDeskAgent {
   private shutdown?: Promise<void>;
   private stopped = true;
   private heartbeatProbe?: Promise<void>;
-  private lastConnectionError?: string;
+  private lastError: string | null = null;
+  private lastCloseCode: number | null = null;
 
   constructor(config: NexDeskAgentConfig = {}) {
     const stored = config.mode === undefined && config.serverUrl === undefined && config.ownerToken === undefined
@@ -396,6 +399,8 @@ export class NexDeskAgent {
       name: this.deviceName,
       hostname: os.hostname(),
       serverUrl: this.serverUrl,
+      lastError: this.lastError,
+      lastCloseCode: this.lastCloseCode,
       directPort: this.directPort,
       localApiPort: this.localApiPort,
       assistCode: this.assistCode,
@@ -642,7 +647,9 @@ export class NexDeskAgent {
     if (mode !== undefined && mode !== 'owned' && mode !== 'assist') return '无效的 Agent 模式';
     if (ownerToken !== undefined && ownerToken !== null &&
         (typeof ownerToken !== 'string' || !ownerToken.trim())) return '无效的自有设备令牌';
-    if (serverUrl !== undefined && (typeof serverUrl !== 'string' || !serverUrl.trim())) return '无效的信令地址';
+    if (serverUrl !== undefined && (typeof serverUrl !== 'string' || !/^wss?:\/\//i.test(serverUrl.trim()))) {
+      return '无效的信令地址';
+    }
 
     const nextUrl = serverUrl === undefined ? this.serverUrl : normalizeServerUrl(serverUrl);
     try {
@@ -658,7 +665,8 @@ export class NexDeskAgent {
 
     const stored = this.readLocalConfig();
     const next: Record<string, unknown> = { ...stored, mode: nextMode, serverUrl: nextUrl, ownerToken: nextToken ?? null };
-    if (stored.ownerToken !== nextToken || (stored.serverUrl && normalizeServerUrl(String(stored.serverUrl)) !== nextUrl)) {
+    if ((stored.ownerToken ?? null) !== (nextToken ?? null) ||
+        (typeof stored.serverUrl === 'string' && normalizeServerUrl(stored.serverUrl) !== nextUrl)) {
       delete next.account;
     }
     fs.mkdirSync(path.dirname(this.configPath), { recursive: true, mode: 0o700 });
@@ -774,9 +782,6 @@ export class NexDeskAgent {
       if (this.ws !== socket) {
         return;
       }
-      this.online = true;
-      this.reconnectDelayMs = RECONNECT_BASE_MS;
-      this.lastConnectionError = undefined;
       console.log(`[agent] 已连接信令服 ${this.serverUrl}`);
       this.register();
     });
@@ -795,15 +800,17 @@ export class NexDeskAgent {
       });
     });
 
-    socket.on('close', (code: number) => {
+    let socketError: string | null = null;
+    socket.on('close', (code, reason) => {
       if (this.ws !== socket) {
         return;
       }
       this.ws = undefined;
+      this.lastCloseCode = code;
+      this.lastError = reason.toString().trim() || socketError || `信令连接关闭（${code}）`;
       this.cleanupConnection();
       if (code === 4002) {
-        console.warn('[agent] 检测到本机已有更新的 NexDesk 实例接管连接，当前重复实例将自动退出。');
-        void this.stop();
+        console.warn('[agent] 检测到设备 ID 冲突，已暂停自动重连。');
         return;
       }
       if (code === 4001 || code === 4003) {
@@ -820,10 +827,11 @@ export class NexDeskAgent {
       if (this.ws !== socket) {
         return;
       }
-      if (this.lastConnectionError !== error.message) {
-        this.lastConnectionError = error.message;
+      socketError = error.message;
+      if (this.lastError !== error.message) {
         console.error(`[agent] 信令连接错误: ${error.message}`);
       }
+      this.lastError = error.message;
     });
   }
 
@@ -887,6 +895,8 @@ export class NexDeskAgent {
       case 'agent.registered': {
         this.online = true;
         this.reconnectDelayMs = RECONNECT_BASE_MS;
+        this.lastError = null;
+        this.lastCloseCode = null;
         if (frame.assistInvite) {
           this.applyAssistInvite(frame.assistInvite);
         }

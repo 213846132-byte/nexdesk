@@ -67,7 +67,7 @@ public partial class MainWindow : Window
         {
             if (_mesh == null)
             {
-                var mesh = new MeshApiServer();
+                var mesh = new MeshApiServer(_services);
                 try { mesh.Start(); }
                 catch
                 {
