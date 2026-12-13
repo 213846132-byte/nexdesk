@@ -71,7 +71,12 @@ jobs:
             test -s "${ANDROID_KEYSTORE_PATH:-}" || { echo 'Android release keystore is required'; exit 1; }
             apksigner="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
             # Keep OTA signing compatible with previously distributed builds.
-            "$apksigner" verify --print-certs "$apk" | grep -Fx 'Signer #1 certificate SHA-256 digest: d1efedb1f306ebdd373cd5e4f118346f089824e9677ee01abfcc52bce6002ee1'
+            certificate_info=$("$apksigner" verify --print-certs "$apk")
+            fingerprints=$(printf '%s\n' "$certificate_info" | awk 'tolower($0) ~ /certificate sha-256 digest:/ {print tolower($NF)}' | sort -u)
+            if [[ "$fingerprints" != d1efedb1f306ebdd373cd5e4f118346f089824e9677ee01abfcc52bce6002ee1 ]]; then
+              echo "Unexpected Android release certificate SHA-256: ${fingerprints:-not found}"
+              exit 1
+            fi
           fi
           cp "$apk" NexDesk-Android.apk
           sha256sum NexDesk-Android.apk > NexDesk-Android.apk.sha256
