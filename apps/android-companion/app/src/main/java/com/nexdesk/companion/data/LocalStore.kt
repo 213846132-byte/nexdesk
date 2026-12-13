@@ -1,14 +1,17 @@
 package com.nexdesk.companion.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.util.UUID
 
-class LocalStore(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences("nexdesk_prefs", Context.MODE_PRIVATE)
+class LocalStore internal constructor(private val prefs: SharedPreferences) {
+    constructor(context: Context) : this(
+        context.applicationContext.getSharedPreferences("nexdesk_prefs", Context.MODE_PRIVATE)
+    )
 
     var serverUrl: String
         get() = prefs.getString("serverUrl", "").orEmpty()
@@ -69,7 +72,8 @@ class LocalStore(context: Context) {
             if (deviceId == null || trustId == null || trustToken == null) return@mapNotNull null
             SavedHost(
                 deviceId, item.optString("name"), item.optString("hostname"), trustId, trustToken,
-                item.optJSONArray("scopes").strings(), item.optLong("pinnedAt")
+                item.optJSONArray("scopes").strings(), item.optLong("pinnedAt"),
+                signalingServer = (item.opt("signalingServer") as? String)?.takeIf(String::isNotBlank)
             )
         }
 
@@ -86,12 +90,14 @@ class LocalStore(context: Context) {
 
     fun upsertSavedHost(host: SavedHost): List<SavedHost> = synchronized(storeLock) {
         writeSavedHosts(listOf(host.copy(online = false, device = null)) + savedHosts.filterNot {
-            it.deviceId == host.deviceId
+            it.deviceId == host.deviceId && (it.signalingServer == null || it.signalingServer == host.signalingServer)
         })
     }
 
-    fun removeSavedHost(deviceId: String): List<SavedHost> = synchronized(storeLock) {
-        writeSavedHosts(savedHosts.filterNot { it.deviceId == deviceId })
+    fun removeSavedHost(deviceId: String, signalingServer: String?): List<SavedHost> = synchronized(storeLock) {
+        writeSavedHosts(savedHosts.filterNot {
+            it.deviceId == deviceId && (it.signalingServer == null || it.signalingServer == signalingServer)
+        })
     }
 
     fun upsertMeshRoom(room: MeshInvite): List<MeshInvite> = synchronized(storeLock) {
@@ -118,6 +124,7 @@ class LocalStore(context: Context) {
                 .put("trustToken", host.trustToken)
                 .put("scopes", JSONArray(host.scopes))
                 .put("pinnedAt", host.pinnedAt)
+                .put("signalingServer", host.signalingServer)
         })
         prefs.edit().putString("savedHosts", json.toString()).apply()
         return hosts

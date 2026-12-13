@@ -1,7 +1,9 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import type { SystemAudioSink } from './system-audio.js';
 
 import {
   type DisplayInfo,
+  type DesktopInputEvent,
   type VideoStartParams,
   type InputClickParams,
   type InputHotkeyParams,
@@ -86,6 +88,14 @@ export class ServeDesktopBridge implements DesktopBridge {
     return this.fallback.startVideo(params, onFrame);
   }
 
+  supportsSystemAudio(): Promise<boolean> {
+    return this.fallback.supportsSystemAudio();
+  }
+
+  startSystemAudio(controller: string, sink: SystemAudioSink) {
+    return this.fallback.startSystemAudio(controller, sink);
+  }
+
   private executable(): string {
     const resolved = resolveBridgeExecutable(this.options.executablePath);
     if (!resolved) {
@@ -109,22 +119,25 @@ export class ServeDesktopBridge implements DesktopBridge {
     this.buffer = '';
 
     child.stdout?.setEncoding('utf8');
-    child.stdout?.on('data', (chunk: string) => this.onData(chunk));
+    child.stdout?.on('data', (chunk: string) => { if (this.child === child) this.onData(chunk); });
 
     // Drain stderr so a chatty bridge can never block on a full pipe.
     child.stderr?.setEncoding('utf8');
     child.stderr?.on('data', () => {});
 
+    child.stdin?.on('error', (error) => {
+      if (this.child === child) this.failAll(error);
+    });
     child.once('error', (error) => {
-      this.failAll(new Error(`启动 WinBridge 常驻进程失败：${error.message}`));
+      if (this.child === child) this.failAll(new Error(`启动 WinBridge 常驻进程失败：${error.message}`));
     });
 
     child.once('close', (code) => {
       if (this.child === child) {
         this.child = undefined;
         this.buffer = '';
+        this.failAll(new Error(`WinBridge 常驻进程已退出（code=${code ?? 'unknown'}）`));
       }
-      this.failAll(new Error(`WinBridge 常驻进程已退出（code=${code ?? 'unknown'}）`));
     });
 
     return child;
@@ -221,11 +234,17 @@ export class ServeDesktopBridge implements DesktopBridge {
     const child = this.child;
     this.child = undefined;
     this.buffer = '';
+    this.failAll(new Error('WinBridge 常驻进程已关闭'));
     if (!child) {
       return;
     }
     try {
-      child.kill();
+      // EOF runs the native held-input cleanup. Give the independent lease timer
+      // time to release keys even if the command loop is stuck during shutdown.
+      child.stdin?.end();
+      const killTimer = setTimeout(() => child.kill(), 8_000);
+      killTimer.unref();
+      child.once('close', () => clearTimeout(killTimer));
     } catch {
       // Already gone.
     }
@@ -234,7 +253,6 @@ export class ServeDesktopBridge implements DesktopBridge {
   dispose(): void {
     this.disposed = true;
     this.restart();
-    this.failAll(new Error('WinBridge 常驻进程已关闭'));
   }
 
   displays(): Promise<DisplayInfo[]> {
@@ -274,6 +292,10 @@ export class ServeDesktopBridge implements DesktopBridge {
       }
       return raw as UiNode;
     });
+  }
+
+  statefulInput(sessionId: string, events: DesktopInputEvent[]): Promise<void> {
+    return this.call<void>('input-state', ['--owner', sessionId, '--events', JSON.stringify(events)], 5_000);
   }
 
   click(params: InputClickParams): Promise<void> {

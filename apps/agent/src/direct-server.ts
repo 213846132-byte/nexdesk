@@ -1,10 +1,10 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 import WebSocket, { WebSocketServer } from 'ws';
 
-import type { RpcRequestFrame, WireMessage } from '@nexdesk/protocol';
+import { DIRECT_HEARTBEAT, watchLiveness, type RpcRequestFrame, type WireMessage } from '@nexdesk/protocol';
 
 export type DirectGrant = Extract<WireMessage, { type: 'session.direct_grant' }>;
 
@@ -219,6 +219,20 @@ export class DirectServer {
       if (!grant) {
         const sessionId = typeof frame?.sessionId === 'string' ? frame.sessionId : '';
         const candidate = this.grants.get(sessionId);
+        if (frame?.type === 'direct.measure') {
+          if (!candidate || candidate.expiresAt <= Date.now() || typeof frame.nonce !== 'string' ||
+              !/^[a-f0-9-]{36}$/.test(frame.nonce) || typeof frame.proof !== 'string' || !/^[a-f0-9]{64}$/.test(frame.proof)) {
+            socket.close(1008); return;
+          }
+          const proof = (side: string) => createHmac('sha256', candidate.tokenHash)
+            .update(side + ':' + sessionId + ':' + frame.nonce).digest('hex');
+          if (!timingSafeEqual(Buffer.from(frame.proof), Buffer.from(proof('request')))) { socket.close(1008); return; }
+          const reply = Buffer.alloc(65536);
+          reply.write(proof('response'), 0, 'ascii');
+          socket.send(reply);
+          socket.close();
+          return;
+        }
         if (
           frame?.type !== 'direct.auth' ||
           typeof frame.directToken !== 'string' ||
@@ -239,6 +253,7 @@ export class DirectServer {
 
         grant = candidate;
         grant.sockets.add(socket);
+        watchLiveness(socket, DIRECT_HEARTBEAT);
         this.videoNeedsKeyframe.add(socket);
         clearTimeout(authTimeout);
         socket.send(JSON.stringify({ type: 'direct.authed', sessionId, ok: true } satisfies WireMessage));

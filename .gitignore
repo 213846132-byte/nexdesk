@@ -25,3 +25,11 @@ accounts.json.*.tmp
 server-data/
 release/
 .gradle/
+.kotlin/
+local.properties
+*.apk
+*.jks
+*.keystore
+
+native/**/bin/
+native/**/obj/

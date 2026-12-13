@@ -40,7 +40,8 @@ data class SavedHost(
     val scopes: List<String>,
     val pinnedAt: Long,
     val online: Boolean = false,
-    val device: Device? = null
+    val device: Device? = null,
+    val signalingServer: String? = null
 )
 
 data class ActiveSession(

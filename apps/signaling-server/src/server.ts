@@ -6,6 +6,9 @@ import {
   ALL_PERMISSION_SCOPES,
   DEFAULT_ASSIST_SCOPES,
   NXV1_MAX_PAYLOAD_BYTES,
+  RTC_OFFER_INTERVAL_MS,
+  watchLiveness,
+  parseVideoRelay,
   REQUIRED_SCOPE_BY_METHOD,
   assessCommandRisk,
   formatHostForUrl,
@@ -116,6 +119,8 @@ type SessionKind = 'owned' | 'assist' | 'trusted';
 type SessionStatus = 'pending' | 'active';
 
 interface AgentState {
+  routeMeasure?: boolean;
+  rtc?: boolean;
   ws: WebSocket;
   deviceId: string;
   name: string;
@@ -140,6 +145,7 @@ interface AgentState {
 }
 
 interface ControllerState {
+  binaryVideo: boolean;
   ws: WebSocket;
   controllerId: string;
   label: string;
@@ -165,6 +171,8 @@ interface SessionState {
   deviceId: string;
   controller: WebSocket;
   videoNeedsKeyframe?: boolean;
+  negotiation?: string;
+  lastOfferAt?: number;
   controllerId: string;
   controllerLabel: string;
   requestedScopes: PermissionScope[];
@@ -437,6 +445,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
   });
 
   wss.on('connection', (ws, req) => {
+    watchLiveness(ws);
     const remoteAddress = req.socket.remoteAddress;
     if (remoteAddress) {
       remoteAddresses.set(ws, remoteAddress);
@@ -444,7 +453,19 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
 
     ws.on('message', (data, isBinary) => {
       if (isBinary) {
-        sendError(ws, 'BAD_MESSAGE', 'Binary WebSocket frames are not supported');
+        const frame = Buffer.isBuffer(data) ? parseVideoRelay(data) : undefined;
+        if (!frame) return;
+        const session = sessions.get(frame.sessionId);
+        if (!session || session.status !== 'active' || agentsBySocket.get(ws)?.deviceId !== session.deviceId ||
+            !controllers.get(session.controller)?.binaryVideo || !isOpen(session.controller) ||
+            !hasRequiredScope(session.grantedScopes, 'video.start')) return;
+        if (session.controller.bufferedAmount > 4 * 1024 * 1024) {
+          session.videoNeedsKeyframe = true;
+          return;
+        }
+        if (session.videoNeedsKeyframe && !frame.header.keyFrame) return;
+        session.controller.send(data, {binary: true});
+        session.videoNeedsKeyframe = false;
         return;
       }
       let parsed: unknown;
@@ -587,9 +608,22 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     return legacy?.ownerId === LEGACY_OWNER_ID ? legacy : null;
   }
 
+  function disconnectAccountTokens(hashes: string[]): void {
+    const revoked = new Set(hashes);
+    const sockets = new Set([...agentsBySocket.values(), ...controllers.values()]
+      .filter((connection) => connection.accountTokenHash && revoked.has(connection.accountTokenHash))
+      .map((connection) => connection.ws));
+    for (const socket of sockets) {
+      handleSocketClosed(socket);
+      socket.close(4003, 'account token revoked');
+    }
+  }
+
   async function handleAccountRequest(
     req: http.IncomingMessage, res: http.ServerResponse, pathname: string,
   ): Promise<void> {
+    const token = bearerToken(req) ?? '';
+    const source = req.socket.remoteAddress ?? 'unknown';
     try {
       switch (req.method + ' ' + pathname) {
         case 'GET /api/accounts/status':
@@ -601,20 +635,19 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
           writeJson(res, 200, { ok: true, account });
           return;
         }
+        case 'GET /api/accounts/security': {
+          writeJson(res, 200, { ok: true, ...accounts.security(token) });
+          return;
+        }
         case 'POST /api/accounts/logout': {
-          const token = bearerToken(req);
           if (!token || !accounts.revoke(token)) throw new AccountError(401, '账号令牌无效');
-          const hash = hashSecret(token);
-          const sockets = [...agentsBySocket.values(), ...controllers.values()]
-            .filter((connection) => connection.accountTokenHash === hash)
-            .map((connection) => connection.ws);
-          for (const socket of new Set(sockets)) {
-            handleSocketClosed(socket);
-            socket.close(4003, 'account token revoked');
-          }
+          disconnectAccountTokens([hashSecret(token)]);
           writeJson(res, 200, { ok: true });
           return;
         }
+        case 'POST /api/accounts/devices/revoke':
+        case 'POST /api/accounts/recovery-code':
+        case 'POST /api/accounts/reset':
         case 'POST /api/accounts/register':
         case 'POST /api/accounts/login': {
           const chunks: Buffer[] = [];
@@ -632,8 +665,23 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
             throw new AccountError(400, '请求体必须是 JSON 对象');
           }
           if (!isRecord(input)) throw new AccountError(400, '请求体必须是 JSON 对象');
+          if (pathname.endsWith('/devices/revoke')) {
+            disconnectAccountTokens([accounts.revokeDevice(token, input.deviceId)]);
+            writeJson(res, 200, { ok: true });
+            return;
+          }
+          if (pathname.endsWith('/recovery-code')) {
+            const recoveryCode = accounts.generateRecoveryCode(token, input.password, source);
+            writeJson(res, 200, { ok: true, recoveryCode });
+            return;
+          }
+          if (pathname.endsWith('/reset')) {
+            disconnectAccountTokens(accounts.reset(input, source));
+            writeJson(res, 200, { ok: true });
+            return;
+          }
           const register = pathname.endsWith('/register');
-          const result = register ? accounts.register(input) : accounts.login(input);
+          const result = register ? accounts.register(input) : accounts.login(input, source);
           writeJson(res, register ? 201 : 200, { ok: true, ...result });
           return;
         }
@@ -840,6 +888,24 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       case 'rpc.request':
         handleRpcRequest(ws, frame);
         break;
+      case 'session.rtc': {
+        const session = sessions.get(frame.sessionId);
+        const agent = session && agents.get(session.deviceId);
+        if (!session || session.status !== 'active' || !agent?.rtc || !session.directTokenExpiresAt ||
+            session.directTokenExpiresAt <= Date.now() || !session.grantedScopes.includes('view_screen') ||
+            typeof frame.sdp !== 'string' || frame.sdp.length > 32768 ||
+            typeof frame.negotiation !== 'string' || !/^[a-f0-9-]{36}$/.test(frame.negotiation)) return;
+        if (frame.kind === 'offer' && session.controller === ws) {
+          if (Date.now() - (session.lastOfferAt ?? 0) < RTC_OFFER_INTERVAL_MS) return;
+          session.lastOfferAt = Date.now();
+          session.negotiation = frame.negotiation;
+          sendFrame(agent.ws, frame);
+        } else if (frame.kind === 'answer' && agent.ws === ws && session.negotiation === frame.negotiation) {
+          session.negotiation = undefined;
+          sendFrame(session.controller, frame);
+        }
+        return;
+      }
       case 'video.frame':
         handleVideoFrame(ws, frame);
         return;
@@ -935,6 +1001,8 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     const now = Date.now();
     const agent: AgentState = {
       ws,
+      rtc: frame.rtc === true,
+      routeMeasure: frame.routeMeasure === true,
       deviceId,
       name: isNonEmptyString(frame.name) ? frame.name.trim() : deviceId,
       hostname: isNonEmptyString(frame.hostname) ? frame.hostname.trim() : deviceId,
@@ -1006,7 +1074,17 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     }
     agent.lastSeenAt = Date.now();
     if (frame.endpoints !== undefined) {
-      agent.endpoints = parseEndpoints(frame.endpoints);
+      const next = parseEndpoints(frame.endpoints);
+      const changed = JSON.stringify(agent.endpoints) !== JSON.stringify(next);
+      agent.endpoints = next;
+      if (changed) {
+        for (const session of sessions.values()) {
+          if (session.deviceId !== agent.deviceId || session.status !== 'active' ||
+              !session.directTokenExpiresAt || session.directTokenExpiresAt <= Date.now() ||
+              !controllers.get(session.controller)?.binaryVideo) continue;
+          sendFrame(session.controller, {type: 'session.routes', sessionId: session.sessionId, endpoints: next});
+        }
+      }
     }
     if (frame.stream !== undefined) {
       agent.stream = parseStreamCapabilities(frame.stream);
@@ -1074,6 +1152,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       controllerId,
       label: isNonEmptyString(frame.label) ? frame.label.trim() : controllerId,
       legacy: frame.type === 'controller.auth',
+      binaryVideo: frame.binaryVideo === true,
       ownerId: owner?.ownerId,
       accountTokenHash: owner?.account && frame.ownerToken ? hashSecret(frame.ownerToken) : undefined,
       authedAt: Date.now(),
@@ -1184,6 +1263,9 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
       ...(directControlUrl ? { directControlUrl } : {}),
       directEndpoints: agent.endpoints.map((endpoint) => ({ ...endpoint })),
       directToken: session.directToken,
+      directExpiresAt: session.directTokenExpiresAt,
+      ...(agent.rtc ? {rtc: true} : {}),
+      ...(agent.routeMeasure ? {routeMeasure: true} : {}),
     });
   }
 
@@ -1568,6 +1650,7 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     session.directTokenExpiresAt = expiresAt;
     return {
       type: 'session.direct_grant',
+      ...(controllers.get(session.controller)?.binaryVideo ? {binaryVideo: true} : {}),
       sessionId: session.sessionId,
       controllerId: session.controllerId,
       controllerLabel: session.controllerLabel,
@@ -1882,6 +1965,9 @@ export function createSignalingServer(options: SignalingServerOptions = {}): Sig
     if (session) {
       sendFrame(session.controller, frame);
     }
+
+    // Audio polling is paced by the controller and carries no audit-worthy action.
+    if (frame.ok && pending.method === 'audio.read') return;
 
     const status = frame.ok ? 'ok' : 'error';
     pushAudit({

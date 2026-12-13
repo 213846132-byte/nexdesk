@@ -15,6 +15,7 @@ import type {
   UiNode,
   WindowInfo,
 } from './types.js';
+import type { SystemAudioReadResult, SystemAudioStreamParams } from './audio.js';
 
 // ============================================================
 // RPC Method Contracts (Control Plane)
@@ -87,6 +88,8 @@ export interface FsChunkUploadParams {
   totalSize: number;
   final: boolean;
   expectedSha256?: string;
+  /** Publish a verified .nexdesk-<uuid>.part file without replacing an existing name. */
+  publishName?: string;
 }
 
 export interface FsChunkDownloadParams {
@@ -279,6 +282,9 @@ export interface PowerWolResult {
   port: number;
 }
 
+/** Minimum time between ICE offers in one authorized session. */
+export const RTC_OFFER_INTERVAL_MS = 10_000;
+
 export const NXV1_HEADER_BYTES = 17;
 export const NXV1_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
 
@@ -312,7 +318,19 @@ export interface VideoStartResult {
   fps: number;
 }
 
+export type DesktopInputEvent =
+  | { kind: 'move'; x: number; y: number }
+  | { kind: 'button'; button: 'left' | 'right' | 'middle'; down: boolean; x: number; y: number }
+  | { kind: 'key'; scan: number; down: boolean; repeat?: boolean }
+  | { kind: 'keepalive' | 'release' | 'probe' };
+
 export interface RpcMethodMap {
+  'audio.status': { params: Record<string, never>; result: { available: boolean } };
+  'audio.start': { params: Record<string, never>; result: SystemAudioStreamParams };
+  'audio.read': { params: SystemAudioStreamParams; result: SystemAudioReadResult };
+  'audio.stop': { params: SystemAudioStreamParams; result: { stopped: boolean } };
+  'net.ping': { params: Record<string, never>; result: { ok: true } };
+  'input.state': { params: { events: DesktopInputEvent[] }; result: { ok: true } };
   'video.start': { params: VideoStartParams; result: VideoStartResult };
   'video.stop': { params: { streamId?: string }; result: { ok: boolean } };
   'video.keyframe': { params: { streamId?: string }; result: { ok: boolean } };
@@ -497,11 +515,15 @@ export interface RpcResponseFrame<M extends RpcMethod = RpcMethod> {
 }
 
 export type WireMessage =
+  | { type: 'session.routes'; sessionId: string; endpoints: NetworkEndpoint[] }
+  | import('./peer.js').PeerSignal
   | { type: 'video.frame'; sessionId: string; seq: number; keyFrame: boolean;
       width: number; height: number; timestampMs: number; dataBase64: string }
   // Handshake & Agent lifecycle
   | {
       type: 'agent.register';
+      routeMeasure?: boolean;
+      rtc?: boolean;
       deviceId: string;
       name: string;
       hostname: string;
@@ -592,12 +614,14 @@ export type WireMessage =
   // Controller lifecycle
   | {
       type: 'controller.hello';
+      binaryVideo?: boolean;
       controllerId?: string;
       label: string;
       ownerToken?: string;
     }
   | {
       type: 'controller.auth';
+      binaryVideo?: boolean;
       controllerId: string;
       label: string;
       ownerToken?: string;
@@ -662,12 +686,16 @@ export type WireMessage =
       grantedScopes: PermissionScope[];
       directControlUrl?: string;
       directEndpoints?: NetworkEndpoint[];
+      rtc?: boolean;
+      directExpiresAt?: number;
+      routeMeasure?: boolean;
       directToken?: string;
       trustGrant?: TrustGrantPayload;
       trusted?: boolean;
     })
   | {
       type: 'session.direct_grant';
+      binaryVideo?: boolean;
       sessionId: string;
       controllerId: string;
       controllerLabel: string;
@@ -717,3 +745,15 @@ export type WireMessage =
       message: string;
       requestId?: string;
     };
+
+// Binary signaling relay: version, one-byte ASCII session ID length, session ID, exact NXV1 packet.
+export function parseVideoRelay(data: Uint8Array) {
+  const count = data[1];
+  if (data[0] !== 1 || !count || count > 128 || data.length < count + 2 + NXV1_HEADER_BYTES) return;
+  const sessionId = String.fromCharCode(...data.subarray(2, 2 + count));
+  if (!/^[a-zA-Z0-9_-]+$/.test(sessionId)) return;
+  const packet = data.subarray(count + 2);
+  const header = readVideoHeader(packet);
+  if (!header || packet.length !== NXV1_HEADER_BYTES + header.payloadLen) return;
+  return { sessionId, packet, header };
+}

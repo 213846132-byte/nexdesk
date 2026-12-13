@@ -1156,3 +1156,54 @@ body,
     color: var(--signal-cyan);
   }
 }
+
+.session-stage-panel .terminal-bar {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.terminal-bar .input { min-width: 180px; flex: 1; }
+.file-list {
+  max-height: min(48vh, 540px);
+  overflow: auto;
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+}
+.file-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 96px;
+  align-items: center;
+  gap: 10px;
+  min-height: 42px;
+  padding: 6px 12px;
+  font-size: 12px;
+}
+.file-row + .file-row { border-top: 1px solid var(--border-subtle); }
+.file-row:hover, .file-row:focus-visible { background: var(--signal-cyan-soft); }
+.file-row span:first-child { overflow-wrap: anywhere; }
+.file-row span:last-child { grid-column: 3; text-align: right; }
+.session-stage-panel .muted { overflow-wrap: anywhere; }
+.session-stage-panel label:has(input[type=file]:disabled) { opacity: .5; cursor: not-allowed; }
+.panel details summary { cursor: pointer; color: var(--signal-cyan); margin: 10px 0; }
+.panel section[aria-label="账号安全"] { border-top: 1px solid var(--border-subtle); margin-top: 16px; }
+.panel section[aria-label="账号安全"] code { overflow-wrap: anywhere; }
+
+.latency-panel {
+  padding: 14px;
+  margin-block: 12px 16px;
+  border-radius: 10px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+}
+.latency-panel .panel-head { margin-bottom: 0; }
+.latency-panel small { color: var(--text-secondary); line-height: 1.7; }
+.latency-panel p { margin: 10px 0 0; }
+.latency-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+.latency-stat { display: grid; gap: 4px; border-left: 2px solid var(--border-strong); padding-left: 12px; }
+.latency-stat strong { font-size: 20px; color: var(--signal-cyan); }

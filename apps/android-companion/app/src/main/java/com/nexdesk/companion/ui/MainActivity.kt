@@ -1,6 +1,7 @@
 package com.nexdesk.companion.ui
 
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.BorderStroke
@@ -50,6 +51,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -65,7 +67,10 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.nexdesk.companion.data.AppUpdater
+import com.nexdesk.companion.data.DefaultNetworkObserver
 import com.nexdesk.companion.data.Device
 import com.nexdesk.companion.data.InstallOutcome
 import com.nexdesk.companion.data.NexDeskSignalingClient
@@ -93,7 +98,7 @@ class MainActivity : ComponentActivity() {
         if (intent.getBooleanExtra(EXTRA_OPEN_HOST_TAB, false)) openHostTabRequests.value++
         setContent {
             NexDeskTheme {
-                NexDeskApp(openHostTabRequests.asStateFlow())
+                NexDeskApp(openHostTabRequests.asStateFlow(), lifecycle)
             }
         }
     }
@@ -110,7 +115,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun NexDeskApp(openHostTabRequests: kotlinx.coroutines.flow.StateFlow<Int>) {
+private fun NexDeskApp(openHostTabRequests: kotlinx.coroutines.flow.StateFlow<Int>, lifecycle: Lifecycle) {
     val activityContext = LocalContext.current
     val context = activityContext.applicationContext
     val scope = rememberCoroutineScope()
@@ -146,8 +151,31 @@ private fun NexDeskApp(openHostTabRequests: kotlinx.coroutines.flow.StateFlow<In
         launch { updater.checkForUpdates(silent = true) }
     }
 
-    DisposableEffect(Unit) {
-        onDispose { client.disconnect() }
+    DisposableEffect(client, lifecycle) {
+        val networkObserver = DefaultNetworkObserver.create(context, client::networkChanged)?.also {
+            client.networkChanged(it.initiallyAvailable)
+            it.register()
+        }
+        var stoppedAt: Long? = null
+        val lifecycleObserver = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> stoppedAt = SystemClock.elapsedRealtime()
+                Lifecycle.Event.ON_START -> {
+                    val stopped = stoppedAt
+                    stoppedAt = null
+                    if (stopped != null && SystemClock.elapsedRealtime() - stopped >= 10_000L) {
+                        client.resumedAfterSleep()
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(lifecycleObserver)
+        onDispose {
+            lifecycle.removeObserver(lifecycleObserver)
+            networkObserver?.unregister()
+            client.disconnect()
+        }
     }
 
     LaunchedEffect(localToast) {
@@ -159,10 +187,9 @@ private fun NexDeskApp(openHostTabRequests: kotlinx.coroutines.flow.StateFlow<In
 
     val activeSession = session
     if (activeSession != null) {
-        RemoteDesktopScreen(
-            client = client,
-            session = activeSession,
-        )
+        key(activeSession.sessionId) {
+            RemoteDesktopScreen(client = client, session = activeSession)
+        }
     } else Scaffold(
         containerColor = NexColors.BgCanvas,
         topBar = {
@@ -915,7 +942,7 @@ private fun SettingsTab(
                     value = serverUrl,
                     onValueChange = { serverUrl = it },
                     label = { Text("信令地址") },
-                    placeholder = { Text("ws://192.168.1.10:18790/ws") },
+                    placeholder = { Text("wss://signaling.example.com/ws") },
                     colors = nexTextFieldColors(),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),

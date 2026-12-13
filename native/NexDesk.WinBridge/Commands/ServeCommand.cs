@@ -25,7 +25,8 @@ namespace NexDesk.WinBridge.Commands
         {
             "serve",
             "status-bar",
-            "assist-dialog"
+            "assist-dialog",
+            "audio-loopback"
         };
 
         public static void Run(CommandLine commandLine)
@@ -36,6 +37,7 @@ namespace NexDesk.WinBridge.Commands
             // the encodings, but a host may attach late.
             ConsoleSetup.Configure();
 
+            using var inputLease = StatefulInput.Start();
             string? line;
             while ((line = Console.In.ReadLine()) != null)
             {
@@ -76,6 +78,16 @@ namespace NexDesk.WinBridge.Commands
                 if (string.IsNullOrWhiteSpace(command))
                 {
                     WriteError(id, "缺少 command 字段", "invalid_request");
+                    return;
+                }
+
+                if (command.Trim() == "input-state")
+                {
+                    var args = root.GetProperty("args");
+                    if (args.GetArrayLength() != 4 || args[0].GetString() != "--owner" || args[2].GetString() != "--events")
+                        throw new UsageException("Invalid input-state arguments.");
+                    StatefulInput.Apply(args[1].GetString(), args[3].GetString());
+                    WriteSuccess(id, "{\"ok\":true}");
                     return;
                 }
 

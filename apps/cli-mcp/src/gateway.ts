@@ -36,6 +36,7 @@ import {
   type ActiveSession,
 } from './client.js';
 import { getMeshStatus, launchMeshUi } from './mesh.js';
+import { acceptsInput, InputChannel } from './input-channel.js';
 
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
 const DEFAULT_AUDIT_LIMIT = 200;
@@ -75,11 +76,14 @@ const buildSessionView = (session: ActiveSession) => ({
   connectedAt: session.connectedAt,
   ...(session.directControlUrl ? { directControlUrl: session.directControlUrl } : {}),
   transport: session.transport,
+  ...(session.measured ? {measured: session.measured} : {}),
   ...(session.directEndpoint ? { directEndpoint: session.directEndpoint } : {}),
   ...(session.directRttMs !== undefined ? { directRttMs: session.directRttMs } : {}),
 });
 
 export interface GatewayStatus {
+  gatewayId: string;
+  controllerId: string;
   connectedToSignaling: boolean;
   serverUrl: string;
   hasOwnerAccess: boolean;
@@ -540,7 +544,11 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
 
   let client: NexDeskClient;
 
+  const gatewayId = randomUUID();
+  let measuring = false;
   const buildStatus = (): GatewayStatus => ({
+    gatewayId,
+    controllerId: config.controllerId,
     connectedToSignaling: client.connected,
     serverUrl: config.serverUrl,
     hasOwnerAccess: client.hasOwnerAccess,
@@ -572,7 +580,8 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
         pinnedAt: trustGrant.grantedAt,
         serverUrl: instance.serverUrl,
       });
-      broadcast({ type: 'trust.granted', trustGrant });
+      const {trustToken: _private, ...publicGrant} = trustGrant;
+      broadcast({ type: 'trust.granted', trustGrant: publicGrant });
       broadcastStatus();
     });
     instance.on('sessionOpened', (session) => {
@@ -670,7 +679,7 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
   };
 
   const requestAccount = async (
-    action: 'status' | 'register' | 'login' | 'logout',
+    action: 'status' | 'register' | 'login' | 'logout' | 'security' | 'devices/revoke' | 'recovery-code' | 'reset',
     body?: Record<string, unknown>,
     token?: string,
   ): Promise<{ status: number; data: Record<string, unknown> }> => {
@@ -682,7 +691,7 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
       url.search = '';
       url.hash = '';
       const response = await fetch(url, {
-        method: action === 'status' ? 'GET' : 'POST',
+        method: action === 'status' || action === 'security' ? 'GET' : 'POST',
         headers: {
           ...(body ? { 'content-type': 'application/json' } : {}),
           ...(token ? { authorization: 'Bearer ' + token } : {}),
@@ -716,7 +725,7 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
     }
   };
 
-  const savedHosts = () => listSavedHosts().filter((entry) => !entry.serverUrl || entry.serverUrl === config.serverUrl);
+  const savedHosts = () => listSavedHosts(config.serverUrl);
 
   const connectDevice = async (
     deviceId: string,
@@ -774,7 +783,7 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
     const remoteDiagnostics = route === 'POST /api/remote/diagnostics' ||
       route === 'POST /api/remote/diagnostics/fix';
     const savedHostPath = url.pathname.startsWith('/api/saved-hosts/');
-    const privateRoute = agentProxy || meshProxy || remoteDiagnostics || savedHostPath || route === 'POST /api/config' ||
+    const privateRoute = route === 'POST /api/latency' || agentProxy || meshProxy || remoteDiagnostics || savedHostPath || route === 'POST /api/config' ||
       url.pathname.startsWith('/api/account/') || url.pathname === '/api/saved-hosts' ||
       url.pathname === '/api/connect/trusted' || url.pathname === '/api/mcp-config';
     if (privateRoute && !local) throw new HttpError(403, '接口仅向本机访问开放', 'LOCAL_ACCESS_REQUIRED');
@@ -799,7 +808,7 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
 
     if (req.method === 'DELETE' && savedHostPath) {
       const deviceId = decodeURIComponent(url.pathname.slice('/api/saved-hosts/'.length));
-      const removed = savedHosts().some((entry) => entry.deviceId === deviceId) && removeSavedHost(deviceId);
+      const removed = savedHosts().some((entry) => entry.deviceId === deviceId) && removeSavedHost(deviceId, config.serverUrl);
       sendJson(res, 200, { ok: true, removed });
       return;
     }
@@ -815,9 +824,82 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
         return;
       }
 
+      case 'POST /api/latency': {
+        const body = await readJsonBody(req, 2048);
+        if (body.gatewayId !== gatewayId) throw new HttpError(409, '网关已更换，请刷新。');
+        const id = body.sessionId === undefined ? undefined : requiredString(body.sessionId, 'sessionId');
+        if (id && !activeSessions.has(id)) throw new HttpError(409, '所选会话已结束。');
+        if (!client.connected) throw new HttpError(503, '信令连接尚未就绪。');
+        if (measuring) throw new HttpError(409, '正在测量，请稍后重试。');
+        const current = client;
+        const abort = new AbortController();
+        const cancel = () => abort.abort();
+        res.once('close', cancel);
+        measuring = true;
+        try {
+          const result = await current.measureSessionLatency(id, abort.signal);
+          if (current !== client || (id && !activeSessions.has(id))) throw new HttpError(409, '会话已更换。');
+          if (!abort.signal.aborted) sendJson(res, 200, result);
+        } catch {
+          if (!abort.signal.aborted) throw new HttpError(409, '测量中连接发生变化，请刷新后再试。');
+        } finally {
+          res.off('close', cancel);
+          measuring = false;
+        }
+        return;
+      }
+
       case 'GET /api/account/status': {
         const { status, data } = await requestAccount('status');
         sendJson(res, status, data);
+        return;
+      }
+
+      case 'GET /api/account/security':
+      case 'POST /api/account/devices/revoke':
+      case 'POST /api/account/recovery-code':
+      case 'POST /api/account/reset': {
+        const originalConfig = config;
+        const input = req.method === 'POST' ? await readJsonBody(req, 8192) : {};
+        if (originalConfig !== config) throw new HttpError(409, '账号配置已变更，请刷新');
+        const action = route === 'GET /api/account/security' ? 'security'
+          : route.endsWith('/recovery-code') ? 'recovery-code' : route.endsWith('/reset') ? 'reset' : 'devices/revoke';
+        const expectedAccount = url.searchParams.get('accountId');
+        if (action !== 'reset' && !/^nxa_[0-9a-f]{64}$/.test(config.ownerToken)) {
+          throw new HttpError(401, '请先登录账号');
+        }
+        if (expectedAccount && expectedAccount !== buildStatus().account?.userId) {
+          throw new HttpError(409, '登录账号已切换，请刷新');
+        }
+        const body = action === 'security' ? undefined
+          : action === 'recovery-code' ? { password: input.password }
+          : action === 'devices/revoke' ? { deviceId: input.deviceId }
+          : { username: input.username, newPassword: input.newPassword, recoveryCode: input.recoveryCode };
+        const { status, data } = await requestAccount(action, body, action === 'reset' ? undefined : config.ownerToken);
+        if (originalConfig !== config) throw new HttpError(409, '账号配置已变更，请刷新');
+        if (status >= 400 || data.ok !== true) {
+          sendJson(res, status >= 400 ? status : 502, { ok: false, error: optionalString(data.error) ?? '账号操作失败' });
+          return;
+        }
+        if (action === 'security') {
+          if (!Array.isArray(data.devices) || !Array.isArray(data.alerts)) throw new HttpError(502, '账号中心返回的数据无效');
+          sendJson(res, status, {
+            ok: true, recoveryEnabled: data.recoveryEnabled === true,
+            devices: data.devices.map((value) => {
+              const { id, label, createdAt, current } = asRecord(value);
+              return { id, label, createdAt, current };
+            }),
+            alerts: data.alerts.map((value) => {
+              const { kind, at, label } = asRecord(value);
+              return { kind, at, label };
+            }),
+          });
+        } else if (action === 'recovery-code') {
+          if (typeof data.recoveryCode !== 'string' || !/^nxr_[0-9a-f]{48}$/.test(data.recoveryCode)) {
+            throw new HttpError(502, '账号中心返回的数据无效');
+          }
+          sendJson(res, status, { ok: true, recoveryCode: data.recoveryCode });
+        } else sendJson(res, status, { ok: true });
         return;
       }
 
@@ -940,7 +1022,7 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
         await changeConfig(async () => {
           const nextUrl = nextServerUrl ?? config.serverUrl;
           const serverChanged = nextUrl !== config.serverUrl;
-          if (serverChanged && patch.ownerToken === undefined && config.ownerToken.startsWith('nxa_')) {
+          if (serverChanged && patch.ownerToken === undefined) {
             patch.ownerToken = null;
           }
           const nextOwnerToken = patch.ownerToken === undefined ? config.ownerToken : patch.ownerToken ?? '';
@@ -974,7 +1056,8 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
         }
         sendJson(res, 200, { hosts: hosts.map((entry) => {
           const device = devices.get(entry.deviceId);
-          return { ...entry, online: device?.online ?? false, ...(device ? { device } : {}) };
+          const {trustToken: _private, ...publicHost} = entry;
+          return { ...publicHost, online: device?.online ?? false, ...(device ? { device } : {}) };
         }) });
         return;
       }
@@ -1049,6 +1132,11 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
           integer: true,
         });
         const actor = optionalString(body.actor) ?? defaultActor;
+        if (rpcMethod.startsWith('input.') && actor === 'human:desktop-ui') {
+          const channel = inputChannels.get(sessionId);
+          if (channel?.draining) await channel.draining;
+          if (inputChannels.has(sessionId)) throw new HttpError(409, '该会话已有输入连接', 'INPUT_BUSY');
+        }
         const result = await client.rpc(
           sessionId,
           rpcMethod,
@@ -1214,12 +1302,14 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
   });
 
   const videoServer = new WebSocketServer({ noServer: true, maxPayload: 1024 });
+  const inputServer = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+  const inputChannels = new Map<string, InputChannel>();
   const videoSockets = new Map<string, WebSocket>();
 
   server.on('upgrade', (req, socket, head) => {
     try {
       const url = new URL(req.url ?? '/', 'http://' + req.headers.host);
-      const route = /^\/api\/sessions\/([^/]+)\/video$/.exec(url.pathname);
+      const route = /^\/api\/sessions\/([^/]+)\/(video|input)$/.exec(url.pathname);
       if (!route) { socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n'); return; }
       const origin = req.headers.origin ? new URL(req.headers.origin) : undefined;
       const sameOrigin = !origin || ((origin.protocol === 'http:' || origin.protocol === 'https:') && origin.host === url.host);
@@ -1232,6 +1322,17 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
         return;
       }
       const sessionId = decodeURIComponent(route[1]!);
+      if (route[2] === 'input') {
+        const session = client.getSession(sessionId);
+        if (!acceptsInput(client, session) || inputChannels.has(sessionId)) {
+          socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+          return;
+        }
+        inputServer.handleUpgrade(req, socket, head, ws => {
+          inputChannels.set(sessionId, new InputChannel(ws, client, session, () => inputChannels.delete(sessionId)));
+        });
+        return;
+      }
       const streamId = randomUUID();
       const display = url.searchParams.get('displayIndex');
       const params = {
@@ -1350,6 +1451,8 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
     }
     sseClients.clear();
     for (const ws of videoServer.clients) ws.terminate();
+    for (const ws of inputServer.clients) ws.terminate();
+    inputServer.close();
     videoServer.close();
     await client.close().catch(() => undefined);
     await new Promise<void>((resolve) => {

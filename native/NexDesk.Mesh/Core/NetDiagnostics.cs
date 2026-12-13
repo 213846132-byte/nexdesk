@@ -231,10 +231,6 @@ namespace NexDesk.Mesh.Core
                 {
                     results.Add(new CheckResult("网卡优先级", $"当前跃点 {metric}，建议设为 1", CheckLevel.Warn, "tune_network", "一键优化"));
                 }
-                bool ruleExists = await Task.Run(GameNetTuner.FirewallRuleExists, cancellationToken).ConfigureAwait(false);
-                results.Add(ruleExists
-                    ? new CheckResult("防火墙", "已放行 NexDeskMesh 入站", CheckLevel.Ok)
-                    : new CheckResult("防火墙", "未添加入站放行规则", CheckLevel.Warn, "tune_network", "一键放行"));
             }
 
             var ipv6 = GlobalIpv6Addresses();

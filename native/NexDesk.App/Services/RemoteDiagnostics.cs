@@ -8,7 +8,6 @@ using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -21,12 +20,15 @@ internal sealed record RemoteDiagnosticCheck(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? FixLabel = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? FixPayload = null);
 
+internal sealed record RemoteDiagnosticsResult(RemoteDiagnosticCheck[] Checks, RedactedDiagnosticReport Report)
+{
+    public string[] TrustPaths => Array.Empty<string>();
+}
+
 internal sealed class RemoteDiagnostics
 {
     private const string FirewallRuleName = "NexDesk Direct";
-    private const string CopyPaths = "copy_trust_paths";
-    private const string CopyPathsLabel = "复制白名单路径";
-    private const string RestartLabel = "清理残留并重启服务";
+    private const string RestartLabel = "重启本机服务";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly HttpClient Loopback = new(new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false })
     {
@@ -47,33 +49,30 @@ internal sealed class RemoteDiagnostics
 
     public RemoteDiagnostics(LocalServicesManager services) => _services = services;
 
-    public async Task<object> RunAsync(CancellationToken cancellationToken)
+    public async Task<RemoteDiagnosticsResult> RunAsync(CancellationToken cancellationToken)
     {
         var runtime = _services.Snapshot();
-        var trustPaths = new[] { runtime.Paths.App, runtime.Paths.Node, runtime.Paths.Bridge };
         var agentTask = ReadStatusAsync(new Uri(runtime.AgentUrl, "status"), cancellationToken);
         var gatewayTask = ReadStatusAsync(new Uri(runtime.GatewayUrl, "api/status"), cancellationToken);
         var portsTask = ReadListenersAsync(runtime, cancellationToken);
         var firewallTask = FirewallProtocolsAsync(cancellationToken);
-        var defenderTask = ReadDefenderAsync(cancellationToken);
 
         var gateway = await gatewayTask.ConfigureAwait(false);
-        var signalingTask = CheckSignalingAsync(ReadString(gateway, "serverUrl"), cancellationToken);
         var agent = await agentTask.ConfigureAwait(false);
+        var signalingTask = CheckSignalingAsync(ReadString(gateway, "serverUrl") ??
+            ReadString(agent, "serverUrl") ?? runtime.ServerUrl, cancellationToken);
 
-        return new
+        var checks = new[]
         {
-            checks = new[]
-            {
-                CheckFiles(runtime.Paths),
-                CheckSecurity(runtime, agent, await defenderTask.ConfigureAwait(false), trustPaths),
-                CheckPorts(runtime, await portsTask.ConfigureAwait(false)),
-                CheckAgent(agent, gateway),
-                await signalingTask.ConfigureAwait(false),
-                CheckFirewall(await firewallTask.ConfigureAwait(false)),
-            },
-            trustPaths,
+            CheckFiles(runtime.Paths),
+            CheckSecurity(),
+            CheckPorts(runtime, await portsTask.ConfigureAwait(false)),
+            CheckGateway(gateway, runtime),
+            AddRecovery(CheckAgent(agent, gateway), runtime, LocalServicesManager.AgentService),
+            await signalingTask.ConfigureAwait(false),
+            CheckFirewall(await firewallTask.ConfigureAwait(false)),
         };
+        return new(checks, RedactedDiagnosticReport.Create(checks, runtime.Recovery));
     }
 
     private static RemoteDiagnosticCheck CheckFiles(LocalServicesManager.RuntimeLayout paths)
@@ -82,13 +81,11 @@ internal sealed class RemoteDiagnostics
         return missing.Length == 0
             ? new("runtime_files", "远控运行文件", "ok", "Node.js、WinBridge、Agent 与 Gateway 文件齐全。")
             : new("runtime_files", "远控运行文件", "fail",
-                "缺少 " + string.Join("、", missing.Select(path => Path.GetRelativePath(paths.Root, path))),
-                "核心文件缺失，可能被安全软件拦截或隔离，请将程序目录加入白名单后恢复/重解压",
-                CopyPaths, CopyPathsLabel);
+                "缺少 " + string.Join("、", missing.Select(Path.GetFileName)),
+                "请核对安全软件的拦截或隔离记录，并从可信安装包恢复缺失文件。");
     }
 
-    private static RemoteDiagnosticCheck CheckSecurity(LocalServicesManager.RuntimeSnapshot runtime, JsonElement agent,
-        DefenderExclusions? defender, string[] trustPaths)
+    private static RemoteDiagnosticCheck CheckSecurity()
     {
         var active = Process.GetProcesses().Select(process =>
         {
@@ -100,30 +97,34 @@ internal sealed class RemoteDiagnostics
         }).Where(name => SecurityProcesses.Contains(name, StringComparer.OrdinalIgnoreCase))
             .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
-        string products = active.Length == 0 ? "未发现已知第三方安全进程" : string.Join("、", active);
-        string exclusions = defender == null
-            ? "Defender 排除项无法读取。"
-            : $"Defender 已排除 {trustPaths.Count(path => IsExcluded(path, defender))}/{trustPaths.Length} 个建议路径。";
-        string detail = products + "；" + exclusions;
-        bool unhealthy = !ReadBool(agent, "online") || runtime.Services.Any(child => child.StartFailed || child.ExitCode is not null and not 0);
-        if (active.Length > 0 && unhealthy)
-            return new("av_guard", "安全软件", "warn", detail,
-                "检测到安全软件正在运行；若服务启动后被拦截失效，请将下方 3 个程序路径加入白名单",
-                CopyPaths, CopyPathsLabel);
-        if (active.Length == 0 && unhealthy && defender != null && trustPaths.Any(path => !IsExcluded(path, defender)))
-            return new("av_guard", "安全软件", "info", detail,
-                FixId: "open_defender_exclusions", FixLabel: "打开 Defender 设置");
-        return new("av_guard", "安全软件", active.Length > 0 || defender == null ? "info" : "ok", detail);
+        string detail = active.Length == 0 ? "未发现已识别的第三方安全软件进程。"
+            : "发现安全软件进程 " + string.Join("、", active) + "。";
+        return new("av_guard", "安全软件线索", "info", detail,
+            "请结合安全软件的保护历史、隔离记录和故障时间判断。");
     }
 
-    private static bool IsExcluded(string path, DefenderExclusions exclusions)
+    private static RemoteDiagnosticCheck CheckGateway(JsonElement gateway, LocalServicesManager.RuntimeSnapshot runtime)
     {
-        var expanded = exclusions.Paths.Select(Environment.ExpandEnvironmentVariables);
-        return exclusions.Processes.Any(item =>
-                string.Equals(Environment.ExpandEnvironmentVariables(item), path, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(item, Path.GetFileName(path), StringComparison.OrdinalIgnoreCase)) ||
-            expanded.Any(item => string.Equals(item, path, StringComparison.OrdinalIgnoreCase) ||
-                path.StartsWith(Path.TrimEndingDirectorySeparator(item) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+        const string label = "本机 Gateway";
+        var check = !HasBoolean(gateway, "connectedToSignaling")
+            ? new RemoteDiagnosticCheck("gateway_local", label, "fail", "Gateway 管理接口无响应。",
+                FixId: "restart_services", FixLabel: RestartLabel)
+            : ReadBool(gateway, "connectedToSignaling")
+                ? new RemoteDiagnosticCheck("gateway_local", label, "ok", "Gateway 已连接信令中心。")
+                : new RemoteDiagnosticCheck("gateway_local", label, "warn", "Gateway 正在运行，等待信令连接。");
+        return AddRecovery(check, runtime, LocalServicesManager.GatewayService);
+    }
+
+    private static RemoteDiagnosticCheck AddRecovery(RemoteDiagnosticCheck check, LocalServicesManager.RuntimeSnapshot runtime,
+        string name)
+    {
+        if (!runtime.Recovery.TryGetValue(name, out var state) || state.Attempts == 0 && !state.RetryAt.HasValue)
+            return check;
+        if (state.HealthySince.HasValue) return check with { Detail = check.Detail + " 本机接口复检通过。" };
+        string detail = state.Attempts >= RecoveryStatus.MaxAttempts && state.UnhealthyProbes >= 2
+            ? "自动恢复次数已用完，可手动重试。"
+            : $"已自动尝试 {state.Attempts}/{RecoveryStatus.MaxAttempts} 次，继续检查本机接口。";
+        return check with { Detail = check.Detail + " " + detail };
     }
 
     private static RemoteDiagnosticCheck CheckPorts(LocalServicesManager.RuntimeSnapshot runtime, PortListener[]? listeners)
@@ -132,11 +133,9 @@ internal sealed class RemoteDiagnostics
         var details = failed.Select(service =>
             (service.StartFailed ? $"{service.Name}启动失败" : $"{service.Name}已退出（代码 {service.ExitCode}）") +
             (service.Stderr.LastOrDefault() is { } stderr ? $" · {stderr}" : "")).ToList();
-        var stale = listeners?.Where(item => IsStale(item, runtime)).ToArray() ?? Array.Empty<PortListener>();
-        details.AddRange(stale.Select(item => $"{item.Port} 由旧 NexDesk Node 进程占用（PID {item.Pid}）").Distinct());
         if (details.Count > 0)
             return new("ports_and_stale", "端口与服务进程", "fail", string.Join("；", details),
-                FixId: "clean_restart_services", FixLabel: RestartLabel);
+                FixId: "restart_services", FixLabel: RestartLabel);
 
         if (listeners == null) return new("ports_and_stale", "端口与服务进程", "info", "无法读取端口监听进程。");
         var occupied = listeners.Where(item => !IsManaged(item, runtime))
@@ -146,7 +145,7 @@ internal sealed class RemoteDiagnostics
         return new("ports_and_stale", "端口与服务进程", "ok", "18790、18792、18794 无外部占用。");
     }
 
-    private static RemoteDiagnosticCheck CheckAgent(JsonElement agent, JsonElement gateway)
+    internal static RemoteDiagnosticCheck CheckAgent(JsonElement agent, JsonElement gateway)
     {
         const string label = "本机 Agent";
         string? agentUrl = ReadString(agent, "serverUrl");
@@ -154,7 +153,7 @@ internal sealed class RemoteDiagnostics
         if (agentUrl == null || !agent.TryGetProperty("online", out var onlineField) ||
             onlineField.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return new("agent_online", label, "fail", "Agent 管理接口无响应。",
-                FixId: "clean_restart_services", FixLabel: RestartLabel);
+                FixId: "restart_services", FixLabel: RestartLabel);
 
         string? error = ReadString(agent, "lastError");
         int? closeCode = agent.TryGetProperty("lastCloseCode", out var code) && code.ValueKind == JsonValueKind.Number &&
@@ -167,7 +166,7 @@ internal sealed class RemoteDiagnostics
                 (history.Length > 0 ? $" · {history}" : ""),
                 FixId: "reset_device_identity", FixLabel: "重置设备 ID");
 
-        if (gatewayUrl != null && !SameServer(agentUrl, gatewayUrl))
+        if (gatewayUrl != null && !DesktopSignalingConfig.SameServer(agentUrl, gatewayUrl))
             return new("agent_online", label, "warn", $"Agent {agentUrl ?? "地址未知"} → Gateway {gatewayUrl}" +
                 (!online && history.Length > 0 ? $" · {history}" : ""),
                 FixId: "sync_agent_server", FixLabel: "立即同步重连");
@@ -177,16 +176,24 @@ internal sealed class RemoteDiagnostics
                 FixId: "restart_services", FixLabel: "重启本机服务");
         if (gatewayUrl == null)
             return new("agent_online", label, "warn", $"Agent 已上线 · {agentUrl} · Gateway 状态不可用。");
-        return new("agent_online", label, "ok", $"已上线 · {agentUrl}");
-    }
-
-    private static bool SameServer(string? agentUrl, string gatewayUrl)
-    {
-        static string PathAndQuery(Uri uri) => (uri.AbsolutePath == "/" ? "/ws" : uri.AbsolutePath) + uri.Query;
-        return Uri.TryCreate(agentUrl, UriKind.Absolute, out var agent) &&
-            Uri.TryCreate(gatewayUrl, UriKind.Absolute, out var gateway) &&
-            agent.Scheme == gateway.Scheme && agent.Host == gateway.Host && agent.Port == gateway.Port &&
-            PathAndQuery(agent) == PathAndQuery(gateway);
+        switch (ReadString(agent, "assistState"))
+        {
+            case "disabled":
+                return new("agent_online", label, "ok", "本机已上线，未开启临时协助。");
+            case "busy":
+                return new("agent_online", label, "ok", "本机已有控制会话，暂不提供新的协助码。");
+            case "locked":
+                return new("agent_online", label, "warn", "验证码连续输错，原识别码已锁定。",
+                    "请核实请求人后再到本机设备卡手动刷新。");
+            case "waiting":
+                return new("agent_online", label, "warn", "本机已注册，但尚未收到有效的识别码。",
+                    "请等待自动续期，或点击本机设备卡上的刷新。");
+        }
+        if (string.IsNullOrWhiteSpace(ReadString(agent, "assistCode")) || string.IsNullOrWhiteSpace(ReadString(agent, "pin")) ||
+            (agent.TryGetProperty("expiresAt", out var expiry) && expiry.ValueKind == JsonValueKind.Number &&
+             expiry.TryGetInt64(out var expiresAt) && expiresAt <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
+            return new("agent_online", label, "warn", "本机已注册，协助码缺失或过期。", "请在本机设备卡刷新识别码。");
+        return new("agent_online", label, "ok", "本机已注册，识别码有效。");
     }
 
     private static async Task<RemoteDiagnosticCheck> CheckSignalingAsync(string? serverUrl, CancellationToken cancellationToken)
@@ -197,7 +204,9 @@ internal sealed class RemoteDiagnostics
             return new("signaling_health", label, "fail", "Gateway 未提供有效的信令地址。", guide,
                 "restart_services", "重启本机服务");
 
-        var healthUrl = new UriBuilder(uri.Scheme == "wss" ? "https" : "http", uri.Host, uri.Port, "/health").Uri;
+        string prefix = uri.AbsolutePath.TrimEnd('/');
+        if (prefix.EndsWith("/ws", StringComparison.Ordinal)) prefix = prefix[..^3];
+        var healthUrl = new UriBuilder(uri.Scheme == "wss" ? "https" : "http", uri.Host, uri.Port, prefix + "/health").Uri;
         string failure;
         try
         {
@@ -206,7 +215,7 @@ internal sealed class RemoteDiagnostics
                 return new("signaling_health", label, "ok", $"{healthUrl} · HTTP {(int)response.StatusCode}");
             failure = response.IsSuccessStatusCode ? "响应格式异常" : $"HTTP {(int)response.StatusCode}";
         }
-        catch (HttpRequestException error) { failure = error.Message; }
+        catch (HttpRequestException) { failure = "网络请求失败"; }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { failure = "请求超时（4 秒）"; }
         return new("signaling_health", label, "fail", $"{healthUrl} · {failure}", guide,
             uri.IsLoopback ? "restart_services" : "open_win_proxy_settings",
@@ -223,54 +232,83 @@ internal sealed class RemoteDiagnostics
             FixId: "allow_firewall_18791", FixLabel: "一键放行 18791 端口");
     }
 
-    public async Task<object> FixAsync(string fixId, string payload, CancellationToken cancellationToken)
+    public async Task<RemoteFixResult> FixAsync(string fixId, string payload, CancellationToken cancellationToken)
     {
         await _fixGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            string message = fixId switch
+            string[] targets = fixId switch
             {
-                "clean_restart_services" => await RestartAsync(cleanStale: true, resetIdentity: false, cancellationToken).ConfigureAwait(false),
-                "restart_services" => await RestartAsync(cleanStale: false, resetIdentity: false, cancellationToken).ConfigureAwait(false),
-                "reset_device_identity" => await RestartAsync(cleanStale: false, resetIdentity: true, cancellationToken).ConfigureAwait(false),
-                "sync_agent_server" => await SyncAgentAsync(cancellationToken).ConfigureAwait(false),
-                "allow_firewall_18791" => await AllowFirewallAsync(cancellationToken).ConfigureAwait(false),
-                "open_defender_exclusions" => OpenSettings("windowsdefender://threatsettings/", "已打开 Windows 安全中心。"),
-                "open_win_proxy_settings" => OpenSettings("ms-settings:network-proxy", "已打开 Windows 代理设置。"),
-                _ => throw new ArgumentException($"未知修复操作：{fixId}"),
+                "restart_services" or "clean_restart_services" => new[] { "gateway_local", "agent_online" },
+                "reset_device_identity" or "sync_agent_server" => new[] { "agent_online" },
+                "allow_firewall_18791" => new[] { "firewall_direct" },
+                "open_win_proxy_settings" => Array.Empty<string>(),
+                _ => throw new ArgumentException("未知修复操作。"),
             };
-            return new { ok = true, message };
+            bool completed = true;
+            string message;
+            try
+            {
+                message = fixId switch
+                {
+                    "reset_device_identity" => await RestartAsync(resetIdentity: true, cancellationToken).ConfigureAwait(false),
+                    "sync_agent_server" => await SyncAgentAsync(cancellationToken).ConfigureAwait(false),
+                    "allow_firewall_18791" => await AllowFirewallAsync(cancellationToken).ConfigureAwait(false),
+                    "open_win_proxy_settings" => OpenSettings("ms-settings:network-proxy", "已打开 Windows 代理设置。"),
+                    _ => await RestartAsync(resetIdentity: false, cancellationToken).ConfigureAwait(false),
+                };
+            }
+            catch (Exception error) when (error is InvalidOperationException or IOException or TimeoutException or
+                HttpRequestException or Win32Exception or UnauthorizedAccessException)
+            {
+                completed = false;
+                message = "修复操作未完成。" + error.Message;
+            }
+            if (completed && targets.Contains("agent_online"))
+                await WaitForRegistrationAsync(targets.Contains("gateway_local"), cancellationToken).ConfigureAwait(false);
+            var result = await RunAsync(cancellationToken).ConfigureAwait(false);
+            var pending = result.Checks.Where(check => targets.Contains(check.Id) && check.Status != "ok").ToArray();
+            return new RemoteFixResult(completed && pending.Length == 0, pending.Length == 0 ? message :
+                message + " 复检仍有异常：" + string.Join("、", pending.Select(check => check.Label)) + "。", result.Checks, result.Report);
         }
         finally { _fixGate.Release(); }
     }
 
-    private async Task<string> RestartAsync(bool cleanStale, bool resetIdentity, CancellationToken cancellationToken)
+    private async Task WaitForRegistrationAsync(bool checkGateway, CancellationToken cancellationToken)
+    {
+        var runtime = _services.Snapshot();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            while (true)
+            {
+                var agent = ReadStatusAsync(new Uri(runtime.AgentUrl, "status"), deadline.Token);
+                var gateway = checkGateway ? ReadStatusAsync(new Uri(runtime.GatewayUrl, "api/status"), deadline.Token) :
+                    Task.FromResult(default(JsonElement));
+                var status = await Task.WhenAll(agent, gateway).ConfigureAwait(false);
+                if (ReadBool(status[0], "online") && (!checkGateway || ReadBool(status[1], "connectedToSignaling"))) return;
+                await Task.Delay(400, deadline.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { }
+    }
+
+    private async Task<string> RestartAsync(bool resetIdentity, CancellationToken cancellationToken)
     {
         var runtime = _services.Snapshot();
         var gateway = await ReadStatusAsync(new Uri(runtime.GatewayUrl, "api/status"), cancellationToken).ConfigureAwait(false);
-        var config = LocalServicesManager.ReadConfig(ReadString(gateway, "serverUrl"));
-        int stopped = 0;
-        bool inspected = !cleanStale;
-        if (cleanStale)
-        {
-            var listeners = await ReadListenersAsync(runtime, cancellationToken).ConfigureAwait(false);
-            inspected = listeners != null;
-            foreach (var listener in (listeners ?? Array.Empty<PortListener>()).Where(item => IsStale(item, runtime)).DistinctBy(item => item.Pid))
-            {
-                if (await StopStaleAsync(listener, cancellationToken).ConfigureAwait(false)) stopped++;
-            }
-        }
+        var config = _services.CurrentConfig(ReadString(gateway, "serverUrl"));
         await _services.RestartServicesAsync(config, resetIdentity, cancellationToken).ConfigureAwait(false);
-        return resetIdentity ? "已重置设备 ID，并重启 Agent。" :
-            !inspected ? "已重启本机远控服务。端口归属无法确认，残留进程未清理。" :
-            stopped > 0 ? $"已清理 {stopped} 个 NexDesk 残留进程，并重启本机远控服务。" : "已重启本机远控服务。";
+        return resetIdentity ? "已重置设备 ID，并重启 Agent。" : "已执行本机服务恢复。";
     }
 
     private async Task<string> SyncAgentAsync(CancellationToken cancellationToken)
     {
         var runtime = _services.Snapshot();
         var gateway = await ReadStatusAsync(new Uri(runtime.GatewayUrl, "api/status"), cancellationToken).ConfigureAwait(false);
-        var config = LocalServicesManager.ReadConfig(ReadString(gateway, "serverUrl"));
+        var server = ReadString(gateway, "serverUrl") ?? throw new InvalidOperationException("Gateway 状态不可用，请先恢复本机服务。");
+        var config = _services.CurrentConfig(server);
         using var reply = await Loopback.PostAsJsonAsync(new Uri(runtime.AgentUrl, "reconfigure"), new
         {
             config.ServerUrl, config.OwnerToken, mode = config.OwnerToken == null ? "assist" : "owned",
@@ -281,43 +319,6 @@ internal sealed class RemoteDiagnostics
 
     private static bool IsManaged(PortListener listener, LocalServicesManager.RuntimeSnapshot runtime) =>
         runtime.Services.Any(child => child.Pid == listener.Pid && child.ExitCode == null);
-
-    private static bool IsStale(PortListener listener, LocalServicesManager.RuntimeSnapshot runtime)
-    {
-        if (IsManaged(listener, runtime) || !string.Equals(listener.Name, "node.exe", StringComparison.OrdinalIgnoreCase) ||
-            listener.Address is not ("127.0.0.1" or "0.0.0.0" or "::1" or "::") ||
-            listener.Port is not (LocalServicesManager.SignalingPort or LocalServicesManager.DefaultAgentPort))
-            return false;
-
-        // Only the known absolute entry script in this runtime is eligible for termination.
-        var command = Regex.Match(listener.CommandLine ?? "", @"^\s*(?:""[^""]+""|\S+)\s+(?:""(?<entry>[^""]+)""|(?<entry>\S+))(?=\s|$)");
-        if (!command.Success) return false;
-        string entry = command.Groups["entry"].Value;
-        if (!Path.IsPathFullyQualified(entry)) return false;
-        var expected = listener.Port == LocalServicesManager.SignalingPort ? runtime.Paths.Signaling : runtime.Paths.Agent;
-        try { return string.Equals(Path.GetFullPath(entry), expected, StringComparison.OrdinalIgnoreCase); }
-        catch (ArgumentException) { return false; }
-    }
-
-    private static async Task<bool> StopStaleAsync(PortListener listener, CancellationToken cancellationToken)
-    {
-        if (!long.TryParse(listener.StartTime, out long startTime)) return false;
-        try
-        {
-            using var process = Process.GetProcessById(listener.Pid);
-            // Keep a handle to this process across the creation-time check and termination.
-            _ = process.Handle;
-            if (!string.Equals(process.ProcessName, "node", StringComparison.OrdinalIgnoreCase) ||
-                Math.Abs(process.StartTime.ToUniversalTime().ToFileTimeUtc() - startTime) >= TimeSpan.TicksPerMillisecond)
-                return false;
-            cancellationToken.ThrowIfCancellationRequested();
-            process.Kill();
-            await process.WaitForExitAsync(cancellationToken).WaitAsync(TimeSpan.FromSeconds(3), cancellationToken).ConfigureAwait(false);
-            return true;
-        }
-        catch (ArgumentException) { return false; }
-        catch (InvalidOperationException) { return false; }
-    }
 
     private static async Task<PortListener[]?> ReadListenersAsync(LocalServicesManager.RuntimeSnapshot runtime, CancellationToken cancellationToken)
     {
@@ -331,21 +332,12 @@ internal sealed class RemoteDiagnostics
             $rows = foreach ($connection in $listeners) {
                 $proc = Get-CimInstance Win32_Process -Filter ('ProcessId = ' + $connection.OwningProcess)
                 [PSCustomObject]@{
-                    port = $connection.LocalPort; pid = $connection.OwningProcess; address = $connection.LocalAddress
-                    name = $proc.Name; commandLine = $proc.CommandLine
-                    startTime = if ($proc.CreationDate) { $proc.CreationDate.ToUniversalTime().ToFileTimeUtc().ToString() }
+                    port = $connection.LocalPort; pid = $connection.OwningProcess; name = $proc.Name
                 }
             }
             ConvertTo-Json -InputObject @($rows | Where-Object { $_ }) -Compress";
         return await ReadWindowsJsonAsync<PortListener[]>(script, cancellationToken).ConfigureAwait(false);
     }
-
-    private static Task<DefenderExclusions?> ReadDefenderAsync(CancellationToken cancellationToken) =>
-        ReadWindowsJsonAsync<DefenderExclusions>(@"
-            $preferences = Get-MpPreference
-            @{ paths = @($preferences.ExclusionPath | Where-Object { $_ })
-               processes = @($preferences.ExclusionProcess | Where-Object { $_ }) } | ConvertTo-Json -Compress",
-            cancellationToken);
 
     private static Task<string[]?> FirewallProtocolsAsync(CancellationToken cancellationToken) =>
         ReadWindowsJsonAsync<string[]>(@"
@@ -397,6 +389,10 @@ internal sealed class RemoteDiagnostics
     private static bool ReadBool(JsonElement json, string name) =>
         json.ValueKind == JsonValueKind.Object && json.TryGetProperty(name, out var field) && field.ValueKind == JsonValueKind.True;
 
+    private static bool HasBoolean(JsonElement json, string name) =>
+        json.ValueKind == JsonValueKind.Object && json.TryGetProperty(name, out var field) &&
+        field.ValueKind is JsonValueKind.True or JsonValueKind.False;
+
     private static async Task<T?> ReadWindowsJsonAsync<T>(string script, CancellationToken cancellationToken)
     {
         const string header = "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8;\n";
@@ -438,6 +434,7 @@ internal sealed class RemoteDiagnostics
         }
     }
 
-    private sealed record PortListener(int Port, int Pid, string Address, string? Name, string? CommandLine, string? StartTime);
-    private sealed record DefenderExclusions(string[] Paths, string[] Processes);
+    private sealed record PortListener(int Port, int Pid, string? Name);
 }
+
+internal sealed record RemoteFixResult(bool Ok, string Message, RemoteDiagnosticCheck[] Checks, RedactedDiagnosticReport Report);

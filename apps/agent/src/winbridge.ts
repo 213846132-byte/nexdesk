@@ -11,6 +11,7 @@ import {
   type VideoStartParams,
   type VideoStartResult,
   type DisplayInfo,
+  type DesktopInputEvent,
   type InputClickParams,
   type InputHotkeyParams,
   type InputMoveParams,
@@ -22,6 +23,7 @@ import {
   type UiNode,
   type WindowInfo,
 } from '@nexdesk/protocol';
+import { spawnSystemAudio, type SystemAudioProcess, type SystemAudioSink } from './system-audio.js';
 
 export interface AssistDialogRequest {
   controllerLabel: string;
@@ -50,6 +52,7 @@ export interface DesktopBridge {
   screenshot(params: ScreenCaptureParams): Promise<ScreenCaptureResult>;
   windows(): Promise<WindowInfo[]>;
   uiaTree(params: { windowHandle?: string; maxDepth?: number }): Promise<UiNode | null>;
+  statefulInput?(sessionId: string, events: DesktopInputEvent[]): Promise<void>;
   click(params: InputClickParams): Promise<void>;
   move(params: InputMoveParams): Promise<void>;
   scroll(params: InputScrollParams): Promise<void>;
@@ -64,6 +67,8 @@ export interface DesktopBridge {
     onRevoke: () => void,
   ): StatusBarHandle;
   startVideo?(params: VideoStartParams, onFrame: (packet: Buffer) => void): VideoProcess;
+  supportsSystemAudio?(): Promise<boolean>;
+  startSystemAudio?(controller: string, sink: SystemAudioSink): SystemAudioProcess;
   /** Optional teardown for bridges that keep a warm worker process alive. */
   dispose?(): void;
 }
@@ -346,6 +351,17 @@ export interface ProcessDesktopBridgeOptions {
 export class ProcessDesktopBridge implements DesktopBridge {
   startVideo(params: VideoStartParams, onFrame: (packet: Buffer) => void): VideoProcess {
     return spawnVideo(this.executable(), params, onFrame);
+  }
+
+  async supportsSystemAudio(): Promise<boolean> {
+    if (process.platform !== 'win32') return false;
+    const result = await this.invoke<{ available: boolean }>('audio-loopback', ['--probe=true'], 1_500);
+    return result.available === true;
+  }
+
+  startSystemAudio(controller: string, sink: SystemAudioSink): SystemAudioProcess {
+    if (process.platform !== 'win32') throw new WinBridgeUnavailableError('系统声音共享仅支持 Windows 被控端。');
+    return spawnSystemAudio(this.executable(), controller, sink);
   }
 
   private readonly options: ProcessDesktopBridgeOptions;

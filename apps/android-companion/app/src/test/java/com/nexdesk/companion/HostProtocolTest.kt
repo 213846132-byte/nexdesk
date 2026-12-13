@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import com.nexdesk.companion.host.HostAssistInvite
 import com.nexdesk.companion.host.HostDevice
 import com.nexdesk.companion.host.HostProtocol
+import com.nexdesk.companion.host.HostRpcError
 import com.nexdesk.companion.host.NexDeskAccessibilityService
 import com.nexdesk.companion.host.TrustedController
 import com.nexdesk.companion.host.scaleDisplayCoordinate
@@ -18,12 +19,24 @@ class HostProtocolTest {
     private val device = HostDevice("android-host:example", "Pixel", "Pixel 9", "arm64-v8a", "15")
 
     @Test
+    fun pingRequiresViewPermissionAndRepliesWithOnlyOk() {
+        assertEquals("view_screen", HostProtocol.authorize("net.ping", "human:desktop", listOf("view_screen")))
+        val result = HostProtocol.ping()
+        assertEquals(setOf("ok"), result.keySet())
+        assertEquals(true, result.get("ok"))
+        val error = org.junit.Assert.assertThrows(HostRpcError::class.java) {
+            HostProtocol.authorize("net.ping", "human:desktop", listOf("input_control"))
+        }
+        assertEquals("forbidden", error.code)
+    }
+
+    @Test
     fun registersAsAnAndroidAssistAgentWhenOwnedModeIsDisabled() {
         val identity = "a".repeat(64)
         val frame = HostProtocol.registration(device, "owner", identity, listOf("trust_1"), "123456", ownedMode = false)
         assertEquals(
             setOf("type", "deviceId", "name", "hostname", "platform", "arch", "osVersion",
-                "mode", "ownerToken", "endpoints", "stream", "allowAssistCode", "assistPin", "trustIdentity", "trustedIds"),
+                "mode", "endpoints", "stream", "allowAssistCode", "assistPin", "trustIdentity", "trustedIds"),
             frame.keySet(),
         )
         assertEquals("agent.register", frame.getString("type"))
@@ -34,7 +47,7 @@ class HostProtocolTest {
         assertEquals(device.osVersion, frame.getString("osVersion"))
         assertEquals("android", frame.getString("platform"))
         assertEquals("assist", frame.getString("mode"))
-        assertEquals("owner", frame.getString("ownerToken"))
+        assertFalse(frame.has("ownerToken"))
         assertTrue(frame.getBoolean("allowAssistCode"))
         assertEquals("123456", frame.getString("assistPin"))
         assertEquals(identity, frame.getString("trustIdentity"))

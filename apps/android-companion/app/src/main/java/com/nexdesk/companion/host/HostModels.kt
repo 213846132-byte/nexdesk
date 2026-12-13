@@ -60,12 +60,30 @@ internal data class HostDevice(
 
 internal data class HostAssistInvite(val code: String, val pin: String, val expiresAt: Long)
 
+internal class HostRpcError(val code: String, message: String) : Exception(message)
+
 internal object HostProtocol {
     private val random = SecureRandom()
     private val pinPattern = Regex("[0-9]{6}")
     private val codePattern = Regex("[0-9]{3}-[0-9]{3}-[0-9]{3}")
     private val tokenPattern = Regex("[a-f0-9]{64}")
     private val supportedScopes = setOf("view_screen", "input_control", "ai_automation")
+
+    fun authorize(method: String, actor: String, scopes: List<String>): String {
+        val required = when (method) {
+            "net.ping", "sys.info", "screen.displays", "screen.capture", "ui.windows", "ui.tree", "ui.summary", "ui.wait" -> "view_screen"
+            "input.click", "input.scroll", "input.type", "input.hotkey", "input.tap_target", "input.type_target",
+            "app.launch", "act.and_observe", "clipboard.get", "clipboard.set" -> "input_control"
+            else -> throw HostRpcError("method_not_allowed", "Android 被控端不支持该方法")
+        }
+        val aiInput = required == "input_control" && actor.startsWith("ai:", ignoreCase = true)
+        if (required !in scopes || (aiInput && "ai_automation" !in scopes)) {
+            throw HostRpcError("forbidden", "当前会话没有请求的权限")
+        }
+        return required
+    }
+
+    fun ping() = JSONObject().put("ok", true)
 
     fun frame(type: String) = JSONObject().put("type", type)
 
@@ -107,7 +125,7 @@ internal object HostProtocol {
             .put("assistPin", pin)
             .put("trustIdentity", trustIdentity)
             .put("trustedIds", JSONArray(trustedIds))
-            .apply { ownerToken?.let { put("ownerToken", it) } }
+            .apply { if (useOwnedMode) put("ownerToken", ownerToken) }
     }
 
     fun newPin(): String = (100_000 + random.nextInt(899_999)).toString()

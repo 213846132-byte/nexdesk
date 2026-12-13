@@ -94,10 +94,10 @@ class TestClient {
 
   constructor(ws: WebSocket) {
     this.ws = ws;
-    ws.on('message', (data) => {
+    ws.on('message', (data, binary) => {
       let message: any;
       try {
-        message = JSON.parse(data.toString());
+        message = binary ? {binary: data} : JSON.parse(data.toString());
       } catch {
         message = { raw: data.toString() };
       }
@@ -1177,6 +1177,109 @@ test('account registration is atomic, login issues a new token, and revoked toke
   assert.deepEqual((await getJson(restartedMe, login.body.token)).body, { ok: true, account: login.body.account });
 });
 
+test('account recovery and device management migrate legacy logins and invalidate only the selected credentials', async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nexdesk-recovery-'));
+  const previous = process.env.NEXDESK_ALLOW_REGISTER;
+  process.env.NEXDESK_ALLOW_REGISTER = '1';
+  t.after(async () => {
+    if (previous === undefined) delete process.env.NEXDESK_ALLOW_REGISTER;
+    else process.env.NEXDESK_ALLOW_REGISTER = previous;
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+  const first = await startHarness(t, { dataDir });
+  const name = randomUUID();
+  const password = randomUUID();
+  const old = await postJson(first.httpUrl + '/api/accounts/register', { username: name, password, label: '旧设备' });
+  assert.equal(old.status, 201);
+  await first.signaling.stop();
+  const accountFile = path.join(dataDir, 'accounts.json');
+  const legacy = JSON.parse(await fs.readFile(accountFile, 'utf8'));
+  delete legacy[0].tokens[0].id;
+  delete legacy[0].tokens[0].createdAt;
+  await fs.writeFile(accountFile, JSON.stringify(legacy));
+  const server = await startHarness(t, { dataDir });
+  const base = server.httpUrl + '/api/accounts/';
+  const security = (token: string) => getJson(base + 'security', token);
+  const token = old.body.token;
+  const initial = await security(token);
+  assert.equal(initial.status, 200);
+  assert.equal(initial.body.recoveryEnabled, false);
+  assert.equal(initial.body.devices[0].current, true);
+  assert.equal(initial.body.devices[0].createdAt, null);
+  const other = await postJson(base + 'register', { username: randomUUID(), password });
+  const second = await postJson(base + 'login', { username: name, password, label: '测试登录' });
+  const view = (await security(token)).body;
+  assert.equal(view.devices.length, 2);
+  assert.equal(view.alerts[0].kind, 'login');
+  assert.equal(view.alerts[0].label, '测试登录');
+  assert.deepEqual((await security(other.body.token)).body.alerts, []);
+  assert.deepEqual(Object.keys(view.devices[0]).sort(), ['createdAt', 'current', 'id', 'label']);
+  assert.equal((await security(OWNER_TOKEN)).status, 401);
+  const deviceId = view.devices.find((device: { current: boolean }) => !device.current).id;
+  assert.equal((await postJson(base + 'devices/revoke', { deviceId }, other.body.token)).status, 404);
+  const controller = await TestClient.connect(server.wsUrl);
+  await authController(controller, 'revoke-test', 'Controller', second.body.token);
+  await controller.nextOfType('controller.auth.ok');
+  assert.equal((await postJson(base + 'devices/revoke', { deviceId }, token)).status, 200);
+  await controller.waitForClose();
+  assert.equal((await security(second.body.token)).status, 401);
+  const generate = (pw: string) => postJson(base + 'recovery-code', { password: pw }, token);
+  assert.equal((await generate(randomUUID())).status, 401);
+  const firstCode = (await generate(password)).body.recoveryCode;
+  const generated = await generate(password);
+  const code = generated.body.recoveryCode;
+  assert.match(code, /^nxr_[0-9a-f]{48}$/);
+  assert.equal(generated.headers.get('cache-control'), 'no-store');
+  const disk = await fs.readFile(accountFile, 'utf8');
+  for (const secret of [password, token, code, firstCode]) assert.ok(!disk.includes(secret));
+  const newPassword = randomUUID();
+  const reset = (username: string, recoveryCode: string, pw = newPassword) =>
+    postJson(base + 'reset', { username, recoveryCode, newPassword: pw });
+  const wrongAccount = await reset(other.body.account.username, code);
+  assert.equal(wrongAccount.status, 401);
+  assert.deepEqual((await reset(randomUUID(), code)).body, wrongAccount.body);
+  assert.equal((await reset(name, firstCode)).status, 401);
+  assert.equal((await reset(name, code, password)).status, 400);
+  const agent = await TestClient.connect(server.wsUrl);
+  agent.send(ownedRegistration({ ownerToken: token }));
+  await agent.nextOfType('agent.registered');
+  const fresh = await postJson(base + 'login', { username: name, password });
+  const owner = await TestClient.connect(server.wsUrl);
+  await authController(owner, 'reset-test', 'Controller', fresh.body.token);
+  await owner.nextOfType('controller.auth.ok');
+  const results = await Promise.all([reset(name, code), reset(name, code)]);
+  assert.deepEqual(results.map((r) => r.status).sort(), [200, 401]);
+  await Promise.all([agent.waitForClose(), owner.waitForClose()]);
+  await server.signaling.stop();
+  const restarted = await startHarness(t, { dataDir });
+  const next = restarted.httpUrl + '/api/accounts/';
+  for (const revoked of [token, fresh.body.token, second.body.token]) assert.equal((await getJson(next + 'me', revoked)).status, 401);
+  assert.equal((await getJson(next + 'me', other.body.token)).status, 200);
+  assert.equal((await postJson(next + 'reset', { username: name, recoveryCode: code, newPassword: randomUUID() })).status, 401);
+  assert.equal((await postJson(next + 'login', { username: name, password })).status, 401);
+  const current = await postJson(next + 'login', { username: name, password: newPassword });
+  assert.equal(current.status, 200);
+  const finalView = (await getJson(next + 'security', current.body.token)).body;
+  assert.equal(finalView.devices.length, 1);
+  assert.equal(finalView.recoveryEnabled, false);
+  assert.ok(finalView.alerts.some((alert: { kind: string }) => alert.kind === 'password-reset'));
+  await restarted.signaling.stop();
+});
+
+test('repeated failures produce one private alert and separate login and recovery throttles', async (t) => {
+  const server = await startHarness(t, { dataDir: '' });
+  const base = server.httpUrl + '/api/accounts/';
+  const username = randomUUID();
+  const account = await postJson(base + 'register', { username, password: randomUUID() });
+  for (const action of ['login', 'reset']) {
+    const input = { username, password: randomUUID(), recoveryCode: randomUUID(), newPassword: randomUUID() };
+    for (let i = 0; i < 8; i++) assert.equal((await postJson(base + action, input)).status, 401);
+    assert.equal((await postJson(base + action, { ...input, username: username.toUpperCase() })).status, 429);
+  }
+  const alerts = (await getJson(base + 'security', account.body.token)).body.alerts;
+  assert.deepEqual(alerts.map((alert: { kind: string }) => alert.kind), ['failed-logins']);
+});
+
 test('accounts isolate owned devices, audits and WOL while owned hosts can still approve assistance', async (t) => {
   const previous = process.env.NEXDESK_ALLOW_REGISTER;
   process.env.NEXDESK_ALLOW_REGISTER = '1';
@@ -1260,4 +1363,28 @@ test('accounts isolate owned devices, audits and WOL while owned hosts can still
   assert.equal(persisted[0].identityHash, undefined);
   const legacy = (await getJson(restarted.httpUrl + '/api/devices', OWNER_TOKEN)).body.devices;
   assert.deepEqual(legacy.map((device: any) => device.deviceId), ['legacy-device']);
+});
+
+test('binary video is negotiated and forwarded intact only on an authorized active session', async t => {
+  const {wsUrl} = await startHarness(t);
+  const agent = await TestClient.connect(wsUrl);
+  agent.send(ownedRegistration());
+  await agent.nextOfType('agent.registered');
+  const controller = await TestClient.connect(wsUrl);
+  controller.send({type: 'controller.hello', label: 'video', controllerId: 'c1', ownerToken: OWNER_TOKEN, binaryVideo: true});
+  await controller.nextOfType('controller.authed');
+  controller.send({type: 'session.connect_owned', requestId: 'vr', deviceId: 'dev-owned-1'});
+  const session = await controller.nextOfType('session.established');
+  const grant = await agent.nextOfType('session.direct_grant');
+  assert.equal(grant.binaryVideo, true);
+  const id = Buffer.from(session.sessionId);
+  const data = Buffer.concat([Buffer.from([1, id.length]), id, Buffer.from('4e58563101000aa00578563412050000000000000165', 'hex')]);
+  agent.ws.send(data.subarray(0, data.length - 1));
+  agent.ws.send(data);
+  assert.deepEqual((await controller.next(m => !!m.binary)).binary, data);
+  const endpoints = [{kind: 'ipv4_lan' as const, host: '192.168.42.11', port: 18791, priority: 1}];
+  agent.send({type:'agent.heartbeat', deviceId:'dev-owned-1', endpoints});
+  const updated = await controller.nextOfType('session.routes');
+  assert.equal(updated.sessionId, session.sessionId);
+  assert.equal(updated.endpoints[0].host, endpoints[0]!.host);
 });

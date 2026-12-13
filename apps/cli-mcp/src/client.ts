@@ -1,3 +1,6 @@
+import { measureLatency } from './latency.js';
+import { measureRoutes, type RouteSample } from './route-quality.js';
+import type { PeerLink } from '@nexdesk/protocol/peer';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { IncomingMessage } from 'node:http';
@@ -5,9 +8,13 @@ import path from 'node:path';
 import WebSocket from 'ws';
 import {
   ALL_PERMISSION_SCOPES,
+  watchLiveness,
+  DIRECT_HEARTBEAT,
+  RTC_OFFER_INTERVAL_MS,
   NXV1_HEADER_BYTES,
   NXV1_MAX_PAYLOAD_BYTES,
   readVideoHeader,
+  parseVideoRelay,
   normalizeAssistCode,
   type AgentMode,
   type AccountInfo,
@@ -48,6 +55,7 @@ export interface NexDeskClientOptions {
   /** 覆盖本机配置保存的 controllerId。 */
   controllerId?: string;
   /** 建立 WebSocket + 认证超时，默认 10s。 */
+  disableDirectTcp?: boolean;
   connectTimeoutMs?: number;
   /** 普通 RPC 超时，默认 30s。 */
   requestTimeoutMs?: number;
@@ -65,7 +73,9 @@ export interface ActiveSession {
   device: DeviceInfo;
   grantedScopes: PermissionScope[];
   directControlUrl?: string;
-  transport: 'relay' | 'direct-ipv6' | 'direct-lan' | 'direct-mesh';
+  rtcUntil?: number;
+  measured?: RouteSample;
+  transport: 'relay' | 'direct-ipv6' | 'direct-lan' | 'direct-mesh' | 'direct-rtc';
   directEndpoint?: string;
   directRttMs?: number;
   connectedAt: number;
@@ -131,6 +141,7 @@ interface PendingRequest {
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
   frame?: WireMessage;
+  sentDirect?: boolean;
 }
 
 interface DirectAuthWaiter {
@@ -183,6 +194,7 @@ export class NexDeskClient {
   readonly controllerLabel: string;
 
   private readonly ownerToken: string | undefined;
+  private readonly disableDirectTcp: boolean;
   private readonly connectTimeoutMs: number;
   private readonly requestTimeoutMs: number;
   private readonly transferTimeoutMs: number;
@@ -191,13 +203,21 @@ export class NexDeskClient {
   private readonly listeners = new Map<NexDeskClientEventName, Set<unknown>>();
   private readonly pending = new Map<string, PendingRequest>();
   private readonly sessions = new Map<string, ActiveSession>();
+  private readonly peers = new Map<string, PeerLink>();
+  private readonly peerTimers = new Map<string, NodeJS.Timeout>();
+  private readonly nextOffer = new WeakMap<ActiveSession, number>();
   private readonly directSockets = new Map<string, WebSocket>();
   private readonly directAuthWaiters = new Map<string, DirectAuthWaiter>();
+  private readonly routes = new Map<string, {
+    token: string; expires: number; measure: boolean; endpoints: Array<{kind: string; host: string; port: number}>;
+  }>();
+  private readonly measurements = new Map<string, AbortController>();
+  private readonly retries = new Map<string, NodeJS.Timeout>();
   private readonly directTimers = new Map<string, NodeJS.Timeout>();
   private socket: WebSocket | null = null;
   private authWaiter: AuthWaiter | null = null;
   private connecting: Promise<void> | null = null;
-  private heartbeat: NodeJS.Timeout | null = null;
+  private heartbeat?: () => void;
   private hasOwner = false;
   private currentAccount: AccountInfo | null = null;
 
@@ -206,6 +226,7 @@ export class NexDeskClient {
     this.ownerToken = options.ownerToken;
     this.controllerLabel = options.controllerLabel?.trim() || 'NexDesk Controller';
     this.controllerId = options.controllerId?.trim() || loadConfig().controllerId;
+    this.disableDirectTcp = options.disableDirectTcp ?? process.env.NEXDESK_DIRECT_TCP === '0';
     this.connectTimeoutMs = options.connectTimeoutMs ?? 10_000;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
     this.transferTimeoutMs = options.transferTimeoutMs ?? 120_000;
@@ -289,7 +310,15 @@ export class NexDeskClient {
     this.hasOwner = false;
     this.currentAccount = null;
 
-    socket.on('message', (data: WebSocket.RawData) => {
+    socket.on('message', (data: WebSocket.RawData, binary: boolean) => {
+      if (socket !== this.socket) return;
+      if (binary) {
+        const frame = Buffer.isBuffer(data) ? parseVideoRelay(data) : undefined;
+        if (frame && this.sessions.get(frame.sessionId)?.grantedScopes.includes('view_screen')) {
+          this.emit('videoFrame', frame.sessionId, Buffer.from(frame.packet.buffer, frame.packet.byteOffset, frame.packet.byteLength));
+        }
+        return;
+      }
       this.handleIncoming(data);
     });
     socket.on('error', (error: Error) => {
@@ -360,6 +389,9 @@ export class NexDeskClient {
     });
 
     const authMessage = await this.authenticate(socket);
+    if (this.socket !== socket || socket.readyState !== WebSocket.OPEN) {
+      throw new NexDeskClientError('CONNECTION_CLOSED', '信令认证期间连接已结束');
+    }
     this.isAuthed = true;
     this.hasOwner = authMessage.hasOwnerAccess;
     this.currentAccount = authMessage.account ?? null;
@@ -385,6 +417,7 @@ export class NexDeskClient {
           type,
           controllerId: this.controllerId,
           label: this.controllerLabel,
+          binaryVideo: true,
           ...(this.ownerToken ? { ownerToken: this.ownerToken } : {}),
         };
         socket.send(JSON.stringify(frame), (error) => {
@@ -414,25 +447,12 @@ export class NexDeskClient {
 
   private startHeartbeat(socket: WebSocket): void {
     this.stopHeartbeat();
-    const interval = setInterval(() => {
-      if (socket.readyState !== WebSocket.OPEN) {
-        return;
-      }
-      try {
-        socket.ping();
-      } catch {
-        // 连接已不可用时由 close 事件收尾。
-      }
-    }, 25_000);
-    interval.unref?.();
-    this.heartbeat = interval;
+    this.heartbeat = watchLiveness(socket);
   }
 
   private stopHeartbeat(): void {
-    if (this.heartbeat) {
-      clearInterval(this.heartbeat);
-      this.heartbeat = null;
-    }
+    this.heartbeat?.();
+    this.heartbeat = undefined;
   }
 
   private handleIncoming(raw: WebSocket.RawData): void {
@@ -484,6 +504,26 @@ export class NexDeskClient {
       }
       case 'audit.push': {
         this.emit('audit', message.event);
+        return;
+      }
+      case 'session.routes': {
+        const route = this.routes.get(message.sessionId);
+        const session = this.sessions.get(message.sessionId);
+        if (!route || !session || route.expires <= Date.now() || !Array.isArray(message.endpoints)) return;
+        route.endpoints = message.endpoints.slice(0, 32);
+        session.device.endpoints = message.endpoints.slice(0, 32);
+        if (!this.directSockets.has(message.sessionId) && !this.measurements.has(message.sessionId)) {
+          clearTimeout(this.retries.get(message.sessionId));
+          this.retries.delete(message.sessionId);
+          void this.tryDirect(session, route.token, route.endpoints);
+        }
+        return;
+      }
+      case 'session.rtc': {
+        const link = this.peers.get(message.sessionId);
+        if (link && message.kind === 'answer' && message.negotiation === link.negotiation) {
+          void link.accept(message).catch(() => link.close());
+        }
         return;
       }
       case 'direct.authed': {
@@ -630,10 +670,21 @@ export class NexDeskClient {
   }
 
   private sendRpcFrame(frame: Extract<WireMessage, { type: 'rpc.request' }>): void {
+    if (this.sessions.get(frame.sessionId)?.transport === 'direct-rtc') {
+      const pending = this.pending.get(frame.requestId);
+      if (pending) pending.sentDirect = true;
+      if (this.peers.get(frame.sessionId)?.send(JSON.stringify(frame))) return;
+      if (pending) pending.sentDirect = false;
+      this.sendFrame(frame);
+      return;
+    }
     const direct = this.directSockets.get(frame.sessionId);
-    if (direct?.readyState === WebSocket.OPEN) {
+    if (direct?.readyState === WebSocket.OPEN && this.sessions.get(frame.sessionId)?.transport !== 'relay' &&
+        !this.directAuthWaiters.has(frame.sessionId)) {
+      const request = this.pending.get(frame.requestId);
+      if (request) request.sentDirect = true;
       direct.send(JSON.stringify(frame), (error) => {
-        if (error) this.fallbackPendingRpc(frame.sessionId);
+        if (error && this.directSockets.get(frame.sessionId) === direct) direct.terminate();
       });
       return;
     }
@@ -642,11 +693,18 @@ export class NexDeskClient {
 
   private fallbackPendingRpc(sessionId: string): void {
     const session = this.sessions.get(sessionId);
-    if (session?.transport !== 'relay') this.setTransport(sessionId, 'relay');
-    for (const pending of this.pending.values()) {
-      if (pending.frame?.type === 'rpc.request' && pending.frame.sessionId === sessionId) {
-        try { this.sendFrame(pending.frame); } catch { /* signaling close will reject pending RPCs */ }
+    if (!session || session.transport === 'relay') return;
+    this.setTransport(sessionId, 'relay');
+    // A lost reply is not proof the operation was never applied. Never replay input, shell or writes.
+    for (const [id, pending] of this.pending) {
+      if (!pending.sentDirect || pending.frame?.type !== 'rpc.request' || pending.frame.sessionId !== sessionId) continue;
+      pending.sentDirect = false;
+      if (['net.ping', 'screen.displays', 'screen.capture', 'stream.status', 'fs.list', 'fs.download_chunk'].includes(pending.frame.method)) {
+        try { this.sendFrame(pending.frame); continue; } catch { /* reject below */ }
       }
+      clearTimeout(pending.timer);
+      this.pending.delete(id);
+      pending.reject(new NexDeskClientError('DIRECT_LOST', '直连断开，操作结果未知。请确认远端状态后再决定是否重试。'));
     }
   }
 
@@ -659,6 +717,7 @@ export class NexDeskClient {
     const session = this.sessions.get(sessionId);
     if (!session) return;
     session.transport = transport;
+    if (transport === 'relay' || transport === 'direct-rtc') delete session.measured;
     if (directEndpoint) session.directEndpoint = directEndpoint;
     else delete session.directEndpoint;
     if (directRttMs !== undefined) session.directRttMs = directRttMs;
@@ -671,16 +730,106 @@ export class NexDeskClient {
     });
   }
 
-  private async tryDirect(session: ActiveSession, token: string, endpoints: Array<{kind: string; host: string; port: number}>): Promise<void> {
+  private schedulePeer(session: ActiveSession, expires: number, delay: number): void {
+    const id = session.sessionId;
+    // Use the last actual offer, not the start of candidate gathering, as the cooldown boundary.
+    delay = Math.max(delay, Math.ceil((this.nextOffer.get(session) ?? 0) - performance.now()));
+    if (this.peerTimers.has(id) || this.sessions.get(id) !== session || Date.now() + delay >= expires) return;
+    const timer = setTimeout(() => {
+      this.peerTimers.delete(id);
+      if (this.sessions.get(id) !== session || this.peers.has(id)) return;
+      if (session.transport !== 'relay') return;
+      void this.offerPeer(session, expires).catch(() => this.schedulePeer(session, expires, 30000));
+    }, delay);
+    timer.unref();
+    this.peerTimers.set(id, timer);
+  }
+
+  private async offerPeer(session: ActiveSession, expires: number) {
+    const id = session.sessionId;
+    const {PeerLink, iceServer} = await import('@nexdesk/protocol/peer');
+    if (this.sessions.get(id) !== session || session.transport !== 'relay' || Date.now() >= expires) return;
+    const link: PeerLink = new PeerLink(id, crypto.randomUUID(), iceServer(this.serverUrl), {
+      signal: offer => {
+        if (this.peers.get(id) !== link) return;
+        if (Date.now() >= expires || this.sessions.get(id) !== session || session.transport !== 'relay') {
+          link.close();
+          return;
+        }
+        this.sendFrame(offer);
+        // Leave room for jitter relative to the server's receive time.
+        this.nextOffer.set(session, performance.now() + RTC_OFFER_INTERVAL_MS + 750);
+      },
+      ready: rtt => {
+        if (this.sessions.get(id) !== session || session.transport !== 'relay' || Date.now() >= expires) return link.close();
+        this.setTransport(id, 'direct-rtc', undefined, rtt);
+      },
+      closed: () => {
+        if (this.peers.get(id) !== link) return;
+        this.peers.delete(id);
+        const wasActive = session.transport === 'direct-rtc';
+        if (wasActive) this.fallbackPendingRpc(id);
+        // Retry a proven path soon. Failed negotiation keeps the longer backoff.
+        if (session.transport === 'relay') this.schedulePeer(session, expires, wasActive ? 1500 : 30000);
+      },
+      data: data => {
+        if (this.peers.get(id) !== link || this.sessions.get(id) !== session) return;
+        if (Buffer.isBuffer(data)) {
+          if (session.transport === 'direct-rtc') this.emit('videoFrame', id, data);
+          return;
+        }
+        const response = JSON.parse(data) as WireMessage;
+        if (response.type !== 'rpc.response' || response.sessionId !== id) return;
+        const pending = this.pending.get(response.requestId);
+        if (pending?.sentDirect && pending.frame?.type === 'rpc.request' && pending.frame.sessionId === id) {
+          this.settlePending(response);
+        }
+      },
+    });
+    this.peers.set(id, link);
+    try { await link.offer(); } catch { link.close(); }
+  }
+
+  private async tryDirect(session: ActiveSession, token: string, endpoints: Array<{kind: string; host: string; port: number}>, attempt = 0): Promise<void> {
+    const id = session.sessionId;
+    const route = this.routes.get(id);
+    if (!route || route.expires <= Date.now()) return;
+    const retry = (failures: number) => {
+      if (this.sessions.get(id) !== session || !route.endpoints.length || route.expires <= Date.now() || this.retries.has(id)) return;
+      const timer = setTimeout(() => {
+        this.retries.delete(id);
+        if (this.sessions.get(id) === session && !this.directSockets.has(id)) {
+          void this.tryDirect(session, token, route.endpoints, failures + 1);
+        }
+      // Short outages should recover quickly. Stop frequent retries on long-lived relay-only networks.
+      }, failures < 8 ? Math.min(4000, 1200 * 2 ** failures) : Math.min(30000, 8000 * 2 ** Math.min(failures - 8, 2)));
+      timer.unref();
+      this.retries.set(id, timer);
+    };
     const rank: Record<string, number> = { ipv6: 0, ipv4_lan: 1, easytier: 2, tailscale: 3 };
-    const candidates = endpoints
-      .filter((endpoint) => endpoint.host && endpoint.port > 0 && endpoint.kind in rank)
+    let candidates = endpoints
+      .filter(endpoint => /^[a-zA-Z0-9.:_-]+$/.test(endpoint.host) && Number.isInteger(endpoint.port) && endpoint.port > 0 && endpoint.port <= 65535 && Object.hasOwn(rank, endpoint.kind))
       .sort((a, b) => rank[a.kind]! - rank[b.kind]! || a.port - b.port);
+    const samples = new Map<(typeof candidates)[number], RouteSample>();
+    if (route.measure && candidates.length) {
+      const abort = new AbortController();
+      this.measurements.set(id, abort);
+      const ranked = await measureRoutes(candidates, id, token, abort.signal, attempt);
+      if (this.measurements.get(id) === abort) this.measurements.delete(id);
+      if (abort.signal.aborted || this.sessions.get(id) !== session) return;
+      for (const {endpoint, sample} of ranked) if (sample) samples.set(endpoint, sample);
+      if (ranked.length) candidates = ranked.map(route => route.endpoint);
+      else candidates = [];
+      if (!candidates.length) { retry(attempt); return; }
+    }
     for (const endpoint of candidates) {
-      if (!this.sessions.has(session.sessionId)) return;
+      if (this.sessions.get(id) !== session || route.expires <= Date.now()) return;
+      if (route.endpoints !== endpoints) { retry(0); return; }
       const host = endpoint.host.includes(':') && !endpoint.host.startsWith('[') ? `[${endpoint.host}]` : endpoint.host;
       const address = `ws://${host}:${endpoint.port}/direct`;
-      const socket = new WebSocket(address, { handshakeTimeout: 1_500 });
+      let socket: WebSocket;
+      try { socket = new WebSocket(address, { handshakeTimeout: 1_500 }); } catch { continue; }
+      socket.on('error', () => {});
       this.directSockets.set(session.sessionId, socket);
       const startedAt = Date.now();
       const candidateDeadline = startedAt + 1_500;
@@ -717,27 +866,37 @@ export class NexDeskClient {
             }
             try {
               const message = JSON.parse(raw.toString()) as WireMessage;
+              if (this.directSockets.get(id) !== socket || this.sessions.get(id) !== session) return;
               if (message.type === 'direct.authed' && message.sessionId === session.sessionId) this.handleIncoming(raw);
-              else if (message.type === 'rpc.response') this.settlePending(message);
+              else if (message.type === 'rpc.response' && message.sessionId === id && this.pending.get(message.requestId)?.sentDirect) this.settlePending(message);
             } catch { /* malformed direct frame is ignored */ }
           });
           socket.send(JSON.stringify({ type: 'direct.auth', sessionId: session.sessionId, directToken: token, controllerId: this.controllerId }));
         });
         await authenticated;
-        if (!this.sessions.has(session.sessionId)) { socket.close(); return; }
+        if (this.sessions.get(id) !== session) { socket.close(); return; }
+        if (socket.readyState !== WebSocket.OPEN) throw new Error('direct closed');
         const transport = endpoint.kind === 'ipv6' ? 'direct-ipv6' : endpoint.kind === 'ipv4_lan' ? 'direct-lan' : 'direct-mesh';
-        this.setTransport(session.sessionId, transport, address, Date.now() - startedAt);
+        const peer = this.peers.get(id);
+        if (peer?.active && [...this.pending.values()].some(pending =>
+          pending.sentDirect && pending.frame?.type === 'rpc.request' && pending.frame.sessionId === id)) {
+          this.directSockets.delete(id);
+          socket.close();
+          retry(0);
+          return;
+        }
+        watchLiveness(socket, DIRECT_HEARTBEAT);
+        session.measured = samples.get(endpoint);
+        this.setTransport(session.sessionId, transport, address, session.measured?.rttMs ?? (Date.now() - startedAt));
+        peer?.close();
         socket.on('close', () => {
-          if (this.directSockets.get(session.sessionId) !== socket) return;
-          this.directSockets.delete(session.sessionId);
-          this.fallbackPendingRpc(session.sessionId);
+          if (this.directSockets.get(id) !== socket) return;
+          this.directSockets.delete(id);
+          this.fallbackPendingRpc(id);
+          if (session.rtcUntil) this.schedulePeer(session, session.rtcUntil, 2400);
+          retry(0);
         });
-        socket.on('error', () => {
-          if (this.directSockets.get(session.sessionId) === socket) {
-            this.directSockets.delete(session.sessionId);
-            this.fallbackPendingRpc(session.sessionId);
-          }
-        });
+        socket.on('error', () => socket.terminate());
         return;
       } catch {
         const waiter = this.directAuthWaiters.get(session.sessionId);
@@ -749,9 +908,20 @@ export class NexDeskClient {
         try { socket.terminate(); } catch { /* ignored */ }
       }
     }
+    if (candidates.length) retry(attempt);
   }
 
   private closeDirect(sessionId: string): void {
+    this.routes.delete(sessionId);
+    this.measurements.get(sessionId)?.abort();
+    this.measurements.delete(sessionId);
+    clearTimeout(this.peerTimers.get(sessionId));
+    this.peerTimers.delete(sessionId);
+    const peer = this.peers.get(sessionId);
+    this.peers.delete(sessionId);
+    peer?.close();
+    clearTimeout(this.retries.get(sessionId));
+    this.retries.delete(sessionId);
     const socket = this.directSockets.get(sessionId);
     this.directSockets.delete(sessionId);
     const waiter = this.directAuthWaiters.get(sessionId);
@@ -808,25 +978,12 @@ export class NexDeskClient {
     this.emit('disconnected', { code, reason });
   }
 
-  /** 主动清理旧 socket（重连时调用），不触发 disconnected 事件。 */
+  /** A request may reconnect while the previous socket is CLOSING, before its close event.
+   * Invalidate its sessions and direct transports just as on a normal close. */
   private disposeSocket(reason: string): void {
     const socket = this.socket;
-    if (!socket) {
-      return;
-    }
-    this.socket = null;
-    this.isAuthed = false;
-    this.hasOwner = false;
-    this.currentAccount = null;
-    this.stopHeartbeat();
-    if (this.authWaiter) {
-      this.authWaiter.reject(new NexDeskClientError('CONNECTION_CLOSED', `连接被替换: ${reason}`));
-    }
-    for (const [requestId, pending] of this.pending) {
-      clearTimeout(pending.timer);
-      this.pending.delete(requestId);
-      pending.reject(new NexDeskClientError('CONNECTION_CLOSED', `连接被替换: ${reason}`));
-    }
+    if (!socket) return;
+    this.handleSocketClose(socket, 1006, reason);
     socket.removeAllListeners();
     socket.on('error', () => {
       // 已废弃的 socket，忽略后续错误。
@@ -844,7 +1001,7 @@ export class NexDeskClient {
 
   /** 主动关闭连接（会取消所有未完成请求）。 */
   async close(): Promise<void> {
-    for (const sessionId of new Set([...this.directSockets.keys(), ...this.directAuthWaiters.keys(), ...this.directTimers.keys()])) this.closeDirect(sessionId);
+    for (const sessionId of new Set([...this.routes.keys(), ...this.measurements.keys(), ...this.peers.keys(), ...this.peerTimers.keys(), ...this.retries.keys(), ...this.directSockets.keys(), ...this.directAuthWaiters.keys(), ...this.directTimers.keys()])) this.closeDirect(sessionId);
     this.stopHeartbeat();
     for (const [requestId, pending] of this.pending) {
       clearTimeout(pending.timer);
@@ -984,7 +1141,11 @@ export class NexDeskClient {
     this.sessions.set(session.sessionId, session);
     if (session.trustGrant) this.emit('trust.granted', session.trustGrant);
     this.emit('sessionOpened', session);
-    if (message.directToken) {
+    if (message.rtc && message.directExpiresAt && session.grantedScopes.includes('view_screen') && process.env.NEXDESK_RTC !== '0') {
+      session.rtcUntil = message.directExpiresAt;
+      this.schedulePeer(session, message.directExpiresAt, 2400);
+    }
+    if (message.directToken && !this.disableDirectTcp) {
       const endpoints = [...(message.directEndpoints ?? [])];
       if (endpoints.length === 0 && message.directControlUrl) {
         try {
@@ -996,6 +1157,8 @@ export class NexDeskClient {
           }
         } catch { /* malformed optional direct URL is ignored */ }
       }
+      this.routes.set(session.sessionId, {token: message.directToken, endpoints, measure: message.routeMeasure === true,
+        expires: message.directExpiresAt ?? Date.now() + 12 * 60 * 60 * 1000});
       void this.tryDirect(session, message.directToken, endpoints);
     }
     return session;
@@ -1017,6 +1180,26 @@ export class NexDeskClient {
       this.setTransport(sessionId, 'relay');
       this.emit('sessionClosed', { sessionId, reason });
     }
+  }
+
+  async measureSessionLatency(sessionId: string | undefined, signal: AbortSignal) {
+    const socket = this.socket;
+    const session = sessionId ? this.sessions.get(sessionId) : undefined;
+    if (!socket || !this.connected || (sessionId && !session)) {
+      throw new NexDeskClientError('NOT_CONNECTED', '连接或会话已结束，请刷新。');
+    }
+    const valid = () => this.socket === socket && this.connected && (!session || this.sessions.get(session.sessionId) === session);
+    return measureLatency(socket, session, valid, async (method, timeout) => {
+      if (!session || !valid() || signal.aborted) throw Error('会话已结束');
+      const requestId = crypto.randomUUID();
+      const start = performance.now();
+      const reply = await this.dispatch({type:'rpc.request', sessionId:session.sessionId, method, params:{},
+        actor:this.defaultActor, requestId}, requestId, timeout);
+      if (reply.type !== 'rpc.response' || reply.sessionId !== session.sessionId || !reply.ok) {
+        throw Error('设备未能确认测量');
+      }
+      return {roundTripMs:performance.now()-start, agentMs:reply.durationMs};
+    },signal);
   }
 
   /** 通用 RPC 透传。AI 场景必须显式传入 actor='ai:mcp'。 */

@@ -63,7 +63,6 @@ namespace NexDesk.Mesh.Core
         public bool KcpProxy { get; set; } = true;
         public bool MultiThread { get; set; } = true;
         public bool TuneInterfaceMetric { get; set; } = true;
-        public bool FirewallAllow { get; set; } = true;
         public bool MagicDns { get; set; }
         public bool ShareDirectAddresses { get; set; } = true;
 

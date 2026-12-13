@@ -39,6 +39,11 @@ import {
   type RemoteDiagnosticsResponse,
   type SavedHostView,
 } from './api';
+import { useDeviceOrganizer } from './components/DeviceOrganizer';
+import { RemoteSystemAudio } from './components/RemoteSystemAudio';
+import { AccountReminder, AccountSecurity } from './components/AccountSecurity';
+import { ClipboardSync } from './components/ClipboardSync';
+import { upload, download } from './transfers';
 import { MeshWorkspace } from './components/MeshWorkspace';
 import { RemoteDesktopCanvas } from './components/RemoteDesktopCanvas';
 import { RemoteDiagnosticsPanel } from './components/RemoteDiagnosticsPanel';
@@ -64,7 +69,7 @@ const STREAM_PRESETS: StreamPreset[] = [
   {
     id: 'code-444',
     title: '写代码 / 办公锐利 4:4:4',
-    desc: '2560×1440 · 60fps · YUV 4:4:4 · 虚拟屏无黑边',
+    desc: '2560×1440 · 60fps · YUV 4:4:4 · 优先虚拟屏',
     width: 2560,
     height: 1440,
     fps: 60,
@@ -72,7 +77,7 @@ const STREAM_PRESETS: StreamPreset[] = [
     chroma444: true,
     hdr: false,
     useVirtualDisplay: true,
-    privacyScreen: true,
+    privacyScreen: false,
   },
   {
     id: 'game-144',
@@ -111,6 +116,8 @@ function formatTransportBadge(session: ActiveSessionView): { label: string; tone
       return { label: `IPv6 直连${rtt}`, tone: 'cyan' };
     case 'direct-lan':
       return { label: `局域网直连${rtt}`, tone: 'cyan' };
+    case 'direct-rtc':
+      return { label: 'WebRTC 直连' + rtt, tone: 'cyan' };
     case 'direct-mesh':
       return { label: `组网直连${rtt}`, tone: 'blue' };
     default:
@@ -144,6 +151,7 @@ function previewQuickCode(raw: string): { code: string; pin: string } | null {
 }
 
 export function App() {
+  const [professional, setProfessional] = useState(() => localStorage.getItem('nexdesk.view') === 'pro');
   const [view, setView] = useState<NavView>('remote');
   const [gatewayStatus, setGatewayStatus] = useState<GatewayStatus | null>(null);
   const [gatewayError, setGatewayError] = useState<string | null>(null);
@@ -180,6 +188,7 @@ export function App() {
   const [splitMode, setSplitMode] = useState(false);
   const [assistCodeInput, setAssistCodeInput] = useState('');
   const [assistPinInput, setAssistPinInput] = useState('');
+  const [renewingCode, setRenewingCode] = useState(false);
   const [customPinOpen, setCustomPinOpen] = useState(false);
   const [customPinDraft, setCustomPinDraft] = useState('');
   const [connecting, setConnecting] = useState(false);
@@ -187,54 +196,87 @@ export function App() {
 
   // Active remote session workspace
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
-  const [sessionTab, setSessionTab] = useState<SessionTab>('desktop');
-  const [selectedPreset, setSelectedPreset] = useState<string>('code-444');
-  const [streamInfo, setStreamInfo] = useState<string>('');
-  const [streamReport, setStreamReport] = useState<StreamStatusReport | null>(null);
-  const [privacyEnabled, setPrivacyEnabled] = useState(false);
-
-  // Terminal state
-  const [shellKind, setShellKind] = useState<'pwsh' | 'powershell' | 'cmd'>('pwsh');
-  const [cmdInput, setCmdInput] = useState('Get-ComputerInfo | Select-Object CsName, OsName, OsVersion');
-  const [terminalLog, setTerminalLog] = useState<string>('');
-  const [runningCmd, setRunningCmd] = useState(false);
-
-  // File explorer
-  const [remoteDir, setRemoteDir] = useState('C:\\Users');
-  const [remoteEntries, setRemoteEntries] = useState<FsEntry[]>([]);
-  const [loadingFiles, setLoadingFiles] = useState(false);
-
-  const activeSessions = gatewayStatus?.activeSessions ?? [];
+  const activeSessions = gatewayStatus?.connectedToSignaling ? gatewayStatus.activeSessions : [];
   const activeSession: ActiveSessionView | undefined = useMemo(
-    () => activeSessions.find((s) => s.sessionId === selectedSessionId) ?? activeSessions[0],
+    () => activeSessions.find((s) => s.sessionId === selectedSessionId),
     [activeSessions, selectedSessionId],
   );
 
   const quickParsed = useMemo(() => previewQuickCode(quickInput), [quickInput]);
 
+  // Reconnect only a deliberately selected account/trust session, never a one-time invitation.
+  const targetRef = React.useRef<{session: ActiveSessionView; server: string; account?: string; controller?: string; gateway?: string} | null>(null);
+  const [resume, setResume] = useState<(NonNullable<typeof targetRef.current> & {until: number; gatewayLost: boolean}) | null>(null);
+  const resumeRef = React.useRef(resume);
+  const reconnecting = React.useRef(false);
+  const intent = React.useRef(0);
+  const cancelResume = useCallback(() => {
+    intent.current++;
+    resumeRef.current = null;
+    setResume(null);
+  }, []);
+  const selectSession = useCallback((id: string) => {
+    cancelResume();
+    setSelectedSessionId(id);
+  }, [cancelResume]);
+  useEffect(() => {
+    targetRef.current = activeSession && gatewayStatus && (activeSession.trusted || activeSession.mode === 'owned')
+      ? {session: activeSession, server: gatewayStatus.serverUrl, account: gatewayStatus.account?.userId,
+          controller: gatewayStatus.controllerId, gateway: gatewayStatus.gatewayId}
+      : null;
+  }, [activeSession, gatewayStatus]);
+  const queueResume = useCallback((id?: string, gatewayLost = false) => {
+    const target = targetRef.current;
+    if (!target || !target.session.grantedScopes.length || (id && target.session.sessionId !== id) || resumeRef.current) return;
+    if (gatewayLost && (!target.gateway || !target.controller)) return;
+    const job = {...target, gatewayLost, until: Date.now() + 180000};
+    resumeRef.current = job;
+    setResume(job);
+  }, []);
+
+  const refreshVersion = React.useRef(0);
+  const lastDiagnosis = React.useRef(0);
+  const [checkedAt, setCheckedAt] = useState(0);
+  const bound = gatewayStatus?.connectedToSignaling && gatewayStatus.account && localAgent?.online &&
+    localAgent.mode === 'owned' && localAgent.serverUrl === gatewayStatus.serverUrl &&
+    devices.some(device => device.deviceId === localAgent.deviceId && device.online);
+  const assistState = localAgent?.assistState;
+  const codeReady = Boolean(!renewingCode && localAgent?.online && gatewayStatus?.connectedToSignaling &&
+    (!assistState || assistState === 'ready') && !localAgent.activeController &&
+    localAgent.serverUrl === gatewayStatus.serverUrl && localAgent.assistCode && localAgent.pin &&
+    (!localAgent.expiresAt || localAgent.expiresAt > checkedAt));
+  const assistPaused = localAgent?.online && (assistState === 'busy' || assistState === 'disabled' || !!localAgent.activeController);
+  const assistMessage = renewingCode ? '正在等待连接服务确认新识别码。' : assistState === 'disabled' ? '此设备已关闭临时协助，仍可通过账号连接。'
+    : assistState === 'locked' ? '验证码连续输错，原识别码已失效。核实请求人后，请手动刷新。'
+    : assistState === 'busy' || localAgent?.activeController ? '当前有控制会话，暂不提供临时识别码。'
+    : assistState === 'waiting' ? '正在等待连接服务签发有效识别码。' : null;
   const runRemoteDiag = useCallback(async () => {
+    lastDiagnosis.current = Date.now();
     setDiagLoading(true);
     try {
       const res = await gatewayApi.runRemoteDiagnostics();
+      if (!Array.isArray(res?.checks) || !Array.isArray(res?.trustPaths)) throw Error('诊断响应无效');
       setRemoteDiag(res);
     } catch {
-      // ignore if gateway itself is down
+      setRemoteDiag(null);
+      setNotice('诊断服务暂时不可用，请通过桌面客户端检查本机服务。');
     } finally {
       setDiagLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    if (localAgent && !localAgent.online && !remoteDiag && !diagLoading) {
+    if (checkedAt && !renewingCode && !codeReady && !assistPaused && assistState !== 'locked' && !diagLoading && Date.now() - lastDiagnosis.current >= 30000) {
       void runRemoteDiag();
     }
-  }, [localAgent, remoteDiag, diagLoading, runRemoteDiag]);
+  }, [checkedAt, renewingCode, codeReady, assistPaused, assistState, diagLoading, runRemoteDiag]);
 
   const showNotice = useCallback((msg: string) => {
     setNotice(msg);
   }, []);
 
   const refreshAll = useCallback(async () => {
+    const version = ++refreshVersion.current;
     try {
       const [status, devRes, savedRes, audRes, meshRes, agentRes] = await Promise.all([
         gatewayApi.getStatus(),
@@ -244,22 +286,40 @@ export function App() {
         gatewayApi.getMeshStatus().catch(() => null),
         gatewayApi.getLocalAgentStatus().catch(() => null),
       ]);
+      if (version !== refreshVersion.current) return;
+      // A recovered gateway can bind the same port before the next poll, without an HTTP error.
+      const prior = targetRef.current;
+      if (prior?.gateway && status.gatewayId && prior.gateway !== status.gatewayId) {
+        queueResume(prior.session.sessionId, true);
+      } else if (!status.connectedToSignaling && prior) {
+        queueResume(prior.session.sessionId);
+      }
+      setCheckedAt(Date.now());
       setGatewayStatus(status);
       setServerUrlDraft((prev) => prev || status.serverUrl || '');
-      setDevices(devRes.devices);
-      setSavedHosts(savedRes.hosts);
+      setDevices(status.connectedToSignaling ? devRes.devices : []);
+      setSavedHosts(status.connectedToSignaling ? savedRes.hosts : savedRes.hosts.map(h => ({...h, online: false})));
       setAuditEvents(audRes.events);
-      if (meshRes) setMeshStatus(meshRes);
+      setMeshStatus(meshRes);
       setLocalAgent(agentRes);
       setGatewayError(null);
       setSelectedSessionId((prev) => {
-        if (prev && status.activeSessions.some((s) => s.sessionId === prev)) return prev;
-        return status.activeSessions[0]?.sessionId ?? null;
+        if (status.connectedToSignaling && prev && status.activeSessions.some((s) => s.sessionId === prev)) return prev;
+        return null;
       });
     } catch (err) {
+      if (version !== refreshVersion.current) return;
+      queueResume(undefined, true);
+      setCheckedAt(Date.now());
+      setGatewayStatus(null);
+      setLocalAgent(null);
+      setDevices([]);
+      setSavedHosts([]);
+      setMeshStatus(null);
+      setSelectedSessionId(null);
       setGatewayError(err instanceof Error ? err.message : String(err));
     }
-  }, []);
+  }, [queueResume]);
 
   useEffect(() => {
     void refreshAll();
@@ -272,17 +332,22 @@ export function App() {
       .then((res) => setMobileInfo(res))
       .catch(() => {});
 
-    const timer = window.setInterval(() => {
-      void refreshAll();
-    }, 5000);
+    const resumeCheck = () => { if (!document.hidden) void refreshAll(); };
+    const timer = window.setInterval(() => { void refreshAll(); }, 5000);
+    window.addEventListener('online', resumeCheck);
+    window.addEventListener('pageshow', resumeCheck);
+    document.addEventListener('visibilitychange', resumeCheck);
 
     let es: EventSource | null = null;
     try {
       es = new EventSource(`${DEFAULT_GATEWAY_URL}/api/events`);
+      es.onopen = () => { void refreshAll(); };
       es.onmessage = (ev) => {
         try {
           const payload = JSON.parse(ev.data) as {
             type?: string;
+            sessionId?: string;
+            reason?: string;
             event?: AuditEvent;
             trustGrant?: { deviceName?: string };
           };
@@ -294,10 +359,22 @@ export function App() {
             );
             void refreshAll();
           } else if (
+            payload.type === 'gateway.disconnected' ||
             payload.type === 'session.closed' ||
             payload.type === 'transport' ||
             payload.type === 'transport.changed'
           ) {
+            if (payload.type === 'session.closed') {
+              if (payload.reason === 'agent_disconnected' || payload.reason === '信令连接已断开，会话终止') {
+                queueResume(payload.sessionId);
+              }
+              setSelectedSessionId(prev => prev === payload.sessionId ? null : prev);
+            } else if (payload.type === 'gateway.disconnected') {
+              queueResume();
+              setSelectedSessionId(null);
+              setGatewayStatus(null);
+              setLocalAgent(null);
+            }
             void refreshAll();
           }
         } catch {
@@ -310,24 +387,83 @@ export function App() {
 
     return () => {
       window.clearInterval(timer);
+      window.removeEventListener('online', resumeCheck);
+      window.removeEventListener('pageshow', resumeCheck);
+      document.removeEventListener('visibilitychange', resumeCheck);
       es?.close();
     };
-  }, [refreshAll]);
+  }, [refreshAll, queueResume]);
+
+  useEffect(() => {
+    if (!codeReady || !localAgent?.expiresAt) return;
+    const expiry = localAgent.expiresAt;
+    const timer = window.setTimeout(() => {
+      setCheckedAt(Date.now());
+      void refreshAll();
+    }, Math.min(2147483647, Math.max(0, expiry - Date.now() + 20)));
+    return () => window.clearTimeout(timer);
+  }, [codeReady, localAgent?.expiresAt, refreshAll]);
+
+  useEffect(() => {
+    if (!resume || reconnecting.current || connecting || selectedSessionId) return;
+    if (checkedAt >= resume.until || (gatewayStatus?.connectedToSignaling &&
+        (gatewayStatus.serverUrl !== resume.server || gatewayStatus.account?.userId !== resume.account ||
+         gatewayStatus.controllerId !== resume.controller))) {
+      cancelResume();
+      setNotice('自动重连已停止，请确认设备后重新连接。');
+      return;
+    }
+    if (!gatewayStatus?.connectedToSignaling) return;
+    const {session} = resume;
+    const existing = gatewayStatus.activeSessions.find(s => s.sessionId === session.sessionId);
+    if (existing) {
+      if (resume.gatewayLost && existing.device.deviceId === session.device.deviceId) selectSession(existing.sessionId);
+      return;
+    }
+    if (resume.gatewayLost && (!gatewayStatus.gatewayId || gatewayStatus.gatewayId === resume.gateway)) {
+      // A temporary HTTP outage must not override an intentional disconnect or revocation.
+      cancelResume();
+      return;
+    }
+    const id = session.device.deviceId;
+    const listed = session.trusted ? savedHosts : devices;
+    if (!listed.some(device => device.deviceId === id && device.online)) return;
+    reconnecting.current = true;
+    const connection = session.trusted ? gatewayApi.connectTrusted(id, session.grantedScopes)
+      : gatewayApi.connectOwned(id, session.grantedScopes);
+    void connection.then(async next => {
+      if (resumeRef.current !== resume || Date.now() >= resume.until || next.device.deviceId !== id ||
+          next.grantedScopes.some(scope => !session.grantedScopes.includes(scope))) {
+        if (!next.reused) await gatewayApi.disconnect(next.sessionId);
+        return;
+      }
+      selectSession(next.sessionId);
+      setNotice('已重新连接 ' + next.device.name + '，此前的命令和输入不会重放。');
+      await refreshAll();
+    }).catch(() => {
+      if (resumeRef.current === resume) setNotice('暂时无法连接 ' + session.device.name + '，正在等待设备恢复。');
+    }).finally(() => { reconnecting.current = false; });
+  }, [resume, connecting, selectedSessionId, checkedAt, gatewayStatus, devices, savedHosts, cancelResume, selectSession, refreshAll]);
 
   function copyText(key: string, text: string, toastMsg?: string) {
-    void navigator.clipboard.writeText(text);
-    setCopiedKey(key);
-    if (toastMsg) setNotice(toastMsg);
-    window.setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1600);
+    void navigator.clipboard.writeText(text).then(() => {
+      setCopiedKey(key);
+      if (toastMsg) setNotice(toastMsg);
+      window.setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1600);
+    }).catch(() => setNotice('无法访问剪贴板，请检查权限。'));
   }
 
   async function handleSaveServerConfig(e: React.FormEvent) {
     e.preventDefault();
     if (!serverUrlDraft.trim()) return;
     try {
-      await gatewayApi.updateConfig(serverUrlDraft.trim(), ownerTokenDraft.trim());
+      cancelResume();
+      targetRef.current = null;
+      const result = await gatewayApi.updateConfig(serverUrlDraft.trim(), ownerTokenDraft.trim());
       setShowServerConfig(false);
-      setNotice(`信令中心已切换至 ${serverUrlDraft.trim()}`);
+      setOwnerTokenDraft('');
+      setNotice(result.connectionError || result.agentError || !result.connectedToSignaling
+        ? '设置已保存，连接尚未就绪，请打开诊断。' : '连接服务已切换');
       await refreshAll();
     } catch (err) {
       setNotice(`切换信令中心失败：${err instanceof Error ? err.message : String(err)}`);
@@ -365,7 +501,8 @@ export function App() {
           : await gatewayApi.loginAccount(accountUsername.trim(), accountPassword);
       setAccountPassword('');
       setShowAccountPanel(false);
-      setNotice(`已登录账号 ${res.account.displayName}（@${res.account.username}），本机已自动绑定`);
+      setNotice('已登录账号 ' + res.account.displayName +
+        (res.agentError || res.connectionError ? '，本机连接未就绪，请打开诊断。' : '，正在核对设备绑定。'));
       await refreshAll();
     } catch (err) {
       setNotice(`账号操作失败：${err instanceof Error ? err.message : String(err)}`);
@@ -377,9 +514,11 @@ export function App() {
   async function handleAccountLogout() {
     setAccountBusy(true);
     try {
-      await gatewayApi.logoutAccount();
+      cancelResume();
+      targetRef.current = null;
+      const result = await gatewayApi.logoutAccount();
       setShowAccountPanel(false);
-      setNotice('已退出账号并解绑本机');
+      setNotice(result.agentError ? '已退出账号，请在诊断中确认本机解绑状态。' : '已退出账号');
       await refreshAll();
     } catch (err) {
       setNotice(`退出失败：${err instanceof Error ? err.message : String(err)}`);
@@ -390,6 +529,8 @@ export function App() {
 
   async function handleQuickConnect(e: React.FormEvent) {
     e.preventDefault();
+    cancelResume();
+    const request = intent.current;
     setConnecting(true);
     setNotice('正在连接…');
     try {
@@ -399,8 +540,8 @@ export function App() {
             pin: assistPinInput.trim(),
           })
         : await gatewayApi.connectQuick({ text: quickInput.trim() });
-      setSelectedSessionId(session.sessionId);
-      setSessionTab('desktop');
+      if (request !== intent.current) { await refreshAll(); return; }
+      selectSession(session.sessionId);
       setQuickInput('');
       setAssistCodeInput('');
       setAssistPinInput('');
@@ -414,12 +555,14 @@ export function App() {
   }
 
   async function handleConnectTrusted(host: SavedHostView) {
+    cancelResume();
+    const request = intent.current;
     setConnecting(true);
     setNotice(`正在连接 ${host.name}…`);
     try {
       const session = await gatewayApi.connectTrusted(host.deviceId);
-      setSelectedSessionId(session.sessionId);
-      setSessionTab('desktop');
+      if (request !== intent.current) { await refreshAll(); return; }
+      selectSession(session.sessionId);
       setNotice(`已连接 ${session.device.name}`);
       await refreshAll();
     } catch (err) {
@@ -430,12 +573,14 @@ export function App() {
   }
 
   async function handleConnectOwned(deviceId: string) {
+    cancelResume();
+    const request = intent.current;
     setConnecting(true);
     setNotice(null);
     try {
       const session = await gatewayApi.connectOwned(deviceId);
-      setSelectedSessionId(session.sessionId);
-      setSessionTab('desktop');
+      if (request !== intent.current) { await refreshAll(); return; }
+      selectSession(session.sessionId);
       setNotice(`已连接 ${session.device.name}`);
       await refreshAll();
     } catch (err) {
@@ -477,6 +622,24 @@ export function App() {
     }
   }
 
+  async function renewAssist(pin?: string) {
+    if (renewingCode) return;
+    setRenewingCode(true);
+    try {
+      const response = pin ? await gatewayApi.setLocalAssistPin(pin) : await gatewayApi.refreshLocalAssist();
+      if (!response.ok) throw Error('unconfirmed');
+      setCustomPinOpen(false);
+      setCustomPinDraft('');
+      setCopiedKey(null);
+      setNotice(pin ? '本机验证码已更新' : '已刷新识别码');
+    } catch {
+      setNotice('连接服务未确认新识别码，请检查网络后重试。');
+    } finally {
+      await refreshAll();
+      setRenewingCode(false);
+    }
+  }
+
   async function handleSaveCustomPin(e: React.FormEvent) {
     e.preventDefault();
     const cleaned = customPinDraft.replace(/\D/g, '');
@@ -484,15 +647,7 @@ export function App() {
       setNotice('验证码必须是 6 位数字');
       return;
     }
-    try {
-      await gatewayApi.setLocalAssistPin(cleaned);
-      setCustomPinOpen(false);
-      setCustomPinDraft('');
-      setNotice(`本机验证码已更新为 ${cleaned}`);
-      await refreshAll();
-    } catch (err) {
-      setNotice(`更新验证码失败：${err instanceof Error ? err.message : String(err)}`);
-    }
+    await renewAssist(cleaned);
   }
 
   async function handleWakeOfflineDevice(dev: DeviceInfo) {
@@ -501,13 +656,28 @@ export function App() {
       setNotice(`设备 ${dev.name} 尚未记录 MAC 地址，无法发送 WOL 魔术包。`);
       return;
     }
-    const relaySession = activeSessions.find((s) => s.device.online && s.device.deviceId !== dev.deviceId);
-    if (!relaySession) {
-      setNotice(`请先连接同局域网内的任意一台在线主机，再点击唤醒 ${dev.name} (${mac})。`);
+    const relaySession = activeSession;
+    if (!/^(?:[0-9A-F]{2}[:-]){5}[0-9A-F]{2}$/i.test(mac) || /^(00|ff)([:-]\1){5}$/i.test(mac)) {
+      setNotice('目标网卡地址无效，请在该电脑在线时刷新设备信息');
       return;
     }
+    if (!relaySession || !relaySession.device.online || relaySession.device.deviceId === dev.deviceId ||
+        relaySession.device.mode !== 'owned' || !relaySession.grantedScopes.includes('shell_exec') ||
+        !devices.some(d => d.deviceId === relaySession.device.deviceId)) {
+      setNotice(`请先选中同局域网内、已授权唤醒操作的自有主机，再点击唤醒 ${dev.name} (${mac})。`);
+      return;
+    }
+    const lan = (device: DeviceInfo) => device.endpoints.filter(e => e.kind === 'ipv4_lan').map(e => e.host);
+    const local = lan(relaySession.device);
+    const target = lan(dev);
+    const hint = local.some(a => target.some(b => a.split('.').slice(0, 3).join('.') === b.split('.').slice(0, 3).join('.')))
+      ? '上次记录的局域网地址前三段一致，仍需确认处于同一广播域。'
+      : '无法确认两端处于同一局域网，跨路由可能失败。';
+    if (!window.confirm('通过 ' + relaySession.device.name + ' 唤醒 ' + dev.name + '？\n' + hint +
+        '\n请确认目标电脑已启用网卡唤醒并保持供电。发送成功不代表已开机。')) return;
     try {
       const res = await gatewayApi.sendWol(relaySession.sessionId, mac);
+      if (!res.sent) throw new Error('中转设备未确认发送');
       setNotice(`已通过 ${relaySession.device.name} 向 ${dev.name} (${res.mac}) 发送 WOL 唤醒包`);
     } catch (err) {
       setNotice(`WOL 发送失败：${err instanceof Error ? err.message : String(err)}`);
@@ -516,105 +686,12 @@ export function App() {
 
   async function handleDisconnect(sessionId: string) {
     try {
+      if (targetRef.current?.session.sessionId === sessionId) targetRef.current = null;
       await gatewayApi.disconnect(sessionId);
-      if (selectedSessionId === sessionId) setSelectedSessionId(null);
-      setStreamReport(null);
+      setSelectedSessionId(prev => prev === sessionId ? null : prev);
       await refreshAll();
     } catch (err) {
       setNotice(`断开失败：${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
-  async function handleLaunchStream() {
-    if (!activeSession) return;
-    const preset = STREAM_PRESETS.find((p) => p.id === selectedPreset) ?? STREAM_PRESETS[0];
-    setStreamInfo('正在探测 IPv6 / 虚拟局域网路径与 Apollo 虚拟屏...');
-    try {
-      const res = await gatewayApi.launchStream(activeSession.sessionId, {
-        width: preset.width,
-        height: preset.height,
-        fps: preset.fps,
-        bitrateKbps: preset.bitrateKbps,
-        chroma444: preset.chroma444,
-        hdr: preset.hdr,
-        useVirtualDisplay: preset.useVirtualDisplay,
-        privacyScreen: preset.privacyScreen,
-      });
-      const artemisLine = res.prepare.artemisProfile
-        ? `Android Artemis DeepLink:\n${res.prepare.artemisProfile.deepLink}`
-        : '';
-      setStreamInfo(
-        [
-          `状态: ${res.launched ? '已拉起本机 Moonlight-QT' : '已生成最优连接方案（本机未检测到 Moonlight-QT，可手动执行以下命令）'}`,
-          `优选通道: ${res.prepare.recommendedEndpoint ? `${res.prepare.recommendedEndpoint.kind.toUpperCase()} -> ${res.prepare.recommendedEndpoint.host}:${res.prepare.recommendedEndpoint.port}` : '未发现直连端点（建议开启异地联机房间）'}`,
-          `Apollo 服务: ${res.prepare.stream.apolloRunning ? '运行中' : res.prepare.stream.apolloInstalled ? '已安装未启动' : '未安装'}`,
-          `Moonlight 启动命令:\n${res.command}`,
-          artemisLine,
-        ]
-          .filter(Boolean)
-          .join('\n\n'),
-      );
-    } catch (err) {
-      setStreamInfo(`串流准备失败：${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
-  async function handleInspectStreamStatus() {
-    if (!activeSession) return;
-    try {
-      const report = await gatewayApi.getStreamStatus(activeSession.sessionId);
-      setStreamReport(report);
-      setPrivacyEnabled(Boolean(report.stream.privacyScreenActive));
-    } catch (err) {
-      setNotice(`串流体检失败：${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
-  async function handleTogglePrivacy() {
-    if (!activeSession) return;
-    try {
-      const next = !privacyEnabled;
-      const res = await gatewayApi.setPrivacyScreen(activeSession.sessionId, next);
-      setPrivacyEnabled(res.enabled);
-      setNotice(`隐私屏状态已更新：${res.message}`);
-    } catch (err) {
-      setNotice(`切换隐私屏失败：${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
-  async function handleExec(e: React.FormEvent) {
-    e.preventDefault();
-    if (!activeSession || !cmdInput.trim()) return;
-    setRunningCmd(true);
-    const cmd = cmdInput.trim();
-    setTerminalLog((prev) => `${prev}\n$ [${shellKind}] ${cmd}\n`);
-    try {
-      const res = await gatewayApi.rpc(activeSession.sessionId, 'shell.exec', {
-        command: cmd,
-        shell: shellKind,
-      });
-      setTerminalLog(
-        (prev) =>
-          `${prev}${res.stdout}${res.stderr ? `\n[stderr]\n${res.stderr}` : ''}\n--- exit=${res.exitCode} (${res.durationMs}ms) ---\n`,
-      );
-    } catch (err) {
-      setTerminalLog((prev) => `${prev}[ERROR] ${err instanceof Error ? err.message : String(err)}\n`);
-    } finally {
-      setRunningCmd(false);
-    }
-  }
-
-  async function handleListFiles(targetPath = remoteDir) {
-    if (!activeSession) return;
-    setLoadingFiles(true);
-    try {
-      const res = await gatewayApi.rpc(activeSession.sessionId, 'fs.list', { path: targetPath });
-      setRemoteDir(res.path);
-      setRemoteEntries(res.entries);
-    } catch (err) {
-      setNotice(`列目录失败：${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setLoadingFiles(false);
     }
   }
 
@@ -625,6 +702,11 @@ export function App() {
     [devices, savedDeviceIds],
   );
 
+  const organizer = useDeviceOrganizer(JSON.stringify(['nexdesk.devices', gatewayStatus?.serverUrl,
+    gatewayStatus?.account?.userId ?? gatewayStatus?.controllerId]), [...savedHosts, ...ownedOnlyDevices]);
+  const visibleHosts = savedHosts.filter(organizer.matches);
+  const visibleOwned = ownedOnlyDevices.filter(organizer.matches);
+
   const navItems: Array<{ id: NavView; label: string; short: string; icon: React.ReactNode }> = [
     { id: 'remote', label: '远程控制', short: '远控', icon: <MonitorPlay size={16} /> },
     { id: 'mesh', label: '异地游戏联机', short: '联机', icon: <Gamepad2 size={16} /> },
@@ -634,7 +716,7 @@ export function App() {
   ];
 
   const shareText =
-    localAgent?.assistCode && localAgent?.pin
+    codeReady && localAgent
       ? `NexDesk 识别码：${localAgent.assistCode}  验证码：${localAgent.pin}`
       : '';
 
@@ -652,7 +734,7 @@ export function App() {
         </div>
 
         <nav className="nav">
-          {navItems.map((item) => (
+          {navItems.filter(item => professional || item.id === 'remote' || item.id === 'mesh').map((item) => (
             <button
               key={item.id}
               className={`nav-item ${view === item.id ? 'active' : ''}`}
@@ -673,19 +755,25 @@ export function App() {
         </nav>
 
         <div className="rail-footer">
+          <button className="btn" onClick={() => {
+            if (professional && view !== 'mesh') setView('remote');
+            setShowServerConfig(false);
+            localStorage.setItem('nexdesk.view', professional ? 'simple' : 'pro');
+            setProfessional(!professional);
+          }}><Settings size={14} />{professional ? '返回普通模式' : '专业模式'}</button>
           <div className="health-row">
             <span>
               <span className={`dot ${gatewayStatus?.connectedToSignaling ? 'ok' : 'off'}`} />
-              信令中心
+              {professional ? '信令中心' : '连接服务'}
             </span>
             <span className="mono">{gatewayStatus?.connectedToSignaling ? 'ONLINE' : 'OFFLINE'}</span>
           </div>
           <div className="health-row">
             <span>
-              <span className={`dot ${localAgent?.online ? 'ok' : 'off'}`} />
+              <span className={`dot ${codeReady ? 'ok' : 'off'}`} />
               本机识别码
             </span>
-            <span className="mono">{localAgent?.online ? 'READY' : 'OFF'}</span>
+            <span className="mono">{codeReady ? 'READY' : assistPaused ? '暂停' : assistState === 'locked' ? '已锁定' : 'OFF'}</span>
           </div>
           <div className="health-row">
             <span>
@@ -711,7 +799,7 @@ export function App() {
               {view === 'mobile-deploy' && '移动与打包'}
               {view === 'telemetry' && '审计日志'}
             </span>
-            <button
+            {professional && <button
               className="pill mono clickable"
               onClick={() => setShowServerConfig((v) => !v)}
               title="点击切换自有域名信令中心地址与密钥"
@@ -719,7 +807,7 @@ export function App() {
               <Globe size={12} />
               {gatewayStatus?.serverUrl || '未配置信令中心'}
               <Settings size={11} />
-            </button>
+            </button>}
             <button
               className={`pill clickable ${gatewayStatus?.account ? 'cyan' : ''}`}
               onClick={() => void openAccountPanel()}
@@ -729,7 +817,7 @@ export function App() {
               {gatewayStatus?.account ? gatewayStatus.account.displayName : '登录账号'}
             </button>
             <button
-              className={`pill clickable ${!localAgent?.online || !gatewayStatus?.connectedToSignaling || gatewayError ? 'amber' : ''}`}
+              className={`pill clickable ${(!codeReady && !assistPaused) || gatewayError ? 'amber' : ''}`}
               onClick={() => {
                 const next = !showDiagnostics;
                 setShowDiagnostics(next);
@@ -761,6 +849,8 @@ export function App() {
           {showDiagnostics && (
             <RemoteDiagnosticsPanel
               api={gatewayApi}
+              gatewayId={gatewayStatus?.connectedToSignaling ? gatewayStatus.gatewayId : undefined}
+              session={activeSession}
               diagnostics={remoteDiag}
               loading={diagLoading}
               onRefresh={runRemoteDiag}
@@ -770,17 +860,22 @@ export function App() {
             />
           )}
 
+          {!showAccountPanel && gatewayStatus?.connectedToSignaling && gatewayStatus.account && (
+            <AccountReminder key={gatewayStatus.serverUrl + gatewayStatus.account.userId}
+              api={gatewayApi} userId={gatewayStatus.account.userId} server={gatewayStatus.serverUrl}
+              open={() => void openAccountPanel()} />
+          )}
           {showAccountPanel && (
             <section className="panel">
               <div className="panel-head">
                 <div className="panel-title">
                   <UserCheck size={15} color="#34e8c6" />
-                  {gatewayStatus?.account ? '账号与自动绑定' : accountMode === 'register' ? '初始化本机账号' : '登录账号'}
+                  {gatewayStatus?.account ? '账号与自动绑定' : accountMode === 'register' ? '创建账号' : '登录账号'}
                 </div>
                 <span className="muted">
                   {gatewayStatus?.account
                     ? '同账号下的电脑与手机自动绑定，无需发码即可直连'
-                    : '账号仅保存在本机信令中心，不上传仓库'}
+                    : '账号由当前连接服务管理 · ' + (gatewayStatus?.serverUrl ?? '服务离线')}
                 </span>
               </div>
               {gatewayStatus?.account ? (
@@ -788,7 +883,7 @@ export function App() {
                   <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                     <span className="pill cyan">{gatewayStatus.account.displayName}</span>
                     <span className="muted mono">@{gatewayStatus.account.username}</span>
-                    <span className="pill blue">本机已自动绑定</span>
+                    <span className="pill blue">{bound ? '本机已绑定' : '本机绑定待确认'}</span>
                   </div>
                   <div style={{ display: 'flex', gap: 8 }}>
                     <button className="btn danger" disabled={accountBusy} onClick={() => void handleAccountLogout()}>
@@ -841,6 +936,7 @@ export function App() {
                   </button>
                 </form>
               )}
+              <AccountSecurity key={JSON.stringify([gatewayStatus?.serverUrl, gatewayStatus?.account?.userId])} server={gatewayStatus?.serverUrl ?? ''} api={gatewayApi} account={gatewayStatus?.account ?? null} />
             </section>
           )}
 
@@ -856,7 +952,7 @@ export function App() {
               <form className="config-bar" onSubmit={handleSaveServerConfig}>
                 <input
                   className="input mono"
-                  placeholder="wss://ctrl.your-domain.com/ws"
+                  placeholder="wss://signaling.example.com/ws"
                   value={serverUrlDraft}
                   onChange={(e) => setServerUrlDraft(e.target.value)}
                 />
@@ -904,11 +1000,12 @@ export function App() {
                       本机设备
                     </div>
                     <div style={{ display: 'flex', gap: 6 }}>
-                      {localAgent?.online && (
+                      {localAgent?.online && !assistPaused && (
                         <>
                           <button
                             className="btn"
                             style={{ padding: '5px 9px', fontSize: 11.5 }}
+                            disabled={!codeReady}
                             onClick={() => setCustomPinOpen((v) => !v)}
                           >
                             <KeyRound size={12} />
@@ -917,12 +1014,8 @@ export function App() {
                           <button
                             className="btn"
                             style={{ padding: '5px 9px', fontSize: 11.5 }}
-                            onClick={() =>
-                              void gatewayApi.refreshLocalAssist().then(() => {
-                                setNotice('已刷新识别码');
-                                void refreshAll();
-                              })
-                            }
+                            disabled={renewingCode}
+                            onClick={() => void renewAssist()}
                           >
                             <RefreshCw size={12} />
                             刷新
@@ -932,7 +1025,39 @@ export function App() {
                     </div>
                   </div>
 
-                  {localAgent?.online ? (
+                  {localAgent?.activeController && (
+                    <div className="incoming-banner">
+                      <div>
+                        <div style={{ fontWeight: 600, fontSize: 13 }}>
+                          {localAgent.activeController.label} 正在控制本机
+                        </div>
+                        <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
+                          {localAgent.activeSessionPinned ? '长期信任' : '单次授权'}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        {!localAgent.activeSessionPinned && (
+                          <button className="btn primary" onClick={() => void handlePinCurrentIncoming()}>
+                            <Pin size={13} />
+                            固定信任
+                          </button>
+                        )}
+                        <button
+                          className="btn danger"
+                          onClick={() =>
+                            void gatewayApi.revokeActiveAgentSession().then(() => {
+                              setNotice('已断开连接');
+                              void refreshAll();
+                            })
+                          }
+                        >
+                          <ShieldAlert size={13} />
+                          断开
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {codeReady && localAgent ? (
                     <>
                       <div className="uu-code-row">
                         <div>
@@ -945,6 +1070,9 @@ export function App() {
                         </div>
                       </div>
 
+                      {localAgent.expiresAt && <div className="muted" style={{marginTop: 6}}>
+                        本次识别码有效至 {new Date(localAgent.expiresAt).toLocaleTimeString()} · 仅分享给信任的人
+                      </div>}
                       {customPinOpen && (
                         <form className="inline-form" style={{ marginTop: 10 }} onSubmit={handleSaveCustomPin}>
                           <input
@@ -965,52 +1093,30 @@ export function App() {
                           className="btn primary"
                           style={{ flex: 1 }}
                           disabled={!shareText}
-                          onClick={() => copyText('self-code', shareText, '已复制识别码与验证码')}
+                          onClick={() => {
+                            if (localAgent.expiresAt && Date.now() >= localAgent.expiresAt) {
+                              setNotice('旧识别码已过期，正在获取新码。');
+                              void refreshAll();
+                              return;
+                            }
+                            copyText('self-code', shareText, '已复制识别码与验证码');
+                          }}
                         >
                           {copiedKey === 'self-code' ? <Check size={14} /> : <Copy size={14} />}
                           {copiedKey === 'self-code' ? '已复制' : '复制识别码与验证码'}
                         </button>
                       </div>
 
-                      {localAgent.activeController && (
-                        <div className="incoming-banner">
-                          <div>
-                            <div style={{ fontWeight: 600, fontSize: 13 }}>
-                              {localAgent.activeController.label} 正在控制本机
-                            </div>
-                            <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
-                              {localAgent.activeSessionPinned ? '长期信任' : '单次授权'}
-                            </div>
-                          </div>
-                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                            {!localAgent.activeSessionPinned && (
-                              <button className="btn primary" onClick={() => void handlePinCurrentIncoming()}>
-                                <Pin size={13} />
-                                固定信任
-                              </button>
-                            )}
-                            <button
-                              className="btn danger"
-                              onClick={() =>
-                                void gatewayApi.revokeActiveAgentSession().then(() => {
-                                  setNotice('已断开连接');
-                                  void refreshAll();
-                                })
-                              }
-                            >
-                              <ShieldAlert size={13} />
-                              断开
-                            </button>
-                          </div>
-                        </div>
-                      )}
+
                     </>
+                  ) : assistMessage ? (
+                    <p className={assistState === 'locked' ? 'banner-error' : 'muted'}>{assistMessage}</p>
                   ) : (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                       <div style={{ fontSize: 13, color: '#f5b947', fontWeight: 500 }}>
                         {localAgent?.lastError
                           ? `本机被控服务未就绪：${localAgent.lastError}`
-                          : '本机被控服务未连接（常见原因：安全软件拦截、旧进程占端口或刚切换过信令地址）'}
+                          : '暂时无法提供有效识别码，请检查连接服务和本机诊断。'}
                       </div>
                       {remoteDiag?.checks
                         .filter((c) => c.status === 'fail' || c.status === 'warn')
@@ -1115,211 +1221,25 @@ export function App() {
                 </section>
               </div>
 
-              {/* Active Remote Desktop Session Workspace (Auto-opens on connect!) */}
-              {activeSession && (
-                <section className="panel session-stage-panel">
-                  <div className="panel-head" style={{ marginBottom: 10 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                      {activeSessions.length > 1 && (
-                        <select
-                          className="select"
-                          value={activeSession.sessionId}
-                          onChange={(e) => setSelectedSessionId(e.target.value)}
-                        >
-                          {activeSessions.map((s) => (
-                            <option key={s.sessionId} value={s.sessionId}>
-                              {s.device.name}
-                            </option>
-                          ))}
-                        </select>
-                      )}
-                      <div className="panel-title">
-                        <MonitorPlay size={16} color="#34e8c6" />
-                        正在控制：{activeSession.device.name}
-                      </div>
-                      <span className={`pill ${formatTransportBadge(activeSession).tone} mono`}>
-                        <Wifi size={11} />
-                        {formatTransportBadge(activeSession).label}
-                      </span>
-                      {activeSession.trusted && (
-                        <span className="pill cyan">
-                          <Pin size={11} />
-                          固定长期信任
-                        </span>
-                      )}
-                    </div>
-
-                    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                      <div className="tabs" style={{ marginBottom: 0 }}>
-                        <button
-                          className={`tab ${sessionTab === 'desktop' ? 'active' : ''}`}
-                          onClick={() => setSessionTab('desktop')}
-                        >
-                          <MonitorPlay size={13} />
-                          实时桌面
-                        </button>
-                        <button
-                          className={`tab ${sessionTab === 'stream' ? 'active' : ''}`}
-                          onClick={() => setSessionTab('stream')}
-                        >
-                          <Zap size={13} />
-                          144Hz 串流
-                        </button>
-                        <button
-                          className={`tab ${sessionTab === 'terminal' ? 'active' : ''}`}
-                          onClick={() => setSessionTab('terminal')}
-                        >
-                          <Terminal size={13} />
-                          远程终端
-                        </button>
-                        <button
-                          className={`tab ${sessionTab === 'files' ? 'active' : ''}`}
-                          onClick={() => {
-                            setSessionTab('files');
-                            void handleListFiles();
-                          }}
-                        >
-                          <FolderOpen size={13} />
-                          文件管理
-                        </button>
-                      </div>
-                      <button
-                        className="btn danger"
-                        onClick={() => void handleDisconnect(activeSession.sessionId)}
-                      >
-                        <Power size={13} />
-                        断开
-                      </button>
-                    </div>
-                  </div>
-
-                  {sessionTab === 'desktop' && (
-                    <RemoteDesktopCanvas
-                      api={gatewayApi}
-                      session={activeSession}
-                      privacyEnabled={privacyEnabled}
-                      onTogglePrivacy={() => void handleTogglePrivacy()}
-                      onOpenHighRefresh={() => setSessionTab('stream')}
-                      onNotice={showNotice}
-                    />
-                  )}
-
-                  {sessionTab === 'stream' && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                      <div className="preset-grid">
-                        {STREAM_PRESETS.map((preset) => (
-                          <div
-                            key={preset.id}
-                            className={`preset-card ${selectedPreset === preset.id ? 'selected' : ''}`}
-                            onClick={() => setSelectedPreset(preset.id)}
-                          >
-                            <div className="preset-title">{preset.title}</div>
-                            <div className="preset-desc">{preset.desc}</div>
-                          </div>
-                        ))}
-                      </div>
-                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                        <button className="btn primary" onClick={() => void handleLaunchStream()}>
-                          <MonitorPlay size={15} />
-                          拉起 Moonlight / 生成 Artemis 串流方案
-                        </button>
-                        <button className="btn" onClick={() => void handleInspectStreamStatus()}>
-                          <RefreshCw size={14} />
-                          远端串流体检
-                        </button>
-                        <button className="btn" onClick={() => void handleTogglePrivacy()}>
-                          {privacyEnabled ? '恢复远端显示器' : '开启隐私黑屏'}
-                        </button>
-                      </div>
-                      {streamReport && (
-                        <div className="status-grid">
-                          <div className="status-item">
-                            <span className="muted">Apollo 宿主</span>
-                            <strong className="mono">
-                              {streamReport.stream.apolloRunning
-                                ? '运行中'
-                                : streamReport.stream.apolloInstalled
-                                  ? '已安装未启动'
-                                  : '未安装'}
-                            </strong>
-                          </div>
-                          <div className="status-item">
-                            <span className="muted">虚拟屏 / 防火墙</span>
-                            <strong className="mono">
-                              {streamReport.stream.virtualDisplayAvailable ? '虚拟屏就绪' : '待装'} ·{' '}
-                              {streamReport.firewallReady ? '防火墙已放行' : '未确认'}
-                            </strong>
-                          </div>
-                          <div className="status-item">
-                            <span className="muted">可用直连端点</span>
-                            <strong className="mono">{streamReport.endpoints.length} 条</strong>
-                          </div>
-                        </div>
-                      )}
-                      {streamInfo && <pre className="code-block mono">{streamInfo}</pre>}
-                    </div>
-                  )}
-
-                  {sessionTab === 'terminal' && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                      <form className="terminal-bar" onSubmit={handleExec}>
-                        <select
-                          className="select mono"
-                          value={shellKind}
-                          onChange={(e) => setShellKind(e.target.value as 'pwsh' | 'powershell' | 'cmd')}
-                        >
-                          <option value="pwsh">pwsh</option>
-                          <option value="powershell">powershell</option>
-                          <option value="cmd">cmd</option>
-                        </select>
-                        <input
-                          className="input mono"
-                          value={cmdInput}
-                          onChange={(e) => setCmdInput(e.target.value)}
-                          placeholder="输入远端命令..."
-                        />
-                        <button className="btn primary" type="submit" disabled={runningCmd}>
-                          {runningCmd ? '执行中...' : '执行'}
-                        </button>
-                      </form>
-                      <pre className="terminal-output mono">
-                        {terminalLog || '输入 PowerShell / CMD 命令后在此实时回显（默认启用安全护栏）。'}
-                      </pre>
-                    </div>
-                  )}
-
-                  {sessionTab === 'files' && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                      <div className="inline-form">
-                        <input
-                          className="input mono"
-                          value={remoteDir}
-                          onChange={(e) => setRemoteDir(e.target.value)}
-                        />
-                        <button className="btn primary" onClick={() => void handleListFiles()} disabled={loadingFiles}>
-                          {loadingFiles ? '读取中...' : '打开目录'}
-                        </button>
-                      </div>
-                      <div className="file-list">
-                        {remoteEntries.map((entry) => (
-                          <div
-                            key={entry.path}
-                            className="file-row mono"
-                            style={{ cursor: entry.isDir ? 'pointer' : 'default' }}
-                            onClick={() => entry.isDir && void handleListFiles(entry.path)}
-                          >
-                            <span>{entry.isDir ? `📁 ${entry.name}` : `📄 ${entry.name}`}</span>
-                            <span className="muted">
-                              {entry.isDir ? 'DIR' : `${Math.max(1, Math.round(entry.size / 1024))} KB`}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+              {resume && <div className="panel">
+                正在等待 {resume.session.device.name} 恢复连接（最多 3 分钟）
+                <button className="btn" onClick={cancelResume}>取消重连</button>
+              </div>}
+              {!activeSession && activeSessions.length > 0 && (
+                <section className="panel">
+                  <h3>请选择要控制的设备</h3>
+                  {activeSessions.map(s => <button className="btn" key={s.sessionId} onClick={() => selectSession(s.sessionId)}>
+                    {s.device.name} · {s.device.deviceId.slice(-6)}
+                  </button>)}
                 </section>
               )}
+              {activeSessions.map(session => (
+                <SessionWorkspace key={session.sessionId} activeSession={session} activeSessions={activeSessions}
+                  selected={activeSession === session} setSelectedSessionId={selectSession}
+                  professional={professional} handleDisconnect={handleDisconnect} />
+              ))}
 
+              {organizer.toolbar}
               {/* Pinned Trusted Hosts + Owned Devices Matrix */}
               <div className="console-split">
                 {/* Left: Persistent Trusted Hosts ("固定设备，免发码一键直连") */}
@@ -1329,7 +1249,7 @@ export function App() {
                       <Pin size={15} color="#34e8c6" />
                       固定设备
                     </div>
-                    <span className="muted mono">{savedHosts.length} 台</span>
+                    <span className="muted mono">{visibleHosts.length} 台</span>
                   </div>
                   <div className="device-list">
                     {savedHosts.length === 0 && (
@@ -1337,10 +1257,11 @@ export function App() {
                         暂无固定设备
                       </div>
                     )}
-                    {savedHosts.map((host) => {
+                    {visibleHosts.map((host) => {
                       const existing = activeSessions.find((s) => s.device.deviceId === host.deviceId);
                       return (
                         <div key={host.deviceId} className={`device-card ${existing ? 'connected' : ''}`}>
+                          {organizer.card(host)}
                           <div className="device-card-top">
                             <div>
                               <div className="device-name">{host.name}</div>
@@ -1368,11 +1289,10 @@ export function App() {
                                   className="btn primary"
                                   style={{ flex: 1 }}
                                   onClick={() => {
-                                    setSelectedSessionId(existing.sessionId);
-                                    setSessionTab('desktop');
+                                    selectSession(existing.sessionId);
                                   }}
                                 >
-                                  切到实时画面
+                                  切到此设备
                                 </button>
                                 <button
                                   className="btn danger"
@@ -1427,7 +1347,7 @@ export function App() {
                         <Cpu size={15} color="#4ea1ff" />
                         {gatewayStatus?.account ? `我的设备 · ${gatewayStatus.account.displayName}` : '自有设备'}
                       </div>
-                      <span className="muted mono">{ownedOnlyDevices.length} 台</span>
+                      <span className="muted mono">{visibleOwned.length} 台</span>
                     </div>
                     <div className="device-list">
                       {ownedOnlyDevices.length === 0 && (
@@ -1437,11 +1357,12 @@ export function App() {
                             : '点击顶部「登录账号」后，名下多台电脑和手机会自动绑定到这里，点一下即可免码直连'}
                         </div>
                       )}
-                      {ownedOnlyDevices.map((dev) => {
+                      {visibleOwned.map((dev) => {
                         const existing = activeSessions.find((s) => s.device.deviceId === dev.deviceId);
                         const hasMac = Boolean(dev.macAddresses && dev.macAddresses.length > 0);
                         return (
                           <div key={dev.deviceId} className={`device-card ${existing ? 'connected' : ''}`}>
+                            {organizer.card(dev)}
                             <div className="device-card-top">
                               <div>
                                 <div className="device-name">{dev.name}</div>
@@ -1460,7 +1381,7 @@ export function App() {
                               {dev.endpoints.some((e) => e.kind === 'easytier') && (
                                 <span className="pill blue mono">Mesh</span>
                               )}
-                              {dev.stream.apolloRunning && <span className="pill blue">Apollo 144Hz</span>}
+                              {dev.stream.apolloRunning && <span className="pill blue">串流服务在线</span>}
                             </div>
                             <div style={{ display: 'flex', gap: 8 }}>
                               {existing ? (
@@ -1468,9 +1389,9 @@ export function App() {
                                   <button
                                     className="btn primary"
                                     style={{ flex: 1 }}
-                                    onClick={() => setSelectedSessionId(existing.sessionId)}
+                                    onClick={() => selectSession(existing.sessionId)}
                                   >
-                                    进入实时画面
+                                    切到此设备
                                   </button>
                                   <button
                                     className="btn danger"
@@ -1479,6 +1400,8 @@ export function App() {
                                     <Power size={14} />
                                   </button>
                                 </>
+                              ) : dev.hostname === 'boot-presence' ? (
+                                <BootStatus online={dev.online} />
                               ) : dev.online ? (
                                 <button
                                   className="btn primary"
@@ -1698,4 +1621,423 @@ powershell -ExecutionPolicy Bypass -File deploy/start-signaling-detached.ps1`}
       </nav>
     </div>
   );
+}
+
+
+function SessionWorkspace({activeSession, activeSessions, selected, setSelectedSessionId, handleDisconnect, professional}: {
+  activeSession: ActiveSessionView;
+  activeSessions: ActiveSessionView[];
+  selected: boolean;
+  setSelectedSessionId: (id: string) => void;
+  handleDisconnect: (id: string) => Promise<void>;
+  professional: boolean;
+}) {
+  const [sessionTab, setSessionTab] = useState<SessionTab>('desktop');
+  const [selectedPreset, setSelectedPreset] = useState<string>('code-444');
+  const [streamInfo, setStreamInfo] = useState<string>('');
+  const [streamReport, setStreamReport] = useState<StreamStatusReport | null>(null);
+  const [privacyEnabled, setPrivacyEnabled] = useState(false);
+
+  // Terminal state
+  const [shellKind, setShellKind] = useState<'pwsh' | 'powershell' | 'cmd'>('pwsh');
+  const [cmdInput, setCmdInput] = useState('Get-ComputerInfo | Select-Object CsName, OsName, OsVersion');
+  const [terminalLog, setTerminalLog] = useState<string>('');
+  const [runningCmd, setRunningCmd] = useState(false);
+
+  // File explorer
+  const [remoteDir, setRemoteDir] = useState('C:\\Users');
+  const [remoteEntries, setRemoteEntries] = useState<FsEntry[]>([]);
+  const [loadingFiles, setLoadingFiles] = useState(false);
+
+  const [notice, setNotice] = useState('');
+  const showNotice = useCallback((text: string) => setNotice(text), []);
+  const listVersion = React.useRef(0);
+  const [openedDir, setOpenedDir] = useState('');
+  const [transfer, setTransfer] = useState('');
+  const inFlight = React.useRef<AbortController | null>(null);
+  useEffect(() => () => inFlight.current?.abort(), [selected, sessionTab]);
+
+  async function transferFile(item: File | FsEntry) {
+    if (inFlight.current) return;
+    const controller = new AbortController();
+    const {signal} = controller;
+    const id = activeSession.sessionId;
+    const progress = (n: number, size: number) => setTransfer(item.name + ' · ' + Math.floor(100 * n / (size || 1)) + '%');
+    inFlight.current = controller;
+    setTransfer(item.name + ' · 正在准备');
+    try {
+      if (item instanceof File) {
+        if (!openedDir || openedDir !== remoteDir) throw Error('请先打开目标目录');
+        if (remoteEntries.some(e => e.name.toLowerCase() === item.name.toLowerCase())) throw Error('已有同名文件，请先改名');
+        await upload(gatewayApi, id, openedDir, item, signal, progress);
+        setNotice('已上传并校验 ' + item.name);
+        if (!signal.aborted) await handleListFiles(openedDir);
+      } else {
+        const blob = await download(gatewayApi, id, item, signal, progress);
+        signal.throwIfAborted();
+        const anchor = document.createElement('a');
+        anchor.href = URL.createObjectURL(blob);
+        anchor.download = item.name;
+        anchor.click();
+        window.setTimeout(() => URL.revokeObjectURL(anchor.href), 60000);
+        setNotice('分片校验通过，已请求保存 ' + item.name);
+      }
+    } catch (err) {
+      setNotice(signal.aborted ? '已停止传输' : '传输失败，' + (err instanceof Error ? err.message : String(err)));
+    } finally {
+      inFlight.current = null;
+      setTransfer('');
+    }
+  }
+  useEffect(() => {
+    if (!professional && sessionTab === 'terminal') setSessionTab('desktop');
+  }, [professional, sessionTab]);
+  async function handleLaunchStream() {
+    if (!activeSession) return;
+    const preset = STREAM_PRESETS.find((p) => p.id === selectedPreset) ?? STREAM_PRESETS[0];
+    setStreamInfo('正在探测 IPv6 / 虚拟局域网路径与 Apollo 虚拟屏...');
+    try {
+      const res = await gatewayApi.launchStream(activeSession.sessionId, {
+        width: preset.width,
+        height: preset.height,
+        fps: preset.fps,
+        bitrateKbps: preset.bitrateKbps,
+        chroma444: preset.chroma444,
+        hdr: preset.hdr,
+        useVirtualDisplay: preset.useVirtualDisplay,
+        privacyScreen: preset.privacyScreen,
+      });
+      const artemisLine = res.prepare.artemisProfile
+        ? `Android Artemis DeepLink:\n${res.prepare.artemisProfile.deepLink}`
+        : '';
+      setStreamInfo(
+        [
+          `状态: ${res.launched ? '已拉起本机 Moonlight-QT' : '已生成最优连接方案（本机未检测到 Moonlight-QT，可手动执行以下命令）'}`,
+          `优选通道: ${res.prepare.recommendedEndpoint ? `${res.prepare.recommendedEndpoint.kind.toUpperCase()} -> ${res.prepare.recommendedEndpoint.host}:${res.prepare.recommendedEndpoint.port}` : '未发现直连端点（建议开启异地联机房间）'}`,
+          `Apollo 服务: ${res.prepare.stream.apolloRunning ? '运行中' : res.prepare.stream.apolloInstalled ? '已安装未启动' : '未安装'}`,
+          `Moonlight 启动命令:\n${res.command}`,
+          res.prepare.reason,
+          res.prepare.artemisProfile && ('请求上限 ' + res.prepare.artemisProfile.fps + ' fps · ' + res.prepare.artemisProfile.bitrateKbps + ' kbps'),
+          artemisLine,
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+      );
+    } catch (err) {
+      setStreamInfo(`串流准备失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function handleInspectStreamStatus() {
+    if (!activeSession) return;
+    try {
+      const report = await gatewayApi.getStreamStatus(activeSession.sessionId);
+      setStreamReport(report);
+    } catch (err) {
+      setNotice(`串流体检失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function handleTogglePrivacy() {
+    if (!activeSession) return;
+    try {
+      const next = !privacyEnabled;
+      const res = await gatewayApi.setPrivacyScreen(activeSession.sessionId, next);
+      setPrivacyEnabled(res.enabled);
+      setNotice(`显示器请求结果：${res.message}`);
+    } catch (err) {
+      setNotice(`显示器请求失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function handleExec(e: React.FormEvent) {
+    e.preventDefault();
+    if (!activeSession || !cmdInput.trim() || runningCmd) return;
+    setRunningCmd(true);
+    const cmd = cmdInput.trim();
+    setTerminalLog((prev) => `${prev}\n$ [${shellKind}] ${cmd}\n`);
+    try {
+      const res = await gatewayApi.rpc(activeSession.sessionId, 'shell.exec', {
+        command: cmd,
+        shell: shellKind,
+      });
+      setTerminalLog(
+        (prev) =>
+          `${prev}${res.stdout}${res.stderr ? `\n[stderr]\n${res.stderr}` : ''}\n--- exit=${res.exitCode} (${res.durationMs}ms) ---\n`,
+      );
+    } catch (err) {
+      setTerminalLog((prev) => `${prev}[ERROR] ${err instanceof Error ? err.message : String(err)}\n`);
+    } finally {
+      setRunningCmd(false);
+    }
+  }
+
+  async function handleListFiles(targetPath = remoteDir) {
+    if (!activeSession) return;
+    const version = ++listVersion.current;
+    setLoadingFiles(true);
+    try {
+      const res = await gatewayApi.rpc(activeSession.sessionId, 'fs.list', { path: targetPath });
+      if (version !== listVersion.current) return;
+      setOpenedDir(res.path);
+      setRemoteDir(res.path);
+      setRemoteEntries(res.entries);
+    } catch (err) {
+      if (version === listVersion.current) setNotice(`列目录失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      if (version === listVersion.current) setLoadingFiles(false);
+    }
+  }
+
+  if (!selected) return null;
+  return (
+    <section className="panel session-stage-panel">
+      {notice && <button className="btn" onClick={() => setNotice('')}>{notice} ×</button>}
+      <div className="panel-head" style={{ marginBottom: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          {activeSessions.length > 1 && (
+            <select
+              className="select"
+              value={activeSession.sessionId}
+              onChange={(e) => setSelectedSessionId(e.target.value)}
+            >
+              {activeSessions.map((s) => (
+                <option key={s.sessionId} value={s.sessionId}>
+                  {s.device.name} · {s.device.deviceId.slice(-6)}
+                </option>
+              ))}
+            </select>
+          )}
+          <div className="panel-title">
+            <MonitorPlay size={16} color="#34e8c6" />
+            正在控制：{activeSession.device.name} · {activeSession.device.deviceId.slice(-6)}
+          </div>
+          <span className={`pill ${formatTransportBadge(activeSession).tone} mono`}>
+            <Wifi size={11} />
+            {formatTransportBadge(activeSession).label}
+          </span>
+          {professional && activeSession.measured && (
+            <span className="muted" title="连接时短时采样，探测超时不等于实际丢包率">
+              估算 {activeSession.measured.mbps} Mbps · 探测未响应 {activeSession.measured.missed}/3
+            </span>
+          )}
+          {activeSession.trusted && (
+            <span className="pill cyan">
+              <Pin size={11} />
+              固定长期信任
+            </span>
+          )}
+        </div>
+
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <div className="tabs" style={{ marginBottom: 0 }}>
+            <button
+              className={`tab ${sessionTab === 'desktop' ? 'active' : ''}`}
+              onClick={() => setSessionTab('desktop')}
+            >
+              <MonitorPlay size={13} />
+              实时桌面
+            </button>
+            <button
+              className={`tab ${sessionTab === 'stream' ? 'active' : ''}`}
+              onClick={() => setSessionTab('stream')}
+            >
+              <Zap size={13} />
+              高刷串流
+            </button>
+            {professional && <button
+              className={`tab ${sessionTab === 'terminal' ? 'active' : ''}`}
+              onClick={() => setSessionTab('terminal')}
+            >
+              <Terminal size={13} />
+              远程终端
+            </button>}
+            <button
+              className={`tab ${sessionTab === 'files' ? 'active' : ''}`}
+              onClick={() => {
+                setSessionTab('files');
+                void handleListFiles();
+              }}
+            >
+              <FolderOpen size={13} />
+              文件管理
+            </button>
+          </div>
+          <button
+            className="btn danger"
+            onClick={() => void handleDisconnect(activeSession.sessionId)}
+          >
+            <Power size={13} />
+            断开
+          </button>
+        </div>
+      </div>
+
+      {sessionTab === 'desktop' && (
+        <>
+        <RemoteSystemAudio key={activeSession.sessionId} api={gatewayApi} session={activeSession} />
+        {activeSession.grantedScopes.includes('input_control') && <ClipboardSync api={gatewayApi} id={activeSession.sessionId} onNotice={showNotice} />}
+        <RemoteDesktopCanvas
+          api={gatewayApi}
+          session={activeSession}
+          privacyEnabled={privacyEnabled}
+          onTogglePrivacy={() => void handleTogglePrivacy()}
+          onOpenHighRefresh={() => setSessionTab('stream')}
+          onNotice={showNotice}
+        />
+        </>
+      )}
+
+      {sessionTab === 'stream' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div className="preset-grid">
+            {STREAM_PRESETS.map((preset) => (
+              <div
+                key={preset.id}
+                className={`preset-card ${selectedPreset === preset.id ? 'selected' : ''}`}
+                onClick={() => setSelectedPreset(preset.id)}
+              >
+                <div className="preset-title">{preset.title}</div>
+                <div className="preset-desc">{preset.desc}</div>
+              </div>
+            ))}
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button className="btn primary" onClick={() => void handleLaunchStream()}>
+              <MonitorPlay size={15} />
+              拉起 Moonlight / 生成 Artemis 串流方案
+            </button>
+            <button className="btn" onClick={() => void handleInspectStreamStatus()}>
+              <RefreshCw size={14} />
+              远端串流体检
+            </button>
+            <button className="btn" onClick={() => void handleTogglePrivacy()}>
+              {privacyEnabled ? '请求唤醒显示器' : '请求显示器熄屏'}
+            </button>
+          </div>
+          {streamReport && (
+            <div className="status-grid">
+              <div className="status-item">
+                <span className="muted">Apollo 宿主</span>
+                <strong className="mono">
+                  {streamReport.stream.apolloRunning
+                    ? '运行中'
+                    : streamReport.stream.apolloInstalled
+                      ? '已安装未启动'
+                      : '未安装'}
+                </strong>
+              </div>
+              <div className="status-item">
+                <span className="muted">虚拟屏 / 防火墙</span>
+                <strong className="mono">
+                  {streamReport.displays.some(d => d.isVirtual) ? '虚拟屏已激活' : streamReport.stream.virtualDisplayAvailable ? '支持，未激活' : '未检测到'} ·{' '}
+                  {streamReport.firewallReady ? '防火墙已放行' : '未确认'}
+                </strong>
+              </div>
+              <div className="status-item">
+                <span className="muted">可用直连端点</span>
+                <strong className="mono">{streamReport.endpoints.length} 条</strong>
+              </div>
+            </div>
+          )}
+          {streamInfo && <pre className="code-block mono">{streamInfo}</pre>}
+        </div>
+      )}
+
+      {professional && sessionTab === 'terminal' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <form className="terminal-bar" onSubmit={handleExec}>
+            <select
+              className="select mono"
+              value={shellKind}
+              onChange={(e) => setShellKind(e.target.value as 'pwsh' | 'powershell' | 'cmd')}
+            >
+              <option value="pwsh">pwsh</option>
+              <option value="powershell">powershell</option>
+              <option value="cmd">cmd</option>
+            </select>
+            <input
+              className="input mono"
+              value={cmdInput}
+              onChange={(e) => setCmdInput(e.target.value)}
+              placeholder="输入远端命令..."
+            />
+            <button className="btn primary" type="submit" disabled={runningCmd}>
+              {runningCmd ? '执行中...' : '执行'}
+            </button>
+          </form>
+          <pre className="terminal-output mono">
+            {terminalLog || '输入 PowerShell / CMD 命令后在此实时回显（默认启用安全护栏）。'}
+          </pre>
+        </div>
+      )}
+
+      {sessionTab === 'files' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div className="inline-form">
+            <input
+              className="input mono"
+              aria-label="远端目录"
+              onKeyDown={e => { if (e.key === 'Enter') void handleListFiles(); }}
+              value={remoteDir}
+              disabled={!!transfer || loadingFiles} onChange={(e) => setRemoteDir(e.target.value)}
+            />
+            <button className="btn primary" onClick={() => void handleListFiles()} disabled={loadingFiles || !!transfer}>
+              {loadingFiles ? '读取中...' : '打开目录'}
+            </button>
+          </div>
+          <div className="inline-form">
+            <label className="btn">上传文件
+              <input type="file" hidden disabled={!!transfer || loadingFiles || !openedDir || remoteDir !== openedDir}
+                onChange={event => {
+                  const file = event.currentTarget.files?.[0];
+                  event.currentTarget.value = '';
+                  if (file) void transferFile(file);
+                }} />
+            </label>
+            <span className="muted" role="status">{transfer || '单文件最大 256 MiB · 同名文件不会被覆盖'}</span>
+            {transfer && <button className="btn" onClick={() => inFlight.current?.abort()}>取消</button>}
+          </div>
+          {openedDir && <span className="muted mono">当前目录 · {openedDir}</span>}
+          <div className="file-list">
+            {openedDir && !loadingFiles && !remoteEntries.length && <div className="file-row muted">文件夹为空</div>}
+            {remoteEntries.map((entry) => (
+              <div
+                key={entry.path}
+                className="file-row mono"
+                role={entry.isDir ? 'button' : undefined}
+                tabIndex={entry.isDir ? 0 : undefined}
+                onKeyDown={e => { if (!transfer && entry.isDir && e.key === 'Enter') void handleListFiles(entry.path); }}
+                style={{ cursor: entry.isDir ? 'pointer' : 'default' }}
+                onClick={() => !transfer && entry.isDir && void handleListFiles(entry.path)}
+              >
+                <span>{entry.isDir ? `📁 ${entry.name}` : `📄 ${entry.name}`}</span>
+                {!entry.isDir && <button className="btn" disabled={!!transfer || loadingFiles} onClick={() => void transferFile(entry)}>下载</button>}
+                <span className="muted">
+                  {entry.isDir ? '文件夹' : entry.size === 0 ? '0 KB' : `${Math.max(1, Math.round(entry.size / 1024))} KB`}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function BootStatus({online}: {online: boolean}) {
+  const bridge = (window as Window & {chrome?: {webview?: {postMessage: (text: string) => void}}}).chrome?.webview;
+  const [address, setAddress] = useState('');
+  if (!online) return <span className="muted">开机服务离线</span>;
+  return <div>
+    <span className="muted">系统在线 · 开机服务只报告状态</span>
+    {bridge && <details>
+      <summary>通过 Windows 远程桌面登录</summary>
+      <p>仅适用于已启用 Windows 远程桌面的电脑。请填写你确认过的可达地址，登录由 Windows 处理。</p>
+      <input className="input" aria-label="Windows 登录目标" value={address} maxLength={253}
+        onChange={e => setAddress(e.target.value)} placeholder="主机名或 IP 地址" />
+      <button className="btn" disabled={!address.trim()}
+        onClick={() => bridge.postMessage('nexdesk:windows-signin:' + address.trim())}>核对地址并打开</button>
+    </details>}
+  </div>;
 }

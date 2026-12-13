@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 using NexDesk.WinBridge.Cli;
 using NexDesk.WinBridge.Interop;
 using SharpGen.Runtime;
@@ -30,16 +31,20 @@ namespace NexDesk.WinBridge.Commands
 
         public static void Run(CommandLine args)
         {
-            args.EnsureOnly("display", "fps", "bitrate", "max-width");
+            args.EnsureOnly("display", "fps", "bitrate", "max-width", "test-pattern");
+            bool testPattern = args.OptionalBool("test-pattern", false);
             int display = args.OptionalInt("display", 0);
             int fps = args.OptionalInt("fps", 60);
             int bitrate = args.OptionalInt("bitrate", 8_000_000);
             int maxWidth = args.OptionalInt("max-width", 0);
-            if (fps is < 1 or > 60 || bitrate is < 100_000 or > 100_000_000 ||
+            if (fps is < 1 or > 144 || bitrate is < 100_000 or > 100_000_000 ||
                 maxWidth is < 0 or 1 or > 16_384)
                 throw new UsageException("Invalid fps, bitrate, or maximum width.");
+            if (testPattern && (args.Has("display") || args.Has("max-width")))
+                throw new UsageException("The offscreen test pattern is fixed at 1920x1080. Omit --display and --max-width.");
 
             var control = new StreamControl();
+            var watch = new Stopwatch();
             // The stream owns a synchronous capture thread. Read commands on a worker so
             // stdin and DXGI acquisition cannot block each other.
             _ = Task.Run(() =>
@@ -49,6 +54,8 @@ namespace NexDesk.WinBridge.Commands
                     while (Console.ReadLine() is string command && command.Trim() != "stop")
                     {
                         if (command.Trim() == "keyframe") Interlocked.Exchange(ref control.Keyframe, 1);
+                        if (testPattern && command.Trim() == "bench-clock")
+                            Console.Error.WriteLine(JsonSerializer.Serialize(new { benchClockMs = watch.Elapsed.TotalMilliseconds }));
                     }
                 }
                 finally { control.Stopped = true; }
@@ -58,15 +65,15 @@ namespace NexDesk.WinBridge.Commands
             MFStartup().CheckError();
             try
             {
-                var watch = Stopwatch.StartNew();
+                watch.Start();
                 bool ready = false;
                 while (!control.Stopped)
                 {
                     try
                     {
-                        Capture(display, fps, bitrate, maxWidth, control, stdout, watch, ref ready);
+                        Capture(display, fps, bitrate, maxWidth, testPattern, control, stdout, watch, ref ready);
                     }
-                    catch (SharpGenException error) when (ready && IsTemporaryDuplicationFailure(error.ResultCode.Code))
+                    catch (SharpGenException error) when (!testPattern && ready && IsTemporaryDuplicationFailure(error.ResultCode.Code))
                     {
                         Thread.Sleep(200);
                     }
@@ -78,6 +85,39 @@ namespace NexDesk.WinBridge.Commands
         private static bool IsTemporaryDuplicationFailure(int code) => code is AccessLost
             or unchecked((int)0x887A0028) // DXGI_ERROR_SESSION_DISCONNECTED
             or unchecked((int)0x80070005); // Secure desktop
+
+        // Avoid rounding a short wait to the next scheduler tick on high-refresh
+        // streams. This timer is private to the encoder and doesn't change the system clock.
+        private sealed class FrameTimer : WaitHandle
+        {
+            private const uint HighResolution = 0x00000002;
+            private const uint SynchronizeAndModify = 0x00100002;
+
+            [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+            private static extern SafeWaitHandle CreateWaitableTimerExW(IntPtr attributes, IntPtr name,
+                uint flags, uint desiredAccess);
+
+            [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+            private static extern bool SetWaitableTimer(SafeWaitHandle handle, ref long dueTime, int period,
+                IntPtr callback, IntPtr argument, bool resume);
+
+            public FrameTimer()
+            {
+                SafeWaitHandle = CreateWaitableTimerExW(IntPtr.Zero, IntPtr.Zero, HighResolution, SynchronizeAndModify);
+            }
+
+            public void Pace(long remaining)
+            {
+                // Also wake regularly to drain encoded output and take new input credits.
+                long delay = remaining <= 0 ? 3500 :
+                    Math.Clamp((long)(remaining * (10_000_000.0 / Stopwatch.Frequency)), 1500, 12000);
+                long due = -delay;
+                if (!SafeWaitHandle.IsInvalid &&
+                    SetWaitableTimer(SafeWaitHandle, ref due, 0, IntPtr.Zero, IntPtr.Zero, false))
+                    WaitOne(4);
+                else Thread.Sleep(1);
+            }
+        }
 
         private sealed class StreamControl
         {
@@ -109,10 +149,10 @@ namespace NexDesk.WinBridge.Commands
             throw new InvalidOperationException($"Display {display} has no attached DXGI output.");
         }
 
-        private static void Capture(int display, int fps, int bitrate, int maxWidth, StreamControl control,
+        private static void Capture(int display, int fps, int bitrate, int maxWidth, bool testPattern, StreamControl control,
             Stream stdout, Stopwatch watch, ref bool ready)
         {
-            var (adapter, output) = FindOutput(display);
+            var (adapter, output) = testPattern ? (OffscreenVideoPattern.FindAdapter(), null) : FindOutput(display);
             using var adapterOwner = adapter;
             using var outputOwner = output;
             D3D11CreateDevice(adapter, DriverType.Unknown, DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport,
@@ -121,11 +161,13 @@ namespace NexDesk.WinBridge.Commands
             using var contextOwner = context;
             using (var multithread = context.QueryInterface<ID3D11Multithread>())
                 multithread.SetMultithreadProtected(true);
-            using var duplication = output.DuplicateOutput(device);
-            var mode = duplication.Description.ModeDescription;
-            var bounds = output.Description.DesktopCoordinates;
-            int displayWidth = bounds.Right - bounds.Left;
-            int displayHeight = bounds.Bottom - bounds.Top;
+            using var duplication = output?.DuplicateOutput(device);
+            var mode = duplication?.Description.ModeDescription;
+            var bounds = output?.Description.DesktopCoordinates;
+            int sourceWidth = mode?.Width ?? OffscreenVideoPattern.Width;
+            int sourceHeight = mode?.Height ?? OffscreenVideoPattern.Height;
+            int displayWidth = bounds.HasValue ? bounds.Value.Right - bounds.Value.Left : sourceWidth;
+            int displayHeight = bounds.HasValue ? bounds.Value.Bottom - bounds.Value.Top : sourceHeight;
             int width = (maxWidth > 0 ? Math.Min(displayWidth, maxWidth) : displayWidth) & ~1;
             int height = Math.Max(2, (int)Math.Round(displayHeight * (double)width / displayWidth) & ~1);
             if (width < 2 || width > ushort.MaxValue || height > ushort.MaxValue)
@@ -137,36 +179,43 @@ namespace NexDesk.WinBridge.Commands
             using var enumerator = videoDevice.CreateVideoProcessorEnumerator(new VideoProcessorContentDescription
             {
                 InputFrameFormat = VideoFrameFormat.Progressive, InputFrameRate = rate, OutputFrameRate = rate,
-                InputWidth = mode.Width, InputHeight = mode.Height, OutputWidth = width, OutputHeight = height,
+                InputWidth = sourceWidth, InputHeight = sourceHeight, OutputWidth = width, OutputHeight = height,
                 Usage = VideoUsage.PlaybackNormal
             });
             using var processor = videoDevice.CreateVideoProcessor(enumerator, 0);
             videoContext.VideoProcessorSetStreamAutoProcessingMode(processor, 0, false);
-            videoContext.VideoProcessorSetStreamSourceRect(processor, 0, true, new RawRect(0, 0, mode.Width, mode.Height));
+            videoContext.VideoProcessorSetStreamSourceRect(processor, 0, true, new RawRect(0, 0, sourceWidth, sourceHeight));
             videoContext.VideoProcessorSetStreamDestRect(processor, 0, true, new RawRect(0, 0, width, height));
             videoContext.VideoProcessorSetOutputTargetRect(processor, true, new RawRect(0, 0, width, height));
-            var rotation = output.Description.Rotation;
+            var rotation = output?.Description.Rotation ?? ModeRotation.Identity;
             if (rotation is ModeRotation.Rotate90 or ModeRotation.Rotate180 or ModeRotation.Rotate270)
                 videoContext.VideoProcessorSetStreamRotation(processor, 0, true, (Vortice.Direct3D11.VideoProcessorRotation)((int)rotation - 1));
 
             using var rgb = device.CreateTexture2D(new Texture2DDescription(Format.B8G8R8A8_UNorm,
-                mode.Width, mode.Height, 1, 1, BindFlags.None));
+                sourceWidth, sourceHeight, 1, 1, BindFlags.None));
             using var input = videoDevice.CreateVideoProcessorInputView(rgb, enumerator,
                 new VideoProcessorInputViewDescription { ViewDimension = VideoProcessorInputViewDimension.Texture2D });
             var streams = new[] { new VideoProcessorStream { Enable = true, InputSurface = input } };
-            using var encoder = Encoder.Open(device, width, height, fps, bitrate, stdout);
+            using var encoder = Encoder.Open(device, width, height, fps, bitrate, stdout, hardwareOnly: testPattern);
             using var staging = encoder.UsesGpu ? null : device.CreateTexture2D(new Texture2DDescription(
                 Format.NV12, width, height, 1, 1, BindFlags.None, ResourceUsage.Staging, CpuAccessFlags.Read));
+            using var pattern = testPattern ? new OffscreenVideoPattern(device, context) : null;
 
             if (!ready)
             {
-                Console.Error.WriteLine(JsonSerializer.Serialize(new { ok = true, encoder = encoder.Name, width, height, fps }));
+                if (testPattern)
+                    Console.Error.WriteLine(JsonSerializer.Serialize(new { ok = true, encoder = encoder.Name, width, height, fps,
+                        source = "offscreen-pattern", adapter = adapter.Description1.Description, hardwareMft = true,
+                        dxgiSurfaceInput = encoder.UsesGpu }));
+                else
+                    Console.Error.WriteLine(JsonSerializer.Serialize(new { ok = true, encoder = encoder.Name, width, height, fps }));
                 ready = true;
             }
 
             bool hasDesktop = false;
             long nextFrame = 0;
             long frameTicks = Stopwatch.Frequency / fps;
+            using var pacer = fps > 60 ? new FrameTimer() : null;
             Interlocked.Exchange(ref control.Keyframe, 1);
             while (!control.Stopped)
             {
@@ -174,28 +223,38 @@ namespace NexDesk.WinBridge.Commands
                 long remainingTicks = nextFrame - watch.ElapsedTicks;
                 if (!encoder.CanAcceptInput || remainingTicks > 0)
                 {
-                    Thread.Sleep(1);
+                    if (pacer != null) pacer.Pace(remainingTicks);
+                    else Thread.Sleep(1);
                     continue;
                 }
 
-                bool forceKey = Volatile.Read(ref control.Keyframe) != 0;
-                var acquired = duplication.AcquireNextFrame(forceKey && hasDesktop ? 0 : 8, out _, out var resource);
-                if (acquired.Success)
+                long timestamp;
+                if (pattern != null)
                 {
-                    try
-                    {
-                        using (resource)
-                        using (var source = resource.QueryInterface<ID3D11Texture2D>())
-                            context.CopyResource(rgb, source);
-                        hasDesktop = true;
-                    }
-                    finally { duplication.ReleaseFrame().CheckError(); }
+                    timestamp = watch.ElapsedTicks;
+                    pattern.CopyNext(context, rgb);
                 }
-                else if (acquired.Code != WaitTimeout) acquired.CheckError();
-                else if (!forceKey || !hasDesktop) continue;
+                else
+                {
+                    bool forceKey = Volatile.Read(ref control.Keyframe) != 0;
+                    var acquired = duplication!.AcquireNextFrame(forceKey && hasDesktop ? 0 : 8, out _, out var resource);
+                    if (acquired.Success)
+                    {
+                        try
+                        {
+                            using (resource)
+                            using (var source = resource.QueryInterface<ID3D11Texture2D>())
+                                context.CopyResource(rgb, source);
+                            hasDesktop = true;
+                        }
+                        finally { duplication.ReleaseFrame().CheckError(); }
+                    }
+                    else if (acquired.Code != WaitTimeout) acquired.CheckError();
+                    else if (!forceKey || !hasDesktop) continue;
+                    timestamp = watch.ElapsedTicks;
+                }
 
                 if (control.Stopped) break;
-                long timestamp = watch.ElapsedTicks;
                 // Each sample owns its surface until Media Foundation drops its reference.
                 // Reusing the same texture would race the asynchronous hardware encoder.
                 using var nv12 = device.CreateTexture2D(new Texture2DDescription(
@@ -299,12 +358,14 @@ namespace NexDesk.WinBridge.Commands
             public bool UsesGpu => manager != null;
             public bool CanAcceptInput => events == null || credits > 0;
 
-            public static Encoder Open(ID3D11Device device, int width, int height, int fps, int bitrate, Stream stdout)
+            public static Encoder Open(ID3D11Device device, int width, int height, int fps, int bitrate, Stream stdout,
+                bool hardwareOnly)
             {
                 Exception? last = null;
                 var output = new RegisterTypeInfo { GuidMajorType = MediaTypeGuids.Video, GuidSubtype = VideoFormatGuids.H264 };
                 foreach (var flags in new[] { EnumFlag.EnumFlagHardware, EnumFlag.EnumFlagSyncmft | EnumFlag.EnumFlagAsyncmft })
                 {
+                    if (hardwareOnly && flags != EnumFlag.EnumFlagHardware) break;
                     MFTEnumEx(TransformCategoryGuids.VideoEncoder, (uint)(flags | EnumFlag.EnumFlagSortandfilter),
                         null, output, out var list, out uint count);
                     try
@@ -340,7 +401,8 @@ namespace NexDesk.WinBridge.Commands
                         Marshal.FreeCoTaskMem(list);
                     }
                 }
-                throw new InvalidOperationException("No Media Foundation H.264 encoder could be initialized.", last);
+                string kind = hardwareOnly ? " hardware" : "";
+                throw new InvalidOperationException($"No Media Foundation{kind} H.264 encoder could be initialized.", last);
             }
 
             private void Initialize(ID3D11Device device, int fps, int bitrate)

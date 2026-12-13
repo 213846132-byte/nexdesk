@@ -12,6 +12,7 @@ import {
   type AgentMode,
   type AuditEvent,
   type DeviceInfo,
+  type DesktopInputEvent,
   type DisplayInfo,
   type FsChunkDownloadParams,
   type FsChunkDownloadResult,
@@ -50,6 +51,7 @@ import {
   type StreamFirewallCheck,
 } from './stream.js';
 import type { DesktopBridge } from './winbridge.js';
+import { SystemAudioSessions } from './system-audio.js';
 import { sendWakeOnLan } from './wol.js';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -82,6 +84,8 @@ export interface RpcCallContext {
   isAi?: boolean;
   /** Direct clients cannot attest to a signaling-side confirmation. */
   allowConfirmBypass?: boolean;
+  /** Host-verified identity of an active desktop session. */
+  audioControllerLabel?: string;
 }
 
 export interface RpcExecutorOptions {
@@ -156,6 +160,10 @@ function truncateText(value: unknown, max = 160): string {
 function summarize(method: RpcMethod, params: unknown): string {
   const record = asRecord(params);
   switch (method) {
+    case 'audio.start':
+      return '请求共享系统声音';
+    case 'audio.stop':
+      return '停止共享系统声音';
     case 'shell.exec':
       return `执行命令: ${truncateText(record['command'], 200)}`;
     case 'fs.list':
@@ -259,11 +267,12 @@ function killProcessTree(child: ReturnType<typeof spawn>): void {
  * and records a bounded audit trail (200 events by default).
  */
 export class RpcExecutor {
+  readonly systemAudio: SystemAudioSessions;
   private privacyChange: Promise<unknown> = Promise.resolve();
-  private privacyEnabled = false;
+  private readonly inputSessions = new Set<string>();
 
   get privacyScreenActive(): boolean {
-    return this.privacyEnabled;
+    return false; // A monitor power request has no reliable state feedback.
   }
 
   private readonly options: RpcExecutorOptions;
@@ -273,6 +282,7 @@ export class RpcExecutor {
 
   constructor(options: RpcExecutorOptions) {
     this.options = options;
+    this.systemAudio = new SystemAudioSessions(options.bridge);
   }
 
   async execute<M extends RpcMethod>(
@@ -323,6 +333,7 @@ export class RpcExecutor {
       }
 
       const result = await this.dispatch(method, params, context);
+      if (method === 'audio.read') return result;
       this.recordAudit({
         method,
         summary: summarize(method, params),
@@ -384,7 +395,7 @@ export class RpcExecutor {
     // WebSocket stay quiet during an active remote-desktop session.
     if (
       input.status === 'ok' &&
-      (input.method === 'screen.capture' || input.method === 'input.move')
+      ['screen.capture', 'input.move', 'input.state', 'net.ping'].includes(input.method)
     ) {
       const now = this.now();
       const last = this.recentStreamAudit.get(input.method) ?? 0;
@@ -423,6 +434,10 @@ export class RpcExecutor {
 
   private dispatch(method: RpcMethod, params: unknown, context: RpcCallContext): Promise<unknown> {
     switch (method) {
+      case 'net.ping':
+        return Promise.resolve({ ok: true });
+      case 'input.state':
+        return this.inputState(context.sessionId, asRecord(params)['events']);
       case 'sys.info':
         return this.sysInfo();
       case 'shell.exec':
@@ -443,6 +458,30 @@ export class RpcExecutor {
         return this.fsDownloadChunk(params as FsChunkDownloadParams);
       case 'screen.displays':
         return this.screenDisplays();
+      case 'audio.status':
+      case 'audio.start':
+      case 'audio.read':
+      case 'audio.stop': {
+        if (!context.audioControllerLabel || !context.grantedScopes?.includes('view_screen')) {
+          throw new RpcError('scope_denied', '系统声音需要有效的远程桌面会话和被控端确认');
+        }
+        if (method === 'audio.status') return this.systemAudio.available().then((available) => ({ available }));
+        if (method === 'audio.start') {
+          if (!this.options.bridge.startSystemAudio) {
+            throw new RpcError('audio_unavailable', '被控端不支持共享系统声音');
+          }
+          const stream = this.systemAudio.start(context.sessionId, context.audioControllerLabel);
+          if (!stream) throw new RpcError('audio_busy', '被控端正在处理另一个系统声音请求');
+          return Promise.resolve(stream);
+        }
+        const streamId = asRecord(params)['streamId'];
+        if (typeof streamId !== 'string' || streamId.length !== 36) {
+          throw new RpcError('invalid_params', '无效的音频流标识');
+        }
+        return Promise.resolve(method === 'audio.read'
+          ? this.systemAudio.read(context.sessionId, streamId)
+          : { stopped: this.systemAudio.stop(context.sessionId, streamId) });
+      }
       case 'video.start':
       case 'video.stop':
       case 'video.keyframe':
@@ -881,6 +920,12 @@ export class RpcExecutor {
       throw new RpcError('invalid_params', 'dataBase64 必须是字符串');
     }
 
+    const publishName = params.publishName;
+    if (publishName !== undefined && (!/^\.nexdesk-[a-f0-9-]{36}\.part$/i.test(path.basename(file)) ||
+        typeof publishName !== 'string' || !publishName || /[\\/:*?"<>|\x00-\x1f]|[. ]$/.test(publishName) ||
+        (params.final && !/^[0-9a-f]{64}$/i.test(params.expectedSha256 ?? '')))) {
+      throw new RpcError('invalid_params', '无效的临时文件、目标文件名或校验值');
+    }
     const offset = nonNegativeInteger(params.offset, 'offset');
     const totalSize = nonNegativeInteger(params.totalSize, 'totalSize');
 
@@ -897,7 +942,7 @@ export class RpcExecutor {
     let handle;
     if (offset === 0) {
       // A first chunk restarts the upload and truncates any stale payload.
-      handle = await fs.open(file, 'w+');
+      handle = await fs.open(file, publishName ? 'wx+' : 'w+');
     } else {
       try {
         handle = await fs.open(file, 'r+');
@@ -947,8 +992,19 @@ export class RpcExecutor {
       }
     }
 
+    let published = file;
+    if (params.final && publishName) {
+      published = path.join(path.dirname(file), publishName);
+      try {
+        await fs.link(file, published);
+      } catch (error) {
+        if (errorCode(error) === 'EEXIST') throw new RpcError('file_exists', '目标文件已存在，请改名后重试');
+        throw error;
+      }
+      await fs.unlink(file).catch(() => {});
+    }
     return {
-      path: file,
+      path: published,
       bytesWritten: offset + data.length,
       completed: params.final === true,
       ...(digest ? { sha256: digest } : {}),
@@ -995,6 +1051,26 @@ export class RpcExecutor {
     maxDepth?: number;
   }): Promise<{ root: UiNode | null }> {
     return { root: await this.options.bridge.uiaTree(params) };
+  }
+
+  async releaseSessionInput(sessionId: string): Promise<void> {
+    if (this.inputSessions.delete(sessionId)) {
+      await this.options.bridge.statefulInput?.(sessionId, [{ kind: 'release' }]);
+    }
+  }
+
+  private async inputState(sessionId: string, events: unknown): Promise<{ ok: true }> {
+    const bridge = this.options.bridge;
+    if (!bridge.statefulInput) throw new RpcError('unsupported_input', '旧版输入桥接');
+    if (!Array.isArray(events) || !events.length || events.length > 128) {
+      throw new RpcError('invalid_params', '输入批次必须包含 1–128 个事件');
+    }
+    // The native bridge validates each event and owns the idle release lease.
+    if (events.some(event => event?.kind === 'key' || event?.kind === 'button')) {
+      this.inputSessions.add(sessionId);
+    }
+    await bridge.statefulInput(sessionId, events as DesktopInputEvent[]);
+    return { ok: true };
   }
 
   private async inputClick(params: {
@@ -1094,7 +1170,6 @@ export class RpcExecutor {
     const change = this.privacyChange.then(async () => {
       try {
         const result = await control(enabled);
-        this.privacyEnabled = enabled;
         return { ...result, enabled };
       } catch (error) {
         throw new RpcError('privacy_screen_failed', error instanceof Error ? error.message : String(error));

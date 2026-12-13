@@ -16,8 +16,11 @@
                 <TextBox x:Name="Diagnostic" Visibility="Collapsed" IsReadOnly="True" TextWrapping="Wrap"
                          MaxHeight="180" VerticalScrollBarVisibility="Auto" Padding="12"
                          Margin="0,16,0,0" Background="#101720" BorderBrush="#263446" Foreground="#BAC8DB" />
-                <Button x:Name="Retry" Visibility="Collapsed" Content="重试" HorizontalAlignment="Left"
-                        Margin="0,14,0,0" Padding="16,7" Click="Retry_Click" />
+                <WrapPanel Margin="0,14,0,0">
+                    <Button x:Name="Retry" Visibility="Collapsed" Content="重试" Margin="0,0,8,0"
+                            Padding="16,7" Click="Retry_Click" />
+                    <Button Content="本机远控诊断" Padding="16,7" Click="Diagnostics_Click" />
+                </WrapPanel>
             </StackPanel>
         </Grid>
     </Grid>

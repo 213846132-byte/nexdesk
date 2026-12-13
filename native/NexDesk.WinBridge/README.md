@@ -10,7 +10,7 @@ NexDesk 的 Windows 原生桌面桥。以命令行子进程方式提供截屏、
 ## 构建
 
 ```powershell
-dotnet build D:\AI-Hub\workspaces\active\nexdesk\native\NexDesk.WinBridge\NexDesk.WinBridge.csproj -c Release
+dotnet build native/NexDesk.WinBridge/NexDesk.WinBridge.csproj -c Release
 ```
 
 产物：

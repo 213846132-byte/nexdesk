@@ -5,10 +5,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.ActivityInfo
-import android.graphics.BitmapFactory
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -46,7 +44,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -62,9 +59,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -72,12 +69,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -91,19 +85,17 @@ import com.nexdesk.companion.data.DisplayInfo
 import com.nexdesk.companion.data.NexDeskSignalingClient
 import com.nexdesk.companion.data.ShellResult
 import com.nexdesk.companion.stream.ArtemisLauncher
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.isActive
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-private enum class QualityPreset(val label: String, val maxWidth: Int, val quality: Int, val minIntervalMs: Long) {
-    SMOOTH("流畅", 960, 55, 110L),
-    HD("高清", 1280, 70, 140L),
-    ULTRA("超清", 1600, 82, 200L),
+internal enum class QualityPreset(val label: String, val maxWidth: Int, val quality: Int, val minIntervalMs: Long, val bitrateKbps: Int) {
+    SMOOTH("流畅", 960, 55, 110L, 4000),
+    HD("高清", 1280, 70, 140L, 8000),
+    ULTRA("超清", 1600, 82, 200L, 12000),
 }
 
 private data class HotkeyAction(val label: String, val keys: List<String>)
@@ -141,12 +133,19 @@ fun RemoteDesktopScreen(
     var hudVisible by remember { mutableStateOf(true) }
     var landscape by remember { mutableStateOf(false) }
 
-    var currentFrame by remember(session.sessionId) { mutableStateOf<ImageBitmap?>(null) }
-    var frameWidth by remember(session.sessionId) { mutableIntStateOf(0) }
-    var frameHeight by remember(session.sessionId) { mutableIntStateOf(0) }
-    var frameRttMs by remember(session.sessionId) { mutableLongStateOf(0L) }
-    var fps by remember(session.sessionId) { mutableIntStateOf(0) }
-    var captureError by remember(session.sessionId) { mutableStateOf<String?>(null) }
+    val foreground = viewerStarted()
+    val running = foreground && !paused
+    val canView = "view_screen" in session.grantedScopes
+    val canControl = "input_control" in session.grantedScopes
+    val activeDisplay = displays.firstOrNull { it.index == activeDisplayIndex }
+        ?: displays.firstOrNull { it.primary }
+        ?: displays.firstOrNull()
+    val displayIndex = activeDisplay?.index ?: activeDisplayIndex
+    val stats = remember(session.sessionId, session.transport, session.directEndpoint, displayIndex, preset, running) {
+        VideoStats()
+    }
+    val frameWidth = stats.width
+    val frameHeight = stats.height
 
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var zoomScale by remember(session.sessionId) { mutableFloatStateOf(1f) }
@@ -169,8 +168,19 @@ fun RemoteDesktopScreen(
         }
     }
 
-    LaunchedEffect(session.sessionId) {
-        runCatching { client.queryDisplays() }
+    LaunchedEffect(session.sessionId, session.transport, foreground, canView) {
+        if (!foreground || !canView) return@LaunchedEffect
+        while (isActive) {
+            client.queryDisplays(session.sessionId)
+            delay(3000L)
+        }
+    }
+
+    LaunchedEffect(activeDisplay) {
+        activeDisplay?.let { activeDisplayIndex = it.index }
+        zoomScale = 1f
+        panOffset = Offset.Zero
+        tapMarker = null
     }
 
     LaunchedEffect(tapMarker) {
@@ -187,63 +197,13 @@ fun RemoteDesktopScreen(
         }
     }
 
-    // Continuous adaptive JPEG screen capture loop
-    LaunchedEffect(session.sessionId, activeDisplayIndex, preset, paused) {
-        if (paused) return@LaunchedEffect
-        var framesInWindow = 0
-        var windowStartMs = System.currentTimeMillis()
-        var consecutiveErrors = 0
-
-        while (isActive) {
-            val tickStart = System.currentTimeMillis()
-            val result = client.captureScreen(
-                displayIndex = activeDisplayIndex,
-                quality = preset.quality,
-                maxWidth = preset.maxWidth,
-            )
-            val frame = result.getOrNull()
-            if (frame != null && frame.jpegBytes.isNotEmpty()) {
-                val decoded = withContext(Dispatchers.Default) {
-                    BitmapFactory.decodeByteArray(frame.jpegBytes, 0, frame.jpegBytes.size)
-                        ?.asImageBitmap()
-                }
-                if (decoded != null) {
-                    currentFrame = decoded
-                    frameWidth = frame.width
-                    frameHeight = frame.height
-                    frameRttMs = frame.elapsedMs
-                    captureError = null
-                    consecutiveErrors = 0
-
-                    framesInWindow += 1
-                    val now = System.currentTimeMillis()
-                    if (now - windowStartMs >= 1000L) {
-                        fps = framesInWindow
-                        framesInWindow = 0
-                        windowStartMs = now
-                    }
-                }
-            } else {
-                consecutiveErrors += 1
-                captureError = result.exceptionOrNull()?.message ?: "画面获取超时"
-                delay(min(2000L, 280L * consecutiveErrors))
-                continue
-            }
-
-            val elapsed = System.currentTimeMillis() - tickStart
-            val waitMs = preset.minIntervalMs - elapsed
-            if (waitMs > 0L) delay(waitMs)
-        }
-    }
-
-    val activeDisplay: DisplayInfo? = displays.firstOrNull { it.index == activeDisplayIndex }
-        ?: displays.firstOrNull { it.primary }
-        ?: displays.firstOrNull()
-
     fun mapTapToRemote(tap: Offset): Pair<Int, Int>? {
-        if (canvasSize.width <= 0 || canvasSize.height <= 0) return null
-        val imgW = if (frameWidth > 0) frameWidth.toFloat() else (activeDisplay?.width?.toFloat() ?: return null)
-        val imgH = if (frameHeight > 0) frameHeight.toFloat() else (activeDisplay?.height?.toFloat() ?: return null)
+        if (!canControl || !running || !stats.hasPicture || frameWidth <= 0 || frameHeight <= 0 ||
+            canvasSize.width <= 0 || canvasSize.height <= 0) return null
+        // Windows coordinates require current desktop geometry, including negative monitor origins.
+        if (session.device.platform == "win32" && activeDisplay == null) return null
+        val imgW = frameWidth.toFloat()
+        val imgH = frameHeight.toFloat()
 
         val cw = canvasSize.width.toFloat()
         val ch = canvasSize.height.toFloat()
@@ -308,7 +268,10 @@ fun RemoteDesktopScreen(
                 .pointerInput(
                     session.sessionId,
                     rightClickMode,
-                    activeDisplayIndex,
+                    stats,
+                    activeDisplay,
+                    canControl,
+                    running,
                     frameWidth,
                     frameHeight,
                     canvasSize,
@@ -322,7 +285,7 @@ fun RemoteDesktopScreen(
                             tapMarker = offset
                             tapMarkerColor = if (rightClickMode) NexColors.Amber else NexColors.Cyan
                             scope.launch {
-                                client.sendClick(coords.first, coords.second, button = btn, doubleClick = false)
+                                client.sendClick(coords.first, coords.second, button = btn, doubleClick = false, expectedSessionId = session.sessionId)
                                     .onFailure { localBanner = it.message ?: "点击失败" }
                             }
                         },
@@ -331,7 +294,7 @@ fun RemoteDesktopScreen(
                             tapMarker = offset
                             tapMarkerColor = NexColors.Blue
                             scope.launch {
-                                client.sendClick(coords.first, coords.second, button = "left", doubleClick = true)
+                                client.sendClick(coords.first, coords.second, button = "left", doubleClick = true, expectedSessionId = session.sessionId)
                                     .onFailure { localBanner = it.message ?: "双击失败" }
                             }
                         },
@@ -340,7 +303,7 @@ fun RemoteDesktopScreen(
                             tapMarker = offset
                             tapMarkerColor = NexColors.Amber
                             scope.launch {
-                                client.sendClick(coords.first, coords.second, button = "right", doubleClick = false)
+                                client.sendClick(coords.first, coords.second, button = "right", doubleClick = false, expectedSessionId = session.sessionId)
                                     .onFailure { localBanner = it.message ?: "右键失败" }
                             }
                         },
@@ -348,37 +311,16 @@ fun RemoteDesktopScreen(
                 },
             contentAlignment = Alignment.Center,
         ) {
-            val bitmap = currentFrame
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap,
-                    contentDescription = session.device.name,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer(
-                            scaleX = zoomScale,
-                            scaleY = zoomScale,
-                            translationX = panOffset.x,
-                            translationY = panOffset.y,
-                        ),
-                )
-            } else {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    CircularProgressIndicator(
-                        color = NexColors.Cyan,
-                        strokeWidth = 2.5.dp,
-                        modifier = Modifier.size(30.dp),
-                    )
-                    Text(
-                        text = captureError ?: "正在拉取桌面画面",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = NexColors.TextSecondary,
-                    )
+            if (running && canView) {
+                key(stats) {
+                    RemoteVideo(client, session, displayIndex, preset, stats,
+                        Modifier.fillMaxSize().graphicsLayer(
+                            scaleX = zoomScale, scaleY = zoomScale,
+                            translationX = panOffset.x, translationY = panOffset.y,
+                        ))
                 }
+            } else {
+                Text(if (canView) "画面已暂停" else "当前会话未获屏幕查看权限", color = NexColors.TextSecondary)
             }
 
             // Visual touch feedback ring
@@ -430,7 +372,7 @@ fun RemoteDesktopScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            val isDirect = session.transport == "direct"
+                            val isDirect = session.transport.startsWith("direct")
                             NexStatusPill(
                                 label = if (isDirect) "直连" else "中继",
                                 accent = if (isDirect) NexColors.Cyan else NexColors.Blue,
@@ -439,7 +381,9 @@ fun RemoteDesktopScreen(
                         }
                         Text(
                             text = buildString {
-                                append("${fps} FPS · ${frameRttMs}ms")
+                                append("${stats.fps} FPS")
+                                if (stats.mode.isNotBlank()) append(" · ${stats.mode}")
+                                if (stats.mode == "JPEG" && stats.captureMs > 0) append(" · 截图 ${stats.captureMs}ms")
                                 if (zoomScale > 1.05f) append(" · ${"%.1f".format(zoomScale)}x")
                                 if (paused) append(" · 已暂停")
                             },
@@ -466,7 +410,7 @@ fun RemoteDesktopScreen(
                         onClick = { hudVisible = false },
                     )
                     IconButton(
-                        onClick = { client.closeSession() },
+                        onClick = { client.closeSession(session.sessionId) },
                         modifier = Modifier
                             .size(32.dp)
                             .clip(CircleShape)
@@ -543,7 +487,7 @@ fun RemoteDesktopScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    SmallHudButton(
+                    if (canControl) SmallHudButton(
                         text = if (rightClickMode) "右键模式" else "左键模式",
                         active = rightClickMode,
                         activeColor = NexColors.Amber,
@@ -565,57 +509,58 @@ fun RemoteDesktopScreen(
                             },
                         )
                     }
-                    SmallHudIconPill(
+                    if (canControl && stats.hasPicture) SmallHudIconPill(
                         icon = Icons.Rounded.KeyboardArrowUp,
                         label = "上滚",
                         onClick = {
                             scope.launch {
                                 val cx = (activeDisplay?.x ?: 0) + (activeDisplay?.width ?: frameWidth) / 2
                                 val cy = (activeDisplay?.y ?: 0) + (activeDisplay?.height ?: frameHeight) / 2
-                                client.sendScroll(deltaY = 360, x = cx, y = cy)
+                                client.sendScroll(deltaY = 360, x = cx, y = cy, expectedSessionId = session.sessionId)
                             }
                         },
                     )
-                    SmallHudIconPill(
+                    if (canControl && stats.hasPicture) SmallHudIconPill(
                         icon = Icons.Rounded.KeyboardArrowDown,
                         label = "下滚",
                         onClick = {
                             scope.launch {
                                 val cx = (activeDisplay?.x ?: 0) + (activeDisplay?.width ?: frameWidth) / 2
                                 val cy = (activeDisplay?.y ?: 0) + (activeDisplay?.height ?: frameHeight) / 2
-                                client.sendScroll(deltaY = -360, x = cx, y = cy)
+                                client.sendScroll(deltaY = -360, x = cx, y = cy, expectedSessionId = session.sessionId)
                             }
                         },
                     )
-                    SmallHudButton(
+                    if (canControl) SmallHudButton(
                         text = "输入",
                         active = false,
                         onClick = { showTextDialog = true },
                     )
-                    SmallHudButton(
+                    if (canControl) SmallHudButton(
                         text = "快捷键",
                         active = false,
                         onClick = { showHotkeyDialog = true },
                     )
-                    SmallHudButton(
+                    if (canControl) SmallHudButton(
                         text = "剪贴板",
                         active = false,
                         onClick = { showClipboardDialog = true },
                     )
-                    SmallHudButton(
-                        text = if (privacyEnabled) "防窥开" else "防窥",
+                    if (canControl) SmallHudButton(
+                        text = if (privacyEnabled) "唤醒显示器" else "请求熄屏",
                         active = privacyEnabled,
                         activeColor = NexColors.Amber,
                         onClick = {
                             scope.launch {
-                                client.togglePrivacy(!privacyEnabled)
-                                    .onFailure { localBanner = it.message ?: "切换防窥失败" }
+                                client.togglePrivacy(!privacyEnabled, session.sessionId)
+                                    .onSuccess { localBanner = if (it) "已请求熄屏，键鼠输入可能唤醒显示器" else "已请求唤醒显示器" }
+                                    .onFailure { localBanner = it.message ?: "显示器电源请求失败" }
                             }
                         },
                     )
                     if (displays.size > 1) {
                         SmallHudButton(
-                            text = "屏 ${activeDisplayIndex + 1}",
+                            text = "屏 ${displayIndex + 1}",
                             active = false,
                             onClick = { showDisplayDialog = true },
                         )
@@ -631,7 +576,7 @@ fun RemoteDesktopScreen(
                         tint = NexColors.Cyan,
                         onClick = {
                             scope.launch {
-                                client.prepareStream()
+                                client.prepareStream(session.sessionId)
                                     .onSuccess { stream ->
                                         val launched = ArtemisLauncher.launch(context, stream)
                                         localBanner = if (launched.launched) launched.message else "未安装 Artemis"
@@ -653,7 +598,7 @@ fun RemoteDesktopScreen(
                         icon = Icons.Rounded.Refresh,
                         label = "刷新",
                         onClick = {
-                            scope.launch { client.queryDisplays() }
+                            scope.launch { client.queryDisplays(session.sessionId) }
                         },
                     )
                 }
@@ -668,9 +613,9 @@ fun RemoteDesktopScreen(
                 showTextDialog = false
                 scope.launch {
                     val res = if (text.isNotEmpty()) {
-                        client.sendType(text, pressEnter = pressEnter)
+                        client.sendType(text, pressEnter = pressEnter, expectedSessionId = session.sessionId)
                     } else if (pressEnter) {
-                        client.sendHotkey(listOf("enter"))
+                        client.sendHotkey(listOf("enter"), session.sessionId)
                     } else {
                         Result.success(Unit)
                     }
@@ -695,7 +640,7 @@ fun RemoteDesktopScreen(
                             onClick = {
                                 showHotkeyDialog = false
                                 scope.launch {
-                                    client.sendHotkey(hk.keys)
+                                    client.sendHotkey(hk.keys, session.sessionId)
                                         .onFailure { localBanner = it.message ?: "发送失败" }
                                 }
                             },
@@ -718,6 +663,7 @@ fun RemoteDesktopScreen(
     if (showClipboardDialog) {
         ClipboardDialog(
             client = client,
+            sessionId = session.sessionId,
             context = context,
             onNotice = { localBanner = it },
             onDismiss = { showClipboardDialog = false },
@@ -731,6 +677,9 @@ fun RemoteDesktopScreen(
             title = { Text("画面清晰度", style = MaterialTheme.typography.titleMedium) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (stats.mode == "JPEG") stats.fallbackReason?.let { reason ->
+                        Text("已切换 JPEG：$reason。暂停后继续可重试 H.264。", style = MaterialTheme.typography.bodySmall)
+                    }
                     QualityPreset.entries.forEach { option ->
                         val selected = option == preset
                         Surface(
@@ -783,7 +732,7 @@ fun RemoteDesktopScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     displays.forEach { d ->
-                        val selected = d.index == activeDisplayIndex
+                        val selected = d.index == displayIndex
                         Surface(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -829,6 +778,7 @@ fun RemoteDesktopScreen(
     if (showShellDialog) {
         ShellDialog(
             client = client,
+            sessionId = session.sessionId,
             onDismiss = { showShellDialog = false },
         )
     }
@@ -949,6 +899,7 @@ private fun TextInputDialog(
 @Composable
 private fun ClipboardDialog(
     client: NexDeskSignalingClient,
+    sessionId: String,
     context: Context,
     onNotice: (String) -> Unit,
     onDismiss: () -> Unit,
@@ -958,7 +909,7 @@ private fun ClipboardDialog(
     var loading by remember { mutableStateOf(true) }
 
     LaunchedEffect(Unit) {
-        remoteText = client.getRemoteClipboard().getOrDefault("")
+        remoteText = client.getRemoteClipboard(sessionId).getOrDefault("")
         loading = false
     }
 
@@ -998,7 +949,7 @@ private fun ClipboardDialog(
                             val localText = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
                                 ?: remoteText
                             scope.launch {
-                                client.setRemoteClipboard(localText)
+                                client.setRemoteClipboard(localText, sessionId)
                                     .onSuccess {
                                         onNotice("已同步到电脑")
                                         onDismiss()
@@ -1028,6 +979,7 @@ private fun ClipboardDialog(
 @Composable
 private fun ShellDialog(
     client: NexDeskSignalingClient,
+    sessionId: String,
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -1103,7 +1055,7 @@ private fun ShellDialog(
                     running = true
                     error = null
                     scope.launch {
-                        client.execShell(cmd)
+                        client.execShell(cmd, expectedSessionId = sessionId)
                             .onSuccess { result = it }
                             .onFailure { error = it.message ?: "执行失败" }
                         running = false

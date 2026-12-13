@@ -4,7 +4,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import type { DeviceInfo, PermissionScope, RpcMethod, RpcMethodMap, SavedHostRecord, ScreenCaptureResult } from '@nexdesk/protocol';
-import { listSavedHosts, loadConfig, readConfigFile, upsertSavedHost } from './config.js';
+import { listSavedHosts, loadConfig, upsertSavedHost } from './config.js';
 import {
   NexDeskClient,
   NexDeskClientError,
@@ -35,23 +35,8 @@ interface GatewayStatus {
 
 type SavedHostView = SavedHostRecord & { online: boolean; device?: DeviceInfo };
 
-function isRemoteWssUrl(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    return parsed.protocol === 'wss:' &&
-      parsed.hostname !== '127.0.0.1' &&
-      parsed.hostname !== 'localhost' &&
-      parsed.hostname !== '::1' &&
-      parsed.hostname !== '[::1]';
-  } catch {
-    return false;
-  }
-}
-
 function gatewayMatchesConfig(statusServerUrl: string): boolean {
-  if (statusServerUrl === config.serverUrl) return true;
-  const configuredLocal = readConfigFile().serverUrl;
-  return Boolean(configuredLocal && configuredLocal === statusServerUrl && isRemoteWssUrl(config.serverUrl));
+  return statusServerUrl === config.serverUrl;
 }
 
 async function probeGateway(): Promise<string | undefined> {
@@ -124,10 +109,7 @@ function createClient(): NexDeskClient {
 
   instance.on('sessionClosed', (info) => {
     sessions.delete(info.sessionId);
-    if (lastSessionId === info.sessionId) {
-      const remaining = [...sessions.keys()];
-      lastSessionId = remaining.length > 0 ? (remaining[remaining.length - 1] ?? null) : null;
-    }
+    // Retain a closed selection so implicit commands cannot jump to another device.
     log(`会话已关闭: ${info.sessionId} (${info.reason})`);
   });
   instance.on('trust.granted', (grant) => {
@@ -187,7 +169,11 @@ async function resolveSessionId(explicit?: string, activeSessions?: ActiveSessio
   if (lastSessionId && available.some((session) => session.sessionId === lastSessionId)) {
     return lastSessionId;
   }
-  if (available.length === 1) return available[0]!.sessionId;
+  if (lastSessionId) throw new Error('上次选择的会话已结束，请重新连接，或明确指定 sessionId。');
+  if (available.length === 1) {
+    lastSessionId = available[0]!.sessionId;
+    return lastSessionId;
+  }
   if (available.length === 0) {
     throw new Error('当前没有活跃的 NexDesk 会话。请先连接设备。');
   }
@@ -210,7 +196,7 @@ async function rpc<M extends RpcMethod>(
 }
 
 function savedHostsForServer(): SavedHostRecord[] {
-  return listSavedHosts().filter((host) => !host.serverUrl || host.serverUrl === config.serverUrl);
+  return listSavedHosts(config.serverUrl);
 }
 
 async function getSavedHosts(): Promise<SavedHostView[]> {
@@ -315,7 +301,7 @@ const sessionIdSchema = z
   .string()
   .min(1)
   .optional()
-  .describe('目标会话 ID。省略时使用最近一次连接的会话，或 Gateway 中唯一的活跃会话。');
+  .describe('目标会话 ID。省略时沿用此前选择，首次使用可选择网关中的唯一会话。原会话结束后必须重新指定。');
 
 function registerTools(server: McpServer): void {
   server.registerTool(
@@ -436,7 +422,7 @@ function registerTools(server: McpServer): void {
       const message = reason ?? 'AI 通过 MCP 主动断开';
       if (gatewayUrl) {
         await gatewayRequest('/api/disconnect', { sessionId: target, reason: message });
-        if (lastSessionId === target) lastSessionId = null;
+        // Preserve the last target as closed until the user selects a new session.
       } else {
         await (await getClient()).disconnect(target, message);
       }
@@ -1086,7 +1072,7 @@ function registerTools(server: McpServer): void {
     {
       title: '准备 Moonlight 串流',
       description:
-        '让远端准备 Apollo 串流（可开虚拟屏、4:4:4、HDR、隐私黑屏），返回推荐节点、Moonlight 启动参数和就绪状态。',
+        '让远端准备 Apollo 串流（可开虚拟屏、4:4:4、HDR、显示器熄屏），返回推荐节点、Moonlight 启动参数和就绪状态。',
       inputSchema: {
         width: z.number().int().min(320).max(16384).optional(),
         height: z.number().int().min(200).max(16384).optional(),
@@ -1137,8 +1123,8 @@ function registerTools(server: McpServer): void {
   server.registerTool(
     'nexdesk_stream_privacy',
     {
-      title: '设置串流隐私屏幕',
-      description: '开启或关闭远端隐私屏幕。',
+      title: '请求显示器熄屏或唤醒',
+      description: '请求远端显示器待机或唤醒。键鼠可重新点亮屏幕，无法保证隐私。',
       inputSchema: { enabled: z.boolean(), sessionId: sessionIdSchema },
     },
     withToolErrors(async ({ enabled, sessionId }) => {

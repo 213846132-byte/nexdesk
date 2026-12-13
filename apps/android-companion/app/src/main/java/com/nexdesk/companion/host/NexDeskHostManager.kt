@@ -12,6 +12,7 @@ import android.os.SystemClock
 import android.util.Base64
 import android.util.Size
 import androidx.core.content.ContextCompat
+import com.nexdesk.companion.data.DefaultNetworkObserver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,7 +44,8 @@ object NexDeskHostManager {
     private val main = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mutableState = MutableStateFlow(HostState())
     val state: StateFlow<HostState> = mutableState.asStateFlow()
-    private val http = OkHttpClient.Builder().pingInterval(25, TimeUnit.SECONDS).build()
+    private val http = OkHttpClient.Builder().pingInterval(5, TimeUnit.SECONDS)
+        .followRedirects(false).followSslRedirects(false).build()
 
     // The service, UI and WebSocket callbacks update host state on Main.
     private var context: Context? = null
@@ -53,6 +55,8 @@ object NexDeskHostManager {
     private var capture: ScreenCaptureManager? = null
     private var configuration: Connection? = null
     private var socket: WebSocket? = null
+    private var networkObserver: DefaultNetworkObserver? = null
+    private var networkAvailable = true
     private var reconnectDelay = 1_000L
     private var reconnectJob: Job? = null
     private var registrationJob: Job? = null
@@ -69,9 +73,10 @@ object NexDeskHostManager {
         val device: HostDevice,
         val ownerToken: String?,
         val allowOwnedDirect: Boolean,
-    )
+    ) {
+        val ownedMode: Boolean get() = allowOwnedDirect && !ownerToken.isNullOrBlank()
+    }
     private data class AuthorizedSession(val session: IncomingSession, val trust: TrustedController? = null)
-    private class HostRpcError(val code: String, message: String) : Exception(message)
 
     fun refreshPermissions(context: Context) {
         main.launch {
@@ -166,7 +171,6 @@ object NexDeskHostManager {
         if (ownsRun(token)) stop("屏幕共享服务已停止")
     }
 
-    @Suppress("UNUSED_PARAMETER")
     internal fun projectionStarted(
         token: String,
         manager: ScreenCaptureManager,
@@ -187,12 +191,30 @@ object NexDeskHostManager {
         val device = HostDevice(state.value.deviceId, deviceName.trim().ifBlank { model }, model,
             Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown", Build.VERSION.RELEASE)
         val cleanOwnerToken = ownerToken?.trim()?.takeIf(String::isNotEmpty)
-        val ownedMode = cleanOwnerToken != null
-        configuration = Connection(request, device, cleanOwnerToken, ownedMode)
+        val config = Connection(request, device, cleanOwnerToken, allowOwnedDirect)
+        configuration = config
         capture = manager
         reconnectDelay = 1_000L
         mutableState.update {
-            it.copy(projectionReady = true, hostMode = if (ownedMode) "owned" else "assist", statusText = "正在连接信令…")
+            it.copy(projectionReady = true, hostMode = if (config.ownedMode) "owned" else "assist", statusText = "正在连接信令…")
+        }
+        networkObserver = context?.let { app ->
+            DefaultNetworkObserver.create(app) { available ->
+                main.launch {
+                    if (!ownsRun(token)) return@launch
+                    networkAvailable = available
+                    reconnectJob?.cancel()
+                    reconnectDelay = 1_000L
+                    val previous = socket
+                    socket = null
+                    clearConnection(if (available) "网络已切换，正在重连…" else "等待网络恢复…")
+                    previous?.cancel()
+                    connect(token)
+                }
+            }?.also {
+                networkAvailable = it.initiallyAvailable
+                it.register()
+            }
         }
         connect(token)
     }
@@ -203,14 +225,15 @@ object NexDeskHostManager {
             val current = configuration ?: return@launch
             val request = signalRequest(serverUrl) ?: return@launch
             if (current.request.url == request.url && current.ownerToken == ownerToken) return@launch
-            configuration = current.copy(request = request, ownerToken = ownerToken, allowOwnedDirect = ownerToken != null)
+            val next = current.copy(request = request, ownerToken = ownerToken)
+            configuration = next
             val previous = socket
             socket = null
             previous?.cancel()
             reconnectJob?.cancel()
             clearConnection("正在连接信令…")
             reconnectDelay = 1_000L
-            mutableState.update { it.copy(hostMode = if (ownerToken != null) "owned" else "assist") }
+            mutableState.update { it.copy(hostMode = if (next.ownedMode) "owned" else "assist") }
             connect(token)
         }
     }
@@ -220,6 +243,7 @@ object NexDeskHostManager {
         if (!url.startsWith("ws://", true) && !url.startsWith("wss://", true)) return null
         return runCatching {
             val request = Request.Builder().url(url).build()
+            require(request.url.username.isEmpty() && request.url.password.isEmpty())
             if (request.url.encodedPath == "/") {
                 request.newBuilder().url(request.url.newBuilder().encodedPath("/ws").build()).build()
             } else request
@@ -228,7 +252,11 @@ object NexDeskHostManager {
 
     private fun connect(token: String) {
         val config = configuration ?: return
-        if (!ownsRun(token)) return
+        if (!ownsRun(token) || socket != null) return
+        if (!networkAvailable) {
+            mutableState.update { it.copy(statusText = "等待网络恢复…") }
+            return
+        }
         socket = http.newWebSocket(config.request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 main.launch {
@@ -251,6 +279,7 @@ object NexDeskHostManager {
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 webSocket.close(1000, null)
+                main.launch { socketLost(webSocket, token) }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
@@ -285,6 +314,9 @@ object NexDeskHostManager {
     private fun stop(reason: String) {
         if (runToken == null) return
         runToken = null
+        networkObserver?.unregister()
+        networkObserver = null
+        networkAvailable = true
         (state.value.activeSessions.map { it.sessionId } + awaitingSessions.keys).distinct()
             .forEach { sendRevoke(it, reason) }
         socket?.close(1000, null)
@@ -655,19 +687,9 @@ object NexDeskHostManager {
             val start = SystemClock.elapsedRealtime()
             val method = frame.optString("method")
             val actor = frame.optString("actor")
-            val required = when (method) {
-                "sys.info", "screen.displays", "screen.capture", "ui.windows", "ui.tree", "ui.summary", "ui.wait" -> "view_screen"
-                "input.click", "input.scroll", "input.type", "input.hotkey", "input.tap_target", "input.type_target",
-                "app.launch", "act.and_observe", "clipboard.get", "clipboard.set" -> "input_control"
-                else -> null
-            }
             val params = frame.optJSONObject("params") ?: JSONObject()
             val reply = try {
-                if (required == null) throw HostRpcError("method_not_allowed", "Android 被控端不支持该方法")
-                val isAi = actor.startsWith("ai:", ignoreCase = true)
-                if (required !in session.grantedScopes ||
-                    (isAi && required == "input_control" && "ai_automation" !in session.grantedScopes)
-                ) throw HostRpcError("forbidden", "当前会话没有请求的权限")
+                val required = HostProtocol.authorize(method, actor, session.grantedScopes)
                 val result = if (required == "input_control") {
                     inputMutex.withLock {
                         requireFullDisplay()
@@ -700,6 +722,7 @@ object NexDeskHostManager {
         response.put("ok", false).put("error", JSONObject().put("code", code).put("message", message))
 
     private suspend fun executeRpc(method: String, params: JSONObject, reference: Size? = null): JSONObject {
+        if (method == "net.ping") return HostProtocol.ping()
         val app = requireNotNull(context)
         val screen = requireNotNull(capture)
         return when (method) {
@@ -915,7 +938,7 @@ object NexDeskHostManager {
         val config = requireNotNull(configuration)
         val memory = ActivityManager.MemoryInfo()
         requireNotNull(context.getSystemService(ActivityManager::class.java)).getMemoryInfo(memory)
-        val device = HostProtocol.device(config.device, if (config.allowOwnedDirect) "owned" else "assist")
+        val device = HostProtocol.device(config.device, if (config.ownedMode) "owned" else "assist")
             .put("online", state.value.connected).put("lastSeenAt", System.currentTimeMillis())
             .put("grantedScopes", JSONArray(state.value.activeSessions.firstOrNull()?.grantedScopes.orEmpty()))
         return JSONObject()

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net.NetworkInformation;
@@ -22,6 +23,13 @@ namespace NexDesk.Mesh.ViewModels
 
         private readonly Dispatcher _dispatcher;
         private readonly EasyTierEngine _engine = new();
+        private readonly GameFirewall _gameFirewall = new();
+        private readonly SemaphoreSlim _roomGate = new(1);
+        private volatile MeshSnapshot _firewallSnapshot = new();
+        private bool _closing;
+        private string _firewallPeerIpv4 = "";
+        private string _firewallPort = "";
+        private string? _firewallProtocol;
         private readonly MeshSettings _settings;
         private readonly Queue<string> _logLines = new();
         private readonly DispatcherTimer _logTimer;
@@ -30,7 +38,7 @@ namespace NexDesk.Mesh.ViewModels
         private NodeSnapshot? _node;
         private CancellationTokenSource? _sessionCts;
         private int _reconnectAttempts;
-        private bool _userStopped = true;
+        private volatile bool _userStopped = true;
 
         // Page navigation.
         private string _page = "lobby";
@@ -78,7 +86,16 @@ namespace NexDesk.Mesh.ViewModels
             _logTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(400), DispatcherPriority.Background, (_, _) => FlushLog(), dispatcher);
             _logTimer.Start();
 
-            var uptimeTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => UpdateUptime(), dispatcher);
+            var uptimeTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, async (_, _) =>
+            {
+                UpdateUptime();
+                if (!_closing && CurrentRoom != null && !await _gameFirewall.RevokeIfStaleAsync(IsFirewallScopeCurrent))
+                {
+                    RefreshFirewallStatus();
+                    await DisconnectAsync();
+                }
+                RefreshFirewallStatus();
+            }, dispatcher);
             uptimeTimer.Start();
 
             CreateRoomCommand = new AsyncCommand(_ => CreateRoomAsync(), ReportError, _ => !IsBusy);
@@ -91,7 +108,10 @@ namespace NexDesk.Mesh.ViewModels
             CopyTextCommand = new RelayCommand(p => CopyText(p as string));
             PingPeerCommand = new AsyncCommand(p => PingPeerAsync(p as PeerItem), ReportError);
             ApplyTuningCommand = new AsyncCommand(_ => ApplyTuningAsync(true), ReportError, _ => IsConnected);
-            RemoveFirewallCommand = new AsyncCommand(async _ => ShowToast(await GameNetTuner.RemoveFirewallRuleAsync()), ReportError);
+            GrantFirewallCommand = new AsyncCommand(_ => GrantFirewallAsync(), ReportError,
+                _ => !_closing && IsAdministrator && IsConnected);
+            RemoveFirewallCommand = new AsyncCommand(_ => RemoveFirewallAsync(), ReportError,
+                _ => !_closing && IsAdministrator);
             RunDiagnosticsCommand = new AsyncCommand(_ => RunDiagnosticsAsync(), ReportError, _ => !IsDiagnosing);
             DownloadEngineCommand = new AsyncCommand(_ => DownloadEngineAsync(), ReportError, _ => !IsDownloading);
             SaveRelaysCommand = new RelayCommand(_ => SaveRelays());
@@ -100,6 +120,7 @@ namespace NexDesk.Mesh.ViewModels
             ClearLogCommand = new RelayCommand(_ => { lock (_logLines) _logLines.Clear(); LogText = string.Empty; });
             NavigateCommand = new RelayCommand(p => Page = p as string ?? "lobby");
 
+            _ = _gameFirewall.InspectAsync();
             _ = InitializeEngineAsync();
         }
 
@@ -131,6 +152,7 @@ namespace NexDesk.Mesh.ViewModels
         public ICommand CopyTextCommand { get; }
         public ICommand PingPeerCommand { get; }
         public ICommand ApplyTuningCommand { get; }
+        public ICommand GrantFirewallCommand { get; }
         public ICommand RemoveFirewallCommand { get; }
         public ICommand RunDiagnosticsCommand { get; }
         public ICommand DownloadEngineCommand { get; }
@@ -253,7 +275,14 @@ namespace NexDesk.Mesh.ViewModels
         public bool MultiThread { get => _settings.MultiThread; set { _settings.MultiThread = value; SaveSettings(true); OnPropertyChanged(); } }
         public bool MagicDns { get => _settings.MagicDns; set { _settings.MagicDns = value; SaveSettings(true); OnPropertyChanged(); } }
         public bool TuneInterfaceMetric { get => _settings.TuneInterfaceMetric; set { _settings.TuneInterfaceMetric = value; SaveSettings(false); OnPropertyChanged(); } }
-        public bool FirewallAllow { get => _settings.FirewallAllow; set { _settings.FirewallAllow = value; SaveSettings(false); OnPropertyChanged(); } }
+        public string FirewallPeerIpv4 { get => _firewallPeerIpv4; set => Set(ref _firewallPeerIpv4, value); }
+        public string FirewallPort { get => _firewallPort; set => Set(ref _firewallPort, value); }
+        public string? FirewallProtocol { get => _firewallProtocol; set => Set(ref _firewallProtocol, value); }
+        public IReadOnlyList<string> FirewallProtocols { get; } = new[] { "TCP", "UDP" };
+        private GameFirewallStatus? _shownFirewallStatus;
+        public string FirewallStatus => _gameFirewall.Status.Message;
+        public bool FirewallWarning => _gameFirewall.Status.Warning;
+        public string? FirewallExitWarning => _gameFirewall.ExitWarning;
         public bool ShareDirectAddresses { get => _settings.ShareDirectAddresses; set { _settings.ShareDirectAddresses = value; SaveSettings(false); OnPropertyChanged(); RefreshInvite(); } }
         public bool MinimizeToTray { get => _settings.MinimizeToTray; set { _settings.MinimizeToTray = value; SaveSettings(false); OnPropertyChanged(); } }
         public bool AutoReconnect { get => _settings.AutoReconnect; set { _settings.AutoReconnect = value; SaveSettings(false); OnPropertyChanged(); } }
@@ -363,19 +392,28 @@ namespace NexDesk.Mesh.ViewModels
             {
                 throw new InvalidOperationException("需要管理员权限才能创建虚拟网卡，请右键以管理员身份运行 NexDesk 联机。");
             }
-            if (!IsIdle)
+            await _roomGate.WaitAsync();
+            try
             {
-                await DisconnectAsync();
+                if (_closing) return;
+                if (!await DisconnectCoreAsync())
+                    throw new InvalidOperationException(FirewallStatus);
+                var binaries = await EnsureEngineAsync();
+                if (_closing) return;
+                _userStopped = false;
+                _reconnectAttempts = 0;
+                StartEngine(binaries, item);
             }
-            var binaries = await EnsureEngineAsync();
-            _userStopped = false;
-            _reconnectAttempts = 0;
-            StartEngine(binaries, item);
+            finally { _roomGate.Release(); }
         }
 
         private void StartEngine(EasyTierBinaries binaries, RoomItem item)
         {
             Peers.Clear();
+            _firewallSnapshot = new();
+            FirewallPeerIpv4 = "";
+            FirewallPort = "";
+            FirewallProtocol = null;
             _node = null;
             MyIp = "分配中…";
             MyNat = "检测中…";
@@ -392,6 +430,7 @@ namespace NexDesk.Mesh.ViewModels
             Page = "lobby";
 
             _sessionCts?.Cancel();
+            _sessionCts?.Dispose();
             _sessionCts = new CancellationTokenSource();
             _engine.Start(binaries, item.Room, _settings);
             _ = TuneWhenAdapterReadyAsync(_sessionCts.Token);
@@ -399,9 +438,25 @@ namespace NexDesk.Mesh.ViewModels
 
         private async Task DisconnectAsync()
         {
+            await _roomGate.WaitAsync();
+            try { await DisconnectCoreAsync(); }
+            finally { _roomGate.Release(); }
+        }
+
+        private async Task<bool> DisconnectCoreAsync()
+        {
             _userStopped = true;
             _sessionCts?.Cancel();
-            await _engine.StopAsync();
+            var revocation = _gameFirewall.RevokeAsync();
+            try { await _engine.StopAsync(); }
+            finally
+            {
+                if (!await revocation) AppendLog("[NexDesk] " + FirewallStatus);
+                RefreshFirewallStatus();
+            }
+            _firewallSnapshot = new();
+            _sessionCts?.Dispose();
+            _sessionCts = null;
             Peers.Clear();
             MyIp = "—";
             MyNat = "—";
@@ -411,6 +466,7 @@ namespace NexDesk.Mesh.ViewModels
             TuningStatus = string.Empty;
             CurrentRoom = null;
             InviteCode = string.Empty;
+            return await revocation;
         }
 
         private async Task TuneWhenAdapterReadyAsync(CancellationToken cancellationToken)
@@ -432,18 +488,57 @@ namespace NexDesk.Mesh.ViewModels
 
         private async Task ApplyTuningAsync(bool manual)
         {
-            if (!TuneInterfaceMetric && !FirewallAllow && !manual)
+            if (!TuneInterfaceMetric && !manual)
             {
                 return;
             }
-            TuningStatus = "正在优化网卡与防火墙…";
-            string result = await GameNetTuner.ApplyAsync(manual || TuneInterfaceMetric, manual || FirewallAllow, _binaries?.CorePath);
+            TuningStatus = "正在调整虚拟网卡优先级…";
+            string result = await GameNetTuner.ApplyMetricAsync();
             TuningStatus = result;
             AppendLog("[NexDesk] " + result);
             if (manual)
             {
                 ShowToast(result);
             }
+        }
+
+        private async Task GrantFirewallAsync()
+        {
+            var lifetime = _sessionCts?.Token;
+            var room = CurrentRoom;
+            if (!IsAdministrator || !IsConnected || room == null || lifetime == null)
+                throw new InvalidOperationException("请以管理员身份进入当前联机房间。");
+            var snapshot = _firewallSnapshot;
+            string ip = FirewallPeerIpv4.Trim();
+            string peerId = snapshot.Peers.FirstOrDefault(peer => !peer.IsLocal && peer.Ipv4 == ip)?.Id ?? "";
+            if (!int.TryParse(FirewallPort, NumberStyles.None, CultureInfo.InvariantCulture, out int port))
+                throw new ArgumentException("请填写 1 到 65535 之间的本机游戏端口。");
+            var scope = GameFirewallScope.Resolve(room.Room.Id, snapshot, peerId, ip, port, FirewallProtocol ?? "");
+            var result = await _gameFirewall.GrantAsync(scope,
+                () => !lifetime.Value.IsCancellationRequested && IsFirewallScopeCurrent(scope));
+            RefreshFirewallStatus();
+            AppendLog("[NexDesk] " + result.Message);
+            ShowToast(result.Message);
+        }
+
+        private async Task RemoveFirewallAsync()
+        {
+            var result = await _gameFirewall.RemoveAllAsync();
+            RefreshFirewallStatus();
+            AppendLog("[NexDesk] " + result.Message);
+            ShowToast(result.Message);
+        }
+
+        private bool IsFirewallScopeCurrent(GameFirewallScope scope) =>
+            !_userStopped && _engine.State == EngineState.Running && scope.IsCurrent(CurrentRoom?.Room.Id, _firewallSnapshot);
+
+        private void RefreshFirewallStatus()
+        {
+            var status = _gameFirewall.Status;
+            if (_shownFirewallStatus == status) return;
+            _shownFirewallStatus = status;
+            OnPropertyChanged(nameof(FirewallStatus));
+            OnPropertyChanged(nameof(FirewallWarning));
         }
 
         // ── Engine callbacks ────────────────────────────────────────
@@ -488,19 +583,21 @@ namespace NexDesk.Mesh.ViewModels
             var room = CurrentRoom;
             var binaries = _binaries;
             var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(delay) };
-            timer.Tick += (_, _) =>
+            timer.Tick += async (_, _) =>
             {
                 timer.Stop();
                 if (!_userStopped && State == EngineState.Faulted && CurrentRoom == room)
                 {
+                    await _roomGate.WaitAsync();
                     try
                     {
-                        StartEngine(binaries, room);
+                        if (_closing || _userStopped || State != EngineState.Faulted || CurrentRoom != room) return;
+                        if (await _gameFirewall.RevokeAsync() && !_closing)
+                            StartEngine(binaries, room);
+                        RefreshFirewallStatus();
                     }
-                    catch (Exception error)
-                    {
-                        ReportError(error);
-                    }
+                    catch (Exception error) { ReportError(error); }
+                    finally { _roomGate.Release(); }
                 }
             };
             timer.Start();
@@ -527,6 +624,7 @@ namespace NexDesk.Mesh.ViewModels
             {
                 return;
             }
+            _firewallSnapshot = snapshot;
             if (snapshot.Node != null)
             {
                 _node = snapshot.Node;
@@ -678,7 +776,7 @@ namespace NexDesk.Mesh.ViewModels
                 await Task.Delay(150);
             }
             peer.PingResult = samples.Count == 0
-                ? "Ping 不通（对方防火墙未放行？让对方点「立即优化网络」）"
+                ? "Ping 不通（ICMP 可能被过滤。游戏端口放行与 Ping 独立）"
                 : $"实测 {samples.Average():F0} ms · 抖动 {(samples.Max() - samples.Min())} ms · 丢包 {lost * 20}%";
         }
 
@@ -836,9 +934,10 @@ namespace NexDesk.Mesh.ViewModels
 
         public async Task ShutdownAsync()
         {
+            _closing = true;
             _userStopped = true;
             _sessionCts?.Cancel();
-            await _engine.StopAsync();
+            await DisconnectAsync();
         }
 
         public void Dispose()

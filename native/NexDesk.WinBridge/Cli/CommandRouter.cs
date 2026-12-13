@@ -79,6 +79,10 @@ namespace NexDesk.WinBridge.Cli
                         StatusBarCommand.Run(new CommandLine(rest));
                         return 0;
 
+                    case "audio-loopback":
+                        SystemAudioCommand.Run(new CommandLine(rest));
+                        return 0;
+
                     case "serve":
                         ServeCommand.Run(new CommandLine(rest));
                         return 0;

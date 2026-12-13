@@ -4,12 +4,16 @@ import android.content.Context
 import android.os.SystemClock
 import android.util.Base64
 import com.nexdesk.companion.host.NexDeskHostManager
+import com.nexdesk.companion.stream.VideoPacket
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +34,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -38,10 +43,17 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /** Controller client for the NexDesk WebSocket protocol. */
-class NexDeskSignalingClient(context: Context) {
-    val store = LocalStore(context)
-
-    private val http = OkHttpClient.Builder().pingInterval(25, TimeUnit.SECONDS).build()
+class NexDeskSignalingClient internal constructor(
+    val store: LocalStore,
+    private val http: OkHttpClient,
+    private val sockets: WebSocket.Factory = http,
+    private val retryDelayMs: Long = 750,
+    private val elapsedMs: () -> Long = SystemClock::elapsedRealtime
+) {
+    constructor(context: Context) : this(
+        LocalStore(context), OkHttpClient.Builder().pingInterval(5, TimeUnit.SECONDS)
+            .followRedirects(false).followSslRedirects(false).build()
+    )
     private val accountHttp = http.newBuilder()
         .followRedirects(false).followSslRedirects(false).callTimeout(10, TimeUnit.SECONDS).build()
     private val accountMutex = Mutex()
@@ -50,13 +62,86 @@ class NexDeskSignalingClient(context: Context) {
     // Socket callbacks, session transitions, and the RPC table share this instance's monitor.
     private var socket: WebSocket? = null
     private var ownerToken: String? = null
-    private var sessionRequestId: String? = null
+    private var connection: Connection? = null
+    private var networkAvailable = true
+    private var reconnectJob: Job? = null
+    private var authTimeout: Job? = null
+    private var reconnectFailures = 0
+    private var sessionRequest: SessionRequest? = null
+    private var activeTarget: SessionTarget? = null
+    private var resumeTarget: SessionTarget? = null
     private var trustedQueryId: String? = null
     private var trustedDevices: Map<String, Device> = emptyMap()
     private var directJob: Job? = null
     private var directAttempt: DirectAttempt? = null
     private var directSocket: WebSocket? = null
     private val pendingRpcs = mutableMapOf<String, PendingRpc>()
+    internal class VideoFeed(val sessionId: String, val transport: String) {
+        val streamId = UUID.randomUUID().toString()
+        // Sequence gaps let the decoder detect an evicted reference frame.
+        val frames = Channel<VideoPacket>(4, BufferOverflow.DROP_OLDEST)
+        var directSequence = 0L
+        var receivingOn: WebSocket? = null
+        var startedOn: WebSocket? = null
+    }
+    private var videoFeed: VideoFeed? = null
+
+    internal suspend fun startVideo(feed: VideoFeed, display: Int, width: Int, fps: Int, kbps: Int) {
+        val params = videoParams(feed).put("displayIndex", display)
+            .put("maxWidth", width).put("fps", fps).put("bitrateKbps", kbps)
+        // Use one ordered connection for starts and stops across route changes. Media packets have
+        // no stream ID, so direct delivery also waits for an acknowledgement on the media socket.
+        val ready = rpc("video.start", params, "human:android", feed.sessionId, feed).getOrThrow()
+        check(isVideoReady(feed, ready)) { "主机未启用 H.264" }
+        if (feed.transport != "relay") {
+            val barrier = rpc("video.keyframe", videoParams(feed), "human:android", feed.sessionId, feed).getOrThrow()
+            check(barrier.optBoolean("ok")) { "直连视频未就绪" }
+        }
+        synchronized(this) {
+            check(videoFeed === feed && feed.receivingOn != null) { "视频连接已切换" }
+            // Direct already requested an IDR on the receiving socket as its ordering barrier.
+            if (feed.transport == "relay") requestVideoKey(feed)
+        }
+    }
+
+    @Synchronized
+    internal fun requestVideoKey(feed: VideoFeed) {
+        val destination = feed.receivingOn ?: return
+        if (videoFeed !== feed) return
+        if (!sendVideoCommand(destination, feed, "video.keyframe")) {
+            if (destination === directSocket) {
+                directClosed(destination)
+                destination.cancel()
+            } else signalingClosed(destination, "信令连接不可用")
+        }
+    }
+
+    @Synchronized
+    internal fun stopVideo(feed: VideoFeed) {
+        if (videoFeed === feed) closeVideoFeed()
+        feed.frames.cancel()
+        val origin = feed.startedOn ?: return
+        feed.startedOn = null
+        if (_session.value?.sessionId == feed.sessionId && socket === origin &&
+            !sendVideoCommand(origin, feed, "video.stop")) {
+            signalingClosed(origin, "信令连接不可用")
+        }
+    }
+
+    private fun videoParams(feed: VideoFeed) = JSONObject().put("streamId", feed.streamId)
+
+    private fun sendVideoCommand(destination: WebSocket, feed: VideoFeed, method: String): Boolean =
+        destination.send(frame("rpc.request").put("sessionId", feed.sessionId).put("requestId", newId())
+            .put("actor", "human:android").put("method", method).put("params", videoParams(feed)).toString())
+
+    private fun closeVideoFeed() {
+        videoFeed?.frames?.cancel()
+        videoFeed = null
+    }
+
+    private fun isVideoReady(feed: VideoFeed, response: JSONObject): Boolean =
+        response.optBoolean("ok") && response.optString("streamId") == feed.streamId &&
+            response.optString("codec") == "h264"
 
     private val _connected = MutableStateFlow(false)
     val connected: StateFlow<Boolean> = _connected.asStateFlow()
@@ -66,7 +151,7 @@ class NexDeskSignalingClient(context: Context) {
     val account: StateFlow<AccountInfo?> = _account.asStateFlow()
     private val _devices = MutableStateFlow<List<Device>>(emptyList())
     val devices: StateFlow<List<Device>> = _devices.asStateFlow()
-    private val _savedHosts = MutableStateFlow(store.savedHosts)
+    private val _savedHosts = MutableStateFlow(savedHostsForCurrentServer())
     val savedHosts: StateFlow<List<SavedHost>> = _savedHosts.asStateFlow()
     private val _session = MutableStateFlow<ActiveSession?>(null)
     val session: StateFlow<ActiveSession?> = _session.asStateFlow()
@@ -74,6 +159,7 @@ class NexDeskSignalingClient(context: Context) {
     val statusText: StateFlow<String> = _statusText.asStateFlow()
     private val _lastNotice = MutableStateFlow<String?>(null)
     val lastNotice: StateFlow<String?> = _lastNotice.asStateFlow()
+    private var displayQuery = 0L
     private val _displays = MutableStateFlow<List<DisplayInfo>>(emptyList())
     val displays: StateFlow<List<DisplayInfo>> = _displays.asStateFlow()
     private val _privacyEnabled = MutableStateFlow(false)
@@ -107,18 +193,89 @@ class NexDeskSignalingClient(context: Context) {
             store.saveAccount(normalized, authToken.orEmpty(), null)
         }
         store.saveConnection(normalized, authToken.orEmpty(), authLabel)
-        ownerToken = authToken
-        _statusText.value = "正在连接信令…"
-        socket = http.newWebSocket(request, signalingListener(authToken, authLabel))
+        connection = Connection(request, authToken, authLabel)
+        publishSavedHosts()
+        if (networkAvailable) openSignaling()
+        else _statusText.value = "等待网络恢复…"
         return true
     }
 
     @Synchronized
     fun disconnect() {
+        connection = null
+        resumeTarget = null
+        reconnectFailures = 0
+        reconnectJob?.cancel()
+        reconnectJob = null
         val previous = socket
         socket = null
         resetConnection("未连接")
         previous?.close(1000, "user disconnect")
+    }
+
+    @Synchronized
+    internal fun networkChanged(available: Boolean) {
+        networkAvailable = available
+        restartSignaling(if (available) "网络已切换，正在重连…" else "网络已断开，等待恢复…")
+    }
+
+    @Synchronized
+    internal fun resumedAfterSleep() {
+        if (networkAvailable) restartSignaling("正在恢复信令连接…")
+    }
+
+    private fun restartSignaling(status: String) {
+        if (connection == null) return
+        reconnectJob?.cancel()
+        reconnectJob = null
+        reconnectFailures = 0
+        val previous = socket
+        if (previous != null) rememberSessionForRecovery()
+        socket = null
+        resetConnection(status)
+        previous?.cancel()
+        if (networkAvailable) scheduleReconnect()
+    }
+
+    private fun openSignaling() {
+        val next = connection ?: return
+        if (socket != null || !networkAvailable) return
+        ownerToken = next.token
+        _statusText.value = "正在连接信令…"
+        val opened = sockets.newWebSocket(next.request, signalingListener(next.token, next.label))
+        socket = opened
+        authTimeout = scope.launch {
+            delay(8_000)
+            synchronized(this@NexDeskSignalingClient) {
+                if (socket === opened && !_connected.value) signalingClosed(opened, "信令鉴权超时")
+            }
+        }
+    }
+
+    private fun scheduleReconnect() {
+        val target = connection ?: return
+        if (!networkAvailable || reconnectJob != null) return
+        val wait = retryDelayMs * (1L shl reconnectFailures.coerceAtMost(4))
+        reconnectFailures = (reconnectFailures + 1).coerceAtMost(4)
+        reconnectJob = scope.launch {
+            delay(wait)
+            val retry = currentCoroutineContext()[Job]
+            synchronized(this@NexDeskSignalingClient) {
+                if (connection !== target || reconnectJob !== retry) return@synchronized
+                reconnectJob = null
+                openSignaling()
+            }
+        }
+    }
+
+    private fun rememberSessionForRecovery() {
+        val request = sessionRequest
+        // A newer explicit request takes priority over the old desktop.
+        if (request != null) resumeTarget = request.target?.takeIf { it.recovering }
+        else resumeTarget = activeTarget ?: resumeTarget
+        if (_session.value != null && activeTarget == null) {
+            _lastNotice.value = "临时协助已断开，请重新发起连接"
+        }
     }
 
     suspend fun fetchAccountStatus(serverUrl: String): Result<AccountServerStatus> = accountResult {
@@ -231,7 +388,7 @@ class NexDeskSignalingClient(context: Context) {
 
     @Synchronized
     fun connectOwned(deviceId: String) {
-        requestSession("session.connect_owned") { put("deviceId", deviceId) }
+        requestTarget(SessionTarget(deviceId, CONTROL_SCOPES))
     }
 
     @Synchronized
@@ -250,33 +407,36 @@ class NexDeskSignalingClient(context: Context) {
 
     @Synchronized
     fun connectTrusted(deviceId: String) {
-        val host = store.savedHosts.find { it.deviceId == deviceId }
+        val host = savedHostsForCurrentServer().find { it.deviceId == deviceId }
         if (host == null) {
             showNotice("没有此设备的信任凭据")
             return
         }
 
-        requestSession("session.connect_trusted", host.scopes) {
-            put("deviceId", host.deviceId)
-            put("trustToken", host.trustToken)
+        if (host.signalingServer == null) {
+            showNotice("旧信任凭据缺少服务器记录，请重新协助并保存设备")
+            return
         }
+        requestTarget(SessionTarget(host.deviceId, host.scopes, host.trustId))
     }
 
     @Synchronized
     fun removeSavedHost(deviceId: String) {
-        store.removeSavedHost(deviceId)
+        store.removeSavedHost(deviceId, currentServer())
         trustedDevices = trustedDevices - deviceId
         publishSavedHosts()
         if (_connected.value) queryTrustedDevices()
     }
 
     @Synchronized
-    fun closeSession() {
-        sessionRequestId = null
-        val current = _session.value ?: return
-        sendClose(current.sessionId)
+    fun closeSession(expectedSessionId: String? = null) {
+        val current = _session.value
+        if (expectedSessionId != null && current?.sessionId != expectedSessionId) return
+        sessionRequest = null
+        resumeTarget = null
+        if (current == null) return
         resetSession("会话已关闭")
-        _statusText.value = "会话已关闭"
+        if (sendClose(current.sessionId)) _statusText.value = "会话已关闭"
     }
 
     @Synchronized
@@ -333,31 +493,42 @@ class NexDeskSignalingClient(context: Context) {
     suspend fun rpcSuspend(
         method: String,
         params: JSONObject = JSONObject(),
-        actor: String = "human:android"
-    ): Result<JSONObject> = rpc(method, params, actor)
+        actor: String = "human:android",
+        expectedSessionId: String? = null
+    ): Result<JSONObject> = rpc(method, params, actor, expectedSessionId)
 
     suspend fun captureScreen(
         displayIndex: Int = 0,
         quality: Int = 68,
-        maxWidth: Int = 1280
+        maxWidth: Int = 1280,
+        expectedSessionId: String? = null,
+        expectedTransport: String? = null
     ): Result<ScreenFrame> {
-        val startedAt = SystemClock.elapsedRealtime()
+        val startedAt = elapsedMs()
         val params = JSONObject().put("format", "jpeg").put("displayIndex", displayIndex)
             .put("quality", quality).put("maxWidth", maxWidth)
-        return rpcSuspend("screen.capture", params).mapCatching {
+        return rpc("screen.capture", params, "human:android", expectedSessionId,
+            expectedTransport = expectedTransport).mapCatching {
             ScreenFrame(
                 displayIndex = it.optInt("displayIndex", displayIndex),
                 width = it.getInt("width"),
                 height = it.getInt("height"),
                 jpegBytes = Base64.decode(it.getString("base64"), Base64.DEFAULT),
-                elapsedMs = SystemClock.elapsedRealtime() - startedAt
+                elapsedMs = elapsedMs() - startedAt
             )
         }
     }
 
-    suspend fun queryDisplays(): Result<List<DisplayInfo>> {
-        val active = session.value ?: return Result.failure(IllegalStateException("请先连接设备"))
-        return rpc("sys.info", JSONObject(), "human:android", active.sessionId).mapCatching { result ->
+    suspend fun queryDisplays(expectedSessionId: String? = null): Result<List<DisplayInfo>> {
+        val (active, queryId) = synchronized(this) {
+            val current = _session.value ?: return Result.failure(IllegalStateException("请先连接设备"))
+            if (expectedSessionId != null && current.sessionId != expectedSessionId) {
+                return Result.failure(IllegalStateException("会话已切换"))
+            }
+            current to ++displayQuery
+        }
+        return rpc("screen.displays", JSONObject(), "human:android", active.sessionId,
+            expectedTransport = active.transport).mapCatching { result ->
             val displayList = result.getJSONArray("displays").objects().map { display ->
                 DisplayInfo(
                     display.getInt("index"), display.optString("name"), display.optBoolean("primary"),
@@ -366,37 +537,46 @@ class NexDeskSignalingClient(context: Context) {
                 )
             }
             synchronized(this) {
-                if (_session.value?.sessionId == active.sessionId) _displays.value = displayList
+                val current = _session.value
+                if (queryId == displayQuery && current?.sessionId == active.sessionId &&
+                    current.transport == active.transport) {
+                    _displays.value = displayList
+                }
             }
             displayList
         }
     }
 
-    suspend fun sendClick(x: Int, y: Int, button: String = "left", doubleClick: Boolean = false): Result<Unit> =
-        rpcSuspend("input.click", JSONObject().put("x", x).put("y", y)
-            .put("button", button).put("doubleClick", doubleClick)).map { Unit }
+    suspend fun sendClick(
+        x: Int, y: Int, button: String = "left", doubleClick: Boolean = false, expectedSessionId: String? = null
+    ): Result<Unit> = rpcSuspend("input.click", JSONObject().put("x", x).put("y", y)
+        .put("button", button).put("doubleClick", doubleClick), expectedSessionId = expectedSessionId).map { Unit }
 
-    suspend fun sendScroll(deltaY: Int, x: Int? = null, y: Int? = null): Result<Unit> {
+    suspend fun sendScroll(deltaY: Int, x: Int? = null, y: Int? = null, expectedSessionId: String? = null): Result<Unit> {
         val params = JSONObject().put("deltaY", deltaY)
         x?.let { params.put("x", it) }
         y?.let { params.put("y", it) }
-        return rpcSuspend("input.scroll", params).map { Unit }
+        return rpcSuspend("input.scroll", params, expectedSessionId = expectedSessionId).map { Unit }
     }
 
-    suspend fun sendType(text: String, pressEnter: Boolean = false): Result<Unit> =
-        rpcSuspend("input.type", JSONObject().put("text", text).put("pressEnter", pressEnter)).map { Unit }
+    suspend fun sendType(text: String, pressEnter: Boolean = false, expectedSessionId: String? = null): Result<Unit> =
+        rpcSuspend("input.type", JSONObject().put("text", text).put("pressEnter", pressEnter),
+            expectedSessionId = expectedSessionId).map { Unit }
 
-    suspend fun sendHotkey(keys: List<String>): Result<Unit> =
-        rpcSuspend("input.hotkey", JSONObject().put("keys", JSONArray(keys))).map { Unit }
+    suspend fun sendHotkey(keys: List<String>, expectedSessionId: String? = null): Result<Unit> =
+        rpcSuspend("input.hotkey", JSONObject().put("keys", JSONArray(keys)), expectedSessionId = expectedSessionId).map { Unit }
 
-    suspend fun getRemoteClipboard(): Result<String> =
-        rpcSuspend("clipboard.get").mapCatching { it.getString("text") }
+    suspend fun getRemoteClipboard(expectedSessionId: String? = null): Result<String> =
+        rpcSuspend("clipboard.get", expectedSessionId = expectedSessionId).mapCatching { it.getString("text") }
 
-    suspend fun setRemoteClipboard(text: String): Result<Unit> =
-        rpcSuspend("clipboard.set", JSONObject().put("text", text)).map { Unit }
+    suspend fun setRemoteClipboard(text: String, expectedSessionId: String? = null): Result<Unit> =
+        rpcSuspend("clipboard.set", JSONObject().put("text", text), expectedSessionId = expectedSessionId).map { Unit }
 
-    suspend fun togglePrivacy(enabled: Boolean): Result<Boolean> {
+    suspend fun togglePrivacy(enabled: Boolean, expectedSessionId: String? = null): Result<Boolean> {
         val active = session.value ?: return Result.failure(IllegalStateException("请先连接设备"))
+        if (expectedSessionId != null && active.sessionId != expectedSessionId) {
+            return Result.failure(IllegalStateException("会话已切换"))
+        }
         val params = JSONObject().put("enabled", enabled)
         return rpc("stream.privacy", params, "human:android", active.sessionId).mapCatching {
             val actual = it.getBoolean("enabled")
@@ -407,16 +587,18 @@ class NexDeskSignalingClient(context: Context) {
         }
     }
 
-    suspend fun prepareStream(): Result<JSONObject> {
+    suspend fun prepareStream(expectedSessionId: String? = null): Result<JSONObject> {
         val params = JSONObject().put("width", 1920).put("height", 1080).put("fps", 144)
             .put("bitrateKbps", 50000).put("chroma444", true).put("useVirtualDisplay", true)
-        return rpcSuspend("stream.prepare", params)
+        return rpcSuspend("stream.prepare", params, expectedSessionId = expectedSessionId)
     }
 
-    suspend fun execShell(command: String, shell: String = "pwsh", aiActor: Boolean = false): Result<ShellResult> {
+    suspend fun execShell(
+        command: String, shell: String = "pwsh", aiActor: Boolean = false, expectedSessionId: String? = null
+    ): Result<ShellResult> {
         val params = JSONObject().put("command", command).put("shell", shell)
         val actor = if (aiActor) "ai:android" else "human:android"
-        return rpcSuspend("shell.exec", params, actor).mapCatching {
+        return rpcSuspend("shell.exec", params, actor, expectedSessionId).mapCatching {
             ShellResult(it.getInt("exitCode"), it.getString("stdout"), it.getString("stderr"), it.getLong("durationMs"))
         }
     }
@@ -465,6 +647,14 @@ class NexDeskSignalingClient(context: Context) {
 
         override fun onMessage(webSocket: WebSocket, text: String) {
             val message = parseFrame(text) ?: return
+            if (message.optString("type") == "video.frame") {
+                val sessionId = message.optString("sessionId")
+                val feed = synchronized(this@NexDeskSignalingClient) {
+                    videoFeed?.takeIf { it.sessionId == sessionId && it.receivingOn === webSocket }
+                } ?: return
+                VideoPacket.relay(message)?.let { feed.frames.trySend(it) }
+                return
+            }
             synchronized(this@NexDeskSignalingClient) {
                 if (socket === webSocket) handleSignal(webSocket, message)
             }
@@ -487,9 +677,11 @@ class NexDeskSignalingClient(context: Context) {
     @Synchronized
     private fun signalingClosed(webSocket: WebSocket, reason: String) {
         if (socket !== webSocket) return
+        rememberSessionForRecovery()
         socket = null
         resetConnection(reason)
-        _lastNotice.value = reason
+        webSocket.cancel()
+        scheduleReconnect()
     }
 
     private fun handleSignal(webSocket: WebSocket, message: JSONObject) {
@@ -502,7 +694,16 @@ class NexDeskSignalingClient(context: Context) {
                 _account.value = readAccount(message.optJSONObject("account"))
                 _connected.value = true
                 _statusText.value = if (owner) "已鉴权 · 自有设备权限" else "已鉴权 · 临时协助权限"
-                if (firstResponse) refreshAll()
+                authTimeout?.cancel()
+                authTimeout = null
+                reconnectFailures = 0
+                if (firstResponse) {
+                    refreshAll()
+                    val target = resumeTarget
+                    resumeTarget = null
+                    if (socket === webSocket && target != null) requestTarget(target.copy(recovering = true))
+                    else if (target != null) resumeTarget = target
+                }
             }
             "devices.list.result" -> if (_hasOwnerAccess.value) {
                 _devices.value = parseDevices(message)
@@ -513,8 +714,8 @@ class NexDeskSignalingClient(context: Context) {
                 publishSavedHosts()
             }
             "session.ready", "session.established" -> establishSession(message)
-            "session.rejected" -> if (requestId == sessionRequestId) {
-                sessionRequestId = null
+            "session.rejected" -> if (requestId == sessionRequest?.id) {
+                sessionRequest = null
                 showNotice(message.optString("message", message.optString("code")))
             }
             "trust.granted" -> {
@@ -530,7 +731,7 @@ class NexDeskSignalingClient(context: Context) {
             }
             "rpc.response" -> settleRpc(webSocket, message)
             "error" -> {
-                if (requestId == sessionRequestId) sessionRequestId = null
+                if (requestId == sessionRequest?.id) sessionRequest = null
                 if (requestId == trustedQueryId) trustedQueryId = null
                 val error = message.optString("message", message.optString("code", "未知错误"))
                 val pending = pendingRpcs[requestId]
@@ -544,42 +745,79 @@ class NexDeskSignalingClient(context: Context) {
         }
     }
 
-    private fun requestSession(type: String, scopes: List<String> = CONTROL_SCOPES, fill: JSONObject.() -> Unit) {
+    private fun requestTarget(target: SessionTarget) {
+        if (target.trustId == null) {
+            if (!_hasOwnerAccess.value) {
+                showNotice("需要自有设备权限")
+                return
+            }
+            requestSession("session.connect_owned", target.scopes, target) { put("deviceId", target.deviceId) }
+        } else {
+            val host = savedHostsForCurrentServer().find {
+                it.deviceId == target.deviceId && it.trustId == target.trustId && it.signalingServer != null
+            }
+            if (host == null) {
+                showNotice("设备信任已变更，请重新连接设备")
+                return
+            }
+            val scopes = target.scopes.intersect(host.scopes.toSet()).toList()
+            requestSession("session.connect_trusted", scopes, target) {
+                put("deviceId", host.deviceId)
+                put("trustToken", host.trustToken)
+            }
+        }
+    }
+
+    private fun requestSession(
+        type: String, scopes: List<String> = CONTROL_SCOPES, target: SessionTarget? = null,
+        fill: JSONObject.() -> Unit
+    ) {
         if (!_connected.value) {
             showNotice("请先连接信令服")
+            return
+        }
+        if (scopes.isEmpty()) {
+            showNotice("设备没有可用的授权")
             return
         }
         val requestId = newId()
         val message = frame(type).put("requestId", requestId)
             .put("requestedScopes", JSONArray(scopes)).apply(fill)
-        if (sendSignal(message)) {
-            sessionRequestId = requestId
-            _statusText.value = "正在请求会话…"
-        }
+        sessionRequest = SessionRequest(requestId, target, scopes)
+        if (sendSignal(message)) _statusText.value = "正在请求会话…"
     }
 
     private fun establishSession(message: JSONObject) {
         val sessionId = message.optionalString("sessionId") ?: return
         val current = _session.value
         if (current?.sessionId == sessionId) return
-        if (message.optString("requestId") != sessionRequestId) {
+        val request = sessionRequest
+        if (request == null || message.optString("requestId") != request.id) {
             sendClose(sessionId)
             return
         }
-        sessionRequestId = null
+        sessionRequest = null
 
         val deviceJson = message.optJSONObject("device")
         val device = deviceJson?.let(::parseDevice)
-        if (device == null) {
+        if (device == null || (request.target != null && request.target.deviceId != device.deviceId)) {
             sendClose(sessionId)
             showNotice("会话缺少设备信息")
             return
         }
+        val origin = socket
         if (current != null) sendClose(current.sessionId)
+        if (socket !== origin) return
         resetSession("会话已切换")
 
-        val active = ActiveSession(sessionId, device, message.optJSONArray("grantedScopes").strings(),
-            trusted = message.optBoolean("trusted"))
+        val granted = message.optJSONArray("grantedScopes").strings()
+        if (!request.scopes.containsAll(granted) || (request.target?.recovering == true && granted.isEmpty())) {
+            sendClose(sessionId)
+            showNotice("会话返回了不匹配的授权")
+            return
+        }
+        val active = ActiveSession(sessionId, device, granted, trusted = message.optBoolean("trusted"))
+        activeTarget = request.target?.copy(scopes = granted, recovering = false)
         _session.value = active
         _privacyEnabled.value = deviceJson?.optJSONObject("stream")?.optBoolean("privacyScreenActive") == true
         _statusText.value = "已连接 ${device.name} · 中继"
@@ -595,12 +833,14 @@ class NexDeskSignalingClient(context: Context) {
         val trustId = grant.optionalString("trustId") ?: return
         val trustToken = grant.optionalString("trustToken") ?: return
         val device = active.device
+        val server = connection?.request?.url?.toString() ?: return
+        val scopes = grant.optJSONArray("scopes").strings().filter { it in active.grantedScopes }
         val host = SavedHost(
             device.deviceId,
             grant.optionalString("deviceName") ?: device.name,
             grant.optionalString("hostname") ?: device.hostname,
-            trustId, trustToken, grant.optJSONArray("scopes").strings(),
-            grant.optLong("grantedAt", System.currentTimeMillis())
+            trustId, trustToken, scopes, grant.optLong("grantedAt", System.currentTimeMillis()),
+            signalingServer = server
         )
         store.upsertSavedHost(host)
         trustedDevices = trustedDevices + (device.deviceId to device)
@@ -611,7 +851,7 @@ class NexDeskSignalingClient(context: Context) {
     }
 
     private fun queryTrustedDevices() {
-        val hosts = store.savedHosts
+        val hosts = savedHostsForCurrentServer().filter { it.signalingServer != null }
         trustedQueryId = null
         if (hosts.isEmpty()) return
         val requestId = newId()
@@ -624,20 +864,32 @@ class NexDeskSignalingClient(context: Context) {
         }
     }
 
+    private fun currentServer(): String? = connection?.request?.url?.toString()
+        ?: runCatching { signalingRequest(store.serverUrl).url.toString() }.getOrNull()
+
+    private fun savedHostsForCurrentServer(): List<SavedHost> {
+        val server = currentServer()
+        val saved = store.savedHosts
+        val current = saved.filter { it.signalingServer == server && server != null }
+        val currentIds = current.mapTo(mutableSetOf(), SavedHost::deviceId)
+        return current + saved.filter { it.signalingServer == null && it.deviceId !in currentIds }
+    }
+
     private fun publishSavedHosts() {
-        _savedHosts.value = store.savedHosts.map { host ->
+        _savedHosts.value = savedHostsForCurrentServer().map { host ->
             val live = trustedDevices[host.deviceId]
             host.copy(online = live?.online == true, device = live)
         }
     }
 
-    private fun sendClose(sessionId: String) {
+    private fun sendClose(sessionId: String): Boolean =
         sendSignal(frame("session.close").put("sessionId", sessionId).put("reason", "controller requested"))
-    }
 
     private fun resetConnection(reason: String) {
         ownerToken = null
-        sessionRequestId = null
+        authTimeout?.cancel()
+        authTimeout = null
+        sessionRequest = null
         trustedQueryId = null
         trustedDevices = emptyMap()
         _connected.value = false
@@ -650,6 +902,7 @@ class NexDeskSignalingClient(context: Context) {
     }
 
     private fun resetSession(reason: String) {
+        closeVideoFeed()
         directJob?.cancel()
         directJob = null
         val direct = directAttempt
@@ -658,6 +911,7 @@ class NexDeskSignalingClient(context: Context) {
         direct?.authenticated?.complete(false)
         direct?.socket?.cancel()
         _session.value = null
+        activeTarget = null
         _displays.value = emptyList()
         _privacyEnabled.value = false
         failPendingRpcs(reason)
@@ -667,29 +921,61 @@ class NexDeskSignalingClient(context: Context) {
         method: String,
         params: JSONObject,
         actor: String,
-        expectedSessionId: String? = null
+        expectedSessionId: String? = null,
+        feed: VideoFeed? = null,
+        expectedTransport: String? = null
     ): Result<JSONObject> {
-        currentCoroutineContext().ensureActive()
+        val caller = currentCoroutineContext()
         val requestId = newId()
         val result = CompletableDeferred<JSONObject>()
         synchronized(this) {
+            caller.ensureActive()
             val active = _session.value
                 ?: return Result.failure(IllegalStateException("请先连接设备"))
-            if (expectedSessionId != null && active.sessionId != expectedSessionId) {
+            if ((expectedSessionId != null && active.sessionId != expectedSessionId) ||
+                (expectedTransport != null && active.transport != expectedTransport)) {
                 return Result.failure(IllegalStateException("会话已切换"))
+            }
+            val required = RPC_SCOPES[method]
+            if (required != null && required !in active.grantedScopes) {
+                return Result.failure(IllegalStateException("当前会话未获 $required 权限"))
+            }
+            if (feed != null && (active.transport != feed.transport ||
+                    (method != "video.start" && videoFeed !== feed))) {
+                return Result.failure(IllegalStateException("视频连接已切换"))
             }
             val payload = frame("rpc.request").put("requestId", requestId)
                 .put("sessionId", active.sessionId).put("method", method).put("params", params)
                 .put("actor", actor).toString()
-            val destination = sendRpc(payload)
-                ?: return Result.failure(IOException("发送远程请求失败"))
-            pendingRpcs[requestId] = PendingRpc(active.sessionId, destination, result)
+            val destination = when {
+                feed == null -> sendRpc(payload)
+                method == "video.start" -> {
+                    closeVideoFeed()
+                    videoFeed = feed
+                    sendSignaling(payload)?.also { feed.startedOn = it }
+                }
+                else -> directSocket?.takeIf { direct ->
+                    if (direct.send(payload)) true else {
+                        directClosed(direct)
+                        direct.cancel()
+                        false
+                    }
+                }
+            } ?: return Result.failure(IOException("发送远程请求失败"))
+            val videoFence = feed?.takeIf { method == "video.keyframe" || it.transport == "relay" }
+            pendingRpcs[requestId] = PendingRpc(active.sessionId, destination, result, videoFence, method)
         }
 
         return try {
             val response = withTimeoutOrNull(RPC_TIMEOUT_MS) { result.await() }
             if (response == null) Result.failure(IOException("远程请求超时：$method"))
-            else Result.success(response)
+            else {
+                val current = _session.value
+                if ((expectedSessionId != null && current?.sessionId != expectedSessionId) ||
+                    (expectedTransport != null && current?.transport != expectedTransport)) {
+                    Result.failure(IOException("会话已切换"))
+                } else Result.success(response)
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -706,7 +992,14 @@ class NexDeskSignalingClient(context: Context) {
             directClosed(direct)
             direct.cancel()
         }
-        return socket?.takeIf { it.send(payload) }
+        return sendSignaling(payload)
+    }
+
+    private fun sendSignaling(payload: String): WebSocket? {
+        val current = socket ?: return null
+        if (current.send(payload)) return current
+        signalingClosed(current, "信令连接不可用")
+        return null
     }
 
     private fun settleRpc(webSocket: WebSocket, message: JSONObject) {
@@ -715,7 +1008,13 @@ class NexDeskSignalingClient(context: Context) {
         if (pending.socket !== webSocket || pending.sessionId != message.optString("sessionId")) return
         pendingRpcs.remove(requestId)
         if (message.optBoolean("ok")) {
-            pending.response.complete(message.optJSONObject("result") ?: JSONObject())
+            val response = message.optJSONObject("result") ?: JSONObject()
+            val feed = pending.videoFence
+            if (feed != null && videoFeed === feed &&
+                (if (pending.method == "video.start") isVideoReady(feed, response) else response.optBoolean("ok"))) {
+                feed.receivingOn = webSocket
+            }
+            pending.response.complete(response)
         } else {
             val error = message.optJSONObject("error")
             val reason = error?.optionalString("message") ?: error?.optionalString("code") ?: "远程请求失败"
@@ -735,12 +1034,12 @@ class NexDeskSignalingClient(context: Context) {
         for (endpoint in candidates) {
             currentCoroutineContext().ensureActive()
             val url = directUrl(endpoint) ?: continue
-            val startedAt = SystemClock.elapsedRealtime()
+            val startedAt = elapsedMs()
             val attempt = synchronized(this) {
                 if (_session.value?.sessionId != sessionId) return
                 val authenticated = CompletableDeferred<Boolean>()
                 val listener = directListener(sessionId, token, authenticated)
-                val newSocket = http.newWebSocket(Request.Builder().url(url).build(), listener)
+                val newSocket = sockets.newWebSocket(Request.Builder().url(url).build(), listener)
                 DirectAttempt(newSocket, authenticated).also { directAttempt = it }
             }
             val accepted = withTimeoutOrNull(DIRECT_TIMEOUT_MS) { attempt.authenticated.await() } == true
@@ -752,11 +1051,12 @@ class NexDeskSignalingClient(context: Context) {
                         "ipv4_lan" -> "direct-lan"
                         else -> "direct-mesh"
                     }
+                    closeVideoFeed()
                     directSocket = attempt.socket
                     _session.value = active.copy(
                         transport = transport,
                         directEndpoint = url.toString().replaceFirst("http://", "ws://"),
-                        directRttMs = SystemClock.elapsedRealtime() - startedAt
+                        directRttMs = elapsedMs() - startedAt
                     )
                     _statusText.value = "已连接 ${active.device.name} · 直连"
                     return
@@ -772,6 +1072,15 @@ class NexDeskSignalingClient(context: Context) {
         token: String,
         authenticated: CompletableDeferred<Boolean>
     ) = object : WebSocketListener() {
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+            synchronized(this@NexDeskSignalingClient) {
+                val feed = videoFeed ?: return
+                if (feed.receivingOn !== webSocket || webSocket !== directSocket ||
+                    feed.sessionId != sessionId || bytes.size > 8 * 1024 * 1024 + 17) return
+                VideoPacket.direct(bytes.toByteArray(), feed.directSequence++)?.let { feed.frames.trySend(it) }
+            }
+        }
+
         override fun onOpen(webSocket: WebSocket, response: Response) {
             synchronized(this@NexDeskSignalingClient) {
                 if (directAttempt?.socket !== webSocket) return
@@ -814,6 +1123,7 @@ class NexDeskSignalingClient(context: Context) {
         attempt.authenticated.complete(false)
         if (directSocket !== webSocket) return
 
+        closeVideoFeed()
         directSocket = null
         _session.value?.let { active ->
             _session.value = active.copy(transport = "relay", directEndpoint = null, directRttMs = null)
@@ -831,9 +1141,7 @@ class NexDeskSignalingClient(context: Context) {
     }
 
     private fun sendSignal(message: JSONObject): Boolean {
-        if (socket?.send(message.toString()) == true) return true
-        showNotice("信令连接不可用")
-        return false
+        return sendSignaling(message.toString()) != null
     }
 
     @Synchronized
@@ -881,10 +1189,20 @@ class NexDeskSignalingClient(context: Context) {
 
     private fun newId() = UUID.randomUUID().toString()
 
+    private data class Connection(val request: Request, val token: String?, val label: String)
+
+    private data class SessionTarget(
+        val deviceId: String, val scopes: List<String>, val trustId: String? = null, val recovering: Boolean = false
+    )
+
+    private data class SessionRequest(val id: String, val target: SessionTarget?, val scopes: List<String>)
+
     private data class PendingRpc(
         val sessionId: String,
         val socket: WebSocket,
-        val response: CompletableDeferred<JSONObject>
+        val response: CompletableDeferred<JSONObject>,
+        val videoFence: VideoFeed?,
+        val method: String
     )
 
     private data class DirectAttempt(
@@ -896,6 +1214,15 @@ class NexDeskSignalingClient(context: Context) {
         const val RPC_TIMEOUT_MS = 12_000L
         const val DIRECT_TIMEOUT_MS = 2_500L
         val DIRECT_KINDS = listOf("ipv6", "ipv4_lan", "easytier")
+        val RPC_SCOPES = mapOf(
+            "video.start" to "view_screen", "video.keyframe" to "view_screen",
+            "screen.capture" to "view_screen", "screen.displays" to "view_screen",
+            "sys.info" to "view_screen", "stream.prepare" to "view_screen",
+            "input.click" to "input_control", "input.scroll" to "input_control", "input.type" to "input_control",
+            "input.hotkey" to "input_control", "stream.privacy" to "input_control",
+            "clipboard.get" to "input_control", "clipboard.set" to "input_control",
+            "shell.exec" to "shell_exec", "power.wol" to "shell_exec"
+        )
         val CONTROL_SCOPES = listOf("view_screen", "input_control", "shell_exec", "ai_automation")
     }
 }

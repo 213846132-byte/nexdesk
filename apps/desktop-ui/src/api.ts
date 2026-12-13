@@ -21,9 +21,11 @@ function resolveDefaultGatewayUrl(): string {
 
 export const DEFAULT_GATEWAY_URL = resolveDefaultGatewayUrl();
 
-export type TransportKind = 'relay' | 'direct-ipv6' | 'direct-lan' | 'direct-mesh';
+export type TransportKind = 'relay' | 'direct-ipv6' | 'direct-lan' | 'direct-mesh' | 'direct-rtc';
 
 export interface ActiveSessionView {
+  mode?: 'owned' | 'assist';
+  reused?: boolean;
   sessionId: string;
   device: DeviceInfo;
   grantedScopes: PermissionScope[];
@@ -32,6 +34,7 @@ export interface ActiveSessionView {
   transport?: TransportKind;
   directEndpoint?: string;
   directRttMs?: number;
+  measured?: {rttMs: number; missed: number; mbps: number};
   trusted?: boolean;
 }
 
@@ -47,7 +50,16 @@ export interface AccountServerStatus {
   registrationOpen: boolean;
 }
 
-export interface GatewayStatus {
+export interface AccountSecurityView {
+  recoveryEnabled: boolean;
+  devices: { id: string; label: string; createdAt: number | null; current: boolean }[];
+  alerts: { kind: 'login' | 'failed-logins' | 'password-reset'; at: number; label?: string }[];
+}
+
+interface BindingStatus { connectionError?: string; agentError?: string }
+
+export interface GatewayStatus extends BindingStatus {
+  gatewayId?: string;
   connectedToSignaling: boolean;
   serverUrl: string;
   hasOwnerAccess: boolean;
@@ -130,7 +142,6 @@ export interface MeshSettingsDto {
   kcpProxy: boolean;
   multiThread: boolean;
   tuneInterfaceMetric: boolean;
-  firewallAllow: boolean;
   magicDns: boolean;
   shareDirectAddresses: boolean;
   minimizeToTray: boolean;
@@ -157,6 +168,7 @@ export interface MeshLocalStatus {
   startedAt?: string;
   uptimeSec?: number;
   tuningStatus?: string;
+  gameFirewall?: { message: string; warning: boolean; granted: boolean };
   routeHint?: string;
   inviteCode?: string;
   inviteText?: string;
@@ -190,6 +202,62 @@ export interface MeshGameGuide {
   host: string;
   join: string;
   ports: string;
+}
+
+export interface MeshRoomCheck {
+  id: string;
+  roomId: string;
+  peerId: string;
+  peerIpv4: string;
+  port: number;
+  expiresAt: string;
+  state: 'waiting' | 'testing' | 'finished' | 'expired' | 'stopped' | 'failed';
+  peerConfirmed: boolean;
+  versionMatches: boolean | null;
+  modsMatch: boolean | null;
+  broadcastAllowed: boolean;
+  broadcastReceived: boolean;
+  broadcastDelivered: boolean;
+  socketReleased: boolean;
+  detail: string | null;
+}
+
+export interface MeshRoomCheckStatus {
+  check: MeshRoomCheck | null;
+  roomExited: boolean;
+  exitAddressRemoved: boolean | null;
+}
+
+export interface MeshRoomCheckRequest {
+  roomId: string;
+  peerId: string;
+  port: number;
+  mode: 'offer' | 'join';
+  code: string;
+  consent: boolean;
+  allowBroadcast: boolean;
+  game: string;
+  version: string;
+  mods: string;
+  noMods: boolean;
+}
+
+export interface LatencyStats {
+  attempts: number;
+  received: number;
+  medianMs: number | null;
+  maxMs: number | null;
+}
+
+export interface LatencyReport {
+  measuredAt: number;
+  timeoutMs: number;
+  signaling: LatencyStats;
+  route?: TransportKind;
+  method?: 'net.ping' | 'net.probe';
+  unavailable?: 'scope' | 'unsupported' | 'failed';
+  remote?: LatencyStats;
+  processing?: LatencyStats;
 }
 
 export interface RemoteDiagnosticCheck {
@@ -232,6 +300,7 @@ export interface MeshFixResult {
 }
 
 export interface LocalAgentStatus {
+  assistState?: 'offline' | 'disabled' | 'locked' | 'waiting' | 'busy' | 'ready';
   online: boolean;
   mode: 'owned' | 'assist';
   deviceId: string;
@@ -266,6 +335,7 @@ function getAccessPinHeader(): Record<string, string> {
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
+    signal: !init?.method || init.method === 'GET' ? AbortSignal.timeout(4000) : undefined,
     ...init,
     headers: {
       'content-type': 'application/json',
@@ -327,14 +397,14 @@ export class GatewayApi {
   connectOwned(deviceId: string, scopes?: PermissionScope[]): Promise<ActiveSessionView> {
     return requestJson(`${this.baseUrl}/api/connect/owned`, {
       method: 'POST',
-      body: JSON.stringify({ deviceId, scopes }),
+      body: JSON.stringify({ deviceId, scopes, reuse: true }),
     });
   }
 
   connectTrusted(deviceId: string, scopes?: PermissionScope[]): Promise<ActiveSessionView> {
     return requestJson(`${this.baseUrl}/api/connect/trusted`, {
       method: 'POST',
-      body: JSON.stringify({ deviceId, scopes }),
+      body: JSON.stringify({ deviceId, scopes, reuse: true }),
     });
   }
 
@@ -361,15 +431,25 @@ export class GatewayApi {
     });
   }
 
+  openInput(sessionId: string): WebSocket {
+    const url = new URL(`/api/sessions/${encodeURIComponent(sessionId)}/input`, this.baseUrl);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    const pin = getAccessPinHeader()['X-NexDesk-Pin'];
+    if (pin) url.searchParams.set('pin', pin);
+    return new WebSocket(url);
+  }
+
   rpc<M extends RpcMethod>(
     sessionId: string,
     method: M,
     params: RpcMethodMap[M]['params'],
     actor = 'human:desktop-ui',
+    signal?: AbortSignal,
   ): Promise<RpcMethodMap[M]['result']> {
     return requestJson(`${this.baseUrl}/api/rpc`, {
       method: 'POST',
       body: JSON.stringify({ sessionId, method, params, actor }),
+      ...(signal ? { signal } : {}),
     });
   }
 
@@ -531,6 +611,19 @@ export class GatewayApi {
     return requestJson(`${this.baseUrl}/api/mesh/tune`, { method: 'POST', body: '{}' });
   }
 
+  grantMeshFirewall(scope: {
+    roomId: string;
+    peerId: string;
+    peerIpv4: string;
+    port: number;
+    protocol: 'TCP' | 'UDP';
+  }): Promise<{ ok: boolean; message: string }> {
+    return requestJson(`${this.baseUrl}/api/mesh/firewall/grant`, {
+      method: 'POST',
+      body: JSON.stringify(scope),
+    });
+  }
+
   removeMeshFirewall(): Promise<{ ok: boolean; message: string }> {
     return requestJson(`${this.baseUrl}/api/mesh/firewall/remove`, { method: 'POST', body: '{}' });
   }
@@ -551,6 +644,21 @@ export class GatewayApi {
 
   getMeshGames(): Promise<{ games: MeshGameGuide[] }> {
     return requestJson(`${this.baseUrl}/api/mesh/games`);
+  }
+
+  getMeshRoomCheck(): Promise<MeshRoomCheckStatus> {
+    return requestJson(`${this.baseUrl}/api/mesh/room-check`);
+  }
+
+  startMeshRoomCheck(request: MeshRoomCheckRequest): Promise<{ check: MeshRoomCheck; pairingCode: string | null }> {
+    return requestJson(`${this.baseUrl}/api/mesh/room-check/start`, { method: 'POST', body: JSON.stringify(request) });
+  }
+
+  stopMeshRoomCheck(id: string): Promise<MeshRoomCheckStatus> {
+    return requestJson(`${this.baseUrl}/api/mesh/room-check/stop`, {
+      method: 'POST',
+      body: JSON.stringify({ id }),
+    });
   }
 
   runMeshDiagnostics(): Promise<{ checks: MeshCheckResult[] }> {
@@ -587,7 +695,29 @@ export class GatewayApi {
     return requestJson(`${this.baseUrl}/api/account/status`);
   }
 
-  loginAccount(username: string, password: string): Promise<{ ok: boolean; account: AccountInfo }> {
+  getAccountSecurity(accountId: string): Promise<AccountSecurityView> {
+    return requestJson(`${this.baseUrl}/api/account/security?accountId=${encodeURIComponent(accountId)}`);
+  }
+
+  generateRecoveryCode(accountId: string, password: string): Promise<{ recoveryCode: string }> {
+    return requestJson(`${this.baseUrl}/api/account/recovery-code?accountId=${encodeURIComponent(accountId)}`, {
+      method: 'POST', body: JSON.stringify({ password }),
+    });
+  }
+
+  revokeLoginDevice(accountId: string, deviceId: string): Promise<{ ok: boolean }> {
+    return requestJson(`${this.baseUrl}/api/account/devices/revoke?accountId=${encodeURIComponent(accountId)}`, {
+      method: 'POST', body: JSON.stringify({ deviceId }),
+    });
+  }
+
+  resetAccount(username: string, recoveryCode: string, newPassword: string): Promise<{ ok: boolean }> {
+    return requestJson(`${this.baseUrl}/api/account/reset`, {
+      method: 'POST', body: JSON.stringify({ username, recoveryCode, newPassword }),
+    });
+  }
+
+  loginAccount(username: string, password: string): Promise<BindingStatus & { ok: boolean; account: AccountInfo }> {
     return requestJson(`${this.baseUrl}/api/account/login`, {
       method: 'POST',
       body: JSON.stringify({ username, password }),
@@ -598,17 +728,23 @@ export class GatewayApi {
     username: string,
     password: string,
     displayName?: string,
-  ): Promise<{ ok: boolean; account: AccountInfo }> {
+  ): Promise<BindingStatus & { ok: boolean; account: AccountInfo }> {
     return requestJson(`${this.baseUrl}/api/account/register`, {
       method: 'POST',
       body: JSON.stringify({ username, password, ...(displayName ? { displayName } : {}) }),
     });
   }
 
-  logoutAccount(): Promise<{ ok: boolean }> {
+  logoutAccount(): Promise<BindingStatus & { ok: boolean }> {
     return requestJson(`${this.baseUrl}/api/account/logout`, {
       method: 'POST',
       body: '{}',
+    });
+  }
+
+  measureLatency(gatewayId: string, sessionId: string | undefined, signal: AbortSignal): Promise<LatencyReport> {
+    return requestJson(`${this.baseUrl}/api/latency`, {
+      method:'POST', body: JSON.stringify({gatewayId, sessionId}), signal,
     });
   }
 

@@ -246,6 +246,52 @@
                                 </DockPanel>
                             </Border>
 
+                            <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+                                <StackPanel>
+                                    <DockPanel Margin="0,0,0,6">
+                                        <Button DockPanel.Dock="Right" Content="清理 NexDesk 联机规则"
+                                                Style="{StaticResource GhostButton}" Command="{Binding RemoveFirewallCommand}"
+                                                ToolTip="撤销本机 NexDesk 联机的临时规则和旧版遗留规则"/>
+                                        <TextBlock Text="游戏入站防火墙" FontSize="15.5" FontWeight="Bold" VerticalAlignment="Center"/>
+                                    </DockPanel>
+                                    <TextBlock Text="{Binding FirewallStatus}" TextWrapping="Wrap">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="Foreground" Value="{StaticResource TextSecondary}"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding FirewallWarning}" Value="True">
+                                                        <Setter Property="Foreground" Value="{StaticResource SignalAmber}"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
+                                    <StackPanel Margin="0,8,0,0" Visibility="{Binding IsConnected, Converter={StaticResource BoolToVis}}">
+                                        <TextBlock Text="复制一位房间队友的虚拟 IPv4，填写本机游戏监听端口并选择协议。每次仅添加所选规则，断开或退出时撤销本房间的规则。"
+                                                   Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,0,0,8"/>
+                                        <WrapPanel>
+                                            <StackPanel Margin="0,0,10,8">
+                                                <Label Content="队友虚拟 IPv4" Target="{Binding ElementName=FirewallPeerInput}"/>
+                                                <TextBox x:Name="FirewallPeerInput" Width="154" MaxLength="15" Style="{StaticResource DarkTextBox}"
+                                                         Text="{Binding FirewallPeerIpv4, UpdateSourceTrigger=PropertyChanged}"/>
+                                            </StackPanel>
+                                            <StackPanel Margin="0,0,10,8">
+                                                <Label Content="本机游戏端口" Target="{Binding ElementName=FirewallPortInput}"/>
+                                                <TextBox x:Name="FirewallPortInput" Width="100" MaxLength="5" Style="{StaticResource DarkTextBox}"
+                                                         Text="{Binding FirewallPort, UpdateSourceTrigger=PropertyChanged}"/>
+                                            </StackPanel>
+                                            <StackPanel Margin="0,0,10,8">
+                                                <Label Content="协议" Target="{Binding ElementName=FirewallProtocolInput}"/>
+                                                <ComboBox x:Name="FirewallProtocolInput" Width="85" Height="32" ItemsSource="{Binding FirewallProtocols}"
+                                                          SelectedItem="{Binding FirewallProtocol}"/>
+                                            </StackPanel>
+                                            <Button Content="临时放行" VerticalAlignment="Bottom" Margin="0,0,0,8"
+                                                    Style="{StaticResource SecondaryButton}" Command="{Binding GrantFirewallCommand}"/>
+                                        </WrapPanel>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+
                             <!-- ══ IDLE VIEW (Create / Join / Saved Rooms) ══ -->
                             <StackPanel Visibility="{Binding IsIdle, Converter={StaticResource BoolToVis}}">
                                 <!-- Hero Intro Strip -->
@@ -270,7 +316,7 @@
                                                     <TextBlock Text="局域网广播转发 (MC / 饥荒 / 魔兽)" FontSize="11.5" Foreground="{StaticResource SignalBlue}"/>
                                                 </Border>
                                                 <Border CornerRadius="6" Padding="8,3" Background="#1EF5B947">
-                                                    <TextBlock Text="KCP 抗丢包 + 自动防火墙放行" FontSize="11.5" Foreground="{StaticResource SignalAmber}"/>
+                                                    <TextBlock Text="KCP 抗丢包 · 游戏端口可临时放行" FontSize="11.5" Foreground="{StaticResource SignalAmber}"/>
                                                 </Border>
                                             </StackPanel>
                                         </StackPanel>
@@ -460,8 +506,8 @@
                                                     </StackPanel>
                                                 </Button>
                                                 <Button Style="{StaticResource SecondaryButton}" Margin="0,0,8,0"
-                                                        Content="立即优化网络" Command="{Binding ApplyTuningCommand}"
-                                                        ToolTip="重设虚拟网卡优先级=1并放行防火墙入站"/>
+                                                        Content="调整网卡优先级" Command="{Binding ApplyTuningCommand}"
+                                                        ToolTip="将 NexDeskMesh 虚拟网卡跃点设为 1"/>
                                                 <Button Style="{StaticResource DangerButton}"
                                                         Content="断开房间" Command="{Binding DisconnectCommand}"/>
                                             </StackPanel>
@@ -516,7 +562,7 @@
                                                                 <Setter Property="Text" Value="{Binding TuningStatus}"/>
                                                                 <Style.Triggers>
                                                                     <DataTrigger Binding="{Binding TuningStatus}" Value="">
-                                                                        <Setter Property="Text" Value="等待虚拟网卡就绪后自动优化跃点数与防火墙…"/>
+                                                                        <Setter Property="Text" Value="可手动调整虚拟网卡跃点"/>
                                                                         <Setter Property="Foreground" Value="{StaticResource TextMuted}"/>
                                                                     </DataTrigger>
                                                                 </Style.Triggers>
@@ -728,18 +774,10 @@
                                     </DockPanel>
 
                                     <DockPanel Margin="0,0,0,14">
-                                        <CheckBox DockPanel.Dock="Right" Style="{StaticResource ToggleSwitch}" IsChecked="{Binding FirewallAllow}"/>
-                                        <StackPanel Margin="0,0,14,0">
-                                            <TextBlock Text="自动放行虚拟局域网防火墙" FontSize="13.5" FontWeight="SemiBold"/>
-                                            <TextBlock Text="仅放行 NexDeskMesh 虚拟网卡与 EasyTier 直连端口，不影响公网安全" FontSize="11.5" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap"/>
-                                        </StackPanel>
-                                    </DockPanel>
-
-                                    <DockPanel Margin="0,0,0,14">
                                         <CheckBox DockPanel.Dock="Right" Style="{StaticResource ToggleSwitch}" IsChecked="{Binding ShareDirectAddresses}"/>
                                         <StackPanel Margin="0,0,14,0">
                                             <TextBlock Text="邀请码附带本机公网 IPv6 直连地址" FontSize="13.5" FontWeight="SemiBold"/>
-                                            <TextBlock Text="双方均有公网 IPv6 时直接握手直连，绕过公共中继节点" FontSize="11.5" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap"/>
+                                            <TextBlock Text="直连需要对端能访问你的 EasyTier 监听端口，受 Windows 防火墙与网络策略限制" FontSize="11.5" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap"/>
                                         </StackPanel>
                                     </DockPanel>
 
@@ -836,8 +874,6 @@
                                             <CheckBox DockPanel.Dock="Right" Style="{StaticResource ToggleSwitch}" IsChecked="{Binding AutoReconnect}"/>
                                             <TextBlock Text="引擎意外退出时自动重连" VerticalAlignment="Center" FontSize="13"/>
                                         </DockPanel>
-                                        <Button Content="清理 NexDesk 联机防火墙规则" Style="{StaticResource GhostButton}"
-                                                HorizontalAlignment="Left" Command="{Binding RemoveFirewallCommand}"/>
                                     </StackPanel>
                                 </Border>
                             </StackPanel>

@@ -148,6 +148,8 @@ namespace NexDesk.Mesh
             }
             finally
             {
+                if (_vm.FirewallExitWarning is { } warning)
+                    MessageBox.Show(warning, "NexDesk 联机防火墙", MessageBoxButton.OK, MessageBoxImage.Warning);
                 _vm.Dispose();
                 if (_tray != null)
                 {

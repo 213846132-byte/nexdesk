@@ -4,7 +4,7 @@
 - **平台**：Windows 和 Android 均可作为主控端或被控端。Windows 被控端使用 Agent 和原生 WinBridge。Android 被控端使用 MediaProjection 共享画面，通过 AccessibilityService 读取控件树及执行触控、输入和导航操作。
 - **网络策略**：IPv6 公网直连优先（配合自有域名信令中心交换地址）→ EasyTier / Tailscale P2P 打洞兜底 → 轻量云控路中继保底。
 - **双平面解耦**：
-  1. **人控媒体平面 (Media Plane)**：复用 `Apollo`（含 SudoVDA 虚拟屏、4:4:4、4K 144Hz、隐私黑屏、ViGEmBus 手柄）+ `Moonlight-QT` (Win) / `Artemis` (Android)。NexDesk 负责自动检测、无感配对、分辨率/虚拟屏策略下发、防火墙临时放行与一键拉起。
+  1. **人控媒体平面 (Media Plane)**：复用 `Apollo`（含 SudoVDA 虚拟屏、4:4:4、高刷串流、显示器待机请求、ViGEmBus 手柄）+ `Moonlight-QT` (Win) / `Artemis` (Android)。NexDesk 负责自动检测、无感配对、分辨率/虚拟屏策略下发、防火墙临时放行与一键拉起。
   2. **AI 与办公控制平面 (Control Plane)**：通过 WebSocket/TLS 交换信令，并用会话 ID 和请求 ID 复用 RPC 信道，支持以下功能
      - 本机 CLI (`nexdesk`) 与 MCP Server (`nexdesk-mcp`)
      - 远程命令执行、跨机大文件读写与断点传输、双向剪贴板

@@ -27,6 +27,7 @@ internal sealed class MeshApiServer : IAsyncDisposable
 
     private readonly HttpListener _listener = new();
     private readonly EasyTierEngine _engine = new();
+    private readonly GameFirewall _gameFirewall = new();
     private readonly RemoteDiagnostics _remoteDiagnostics;
     private readonly SemaphoreSlim _stateGate = new(1);
     private readonly SemaphoreSlim _tunerGate = new(1);
@@ -44,18 +45,21 @@ internal sealed class MeshApiServer : IAsyncDisposable
     private Task? _acceptLoop;
     private Task? _reconnectLoop;
     private Task? _autoTune;
+    private Task? _firewallInspection;
     private CancellationTokenSource? _roomLifetime;
+    private GameRoomProbe? _roomProbe;
     private DateTimeOffset? _retryAt;
     private int _reconnectAttempts;
 
     public int Port { get; }
     public bool MinimizeToTray => _settings.MinimizeToTray;
+    public string? FirewallExitWarning => _gameFirewall.ExitWarning;
     private EngineState State => _room == null ? EngineState.Stopped :
         _roomLifetime == null ? EngineState.Faulted : _engine.State;
 
-    public MeshApiServer(LocalServicesManager services)
+    public MeshApiServer(RemoteDiagnostics diagnostics)
     {
-        _remoteDiagnostics = new RemoteDiagnostics(services);
+        _remoteDiagnostics = diagnostics;
         string? configured = Environment.GetEnvironmentVariable("NEXDESK_MESH_API_PORT");
         Port = string.IsNullOrWhiteSpace(configured) ? DefaultPort :
             int.TryParse(configured, out int port) && port is > 0 and <= 65535 ? port :
@@ -74,6 +78,7 @@ internal sealed class MeshApiServer : IAsyncDisposable
         }
 
         SetBinaries(EasyTierLocator.Find());
+        _firewallInspection = _gameFirewall.InspectAsync();
         _acceptLoop = AcceptAsync(_shutdown.Token);
         _reconnectLoop = ReconnectAsync(_shutdown.Token);
     }
@@ -205,11 +210,7 @@ internal sealed class MeshApiServer : IAsyncDisposable
                 return await RunDiagnosticFixAsync(ReadString(body, "fixId"), ReadString(body, "payload"), cancellationToken)
                     .ConfigureAwait(false);
             case "POST /tune":
-                return new { ok = true, message = await TuneAsync(true, true, _binaries?.CorePath, cancellationToken).ConfigureAwait(false) };
-            case "POST /firewall/remove":
-                await _tunerGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-                try { return new { ok = true, message = await GameNetTuner.RemoveFirewallRuleAsync().ConfigureAwait(false) }; }
-                finally { _tunerGate.Release(); }
+                return new { ok = true, message = await TuneAsync(cancellationToken).ConfigureAwait(false) };
         }
 
         await _stateGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -219,6 +220,20 @@ internal sealed class MeshApiServer : IAsyncDisposable
             {
                 case "GET /status":
                     return Status();
+                case "POST /firewall/grant":
+                    return await GrantGameFirewallAsync(body).ConfigureAwait(false);
+                case "POST /firewall/remove":
+                    return await _gameFirewall.RemoveAllAsync().ConfigureAwait(false);
+                case "GET /room-check":
+                    return GameRoomCheckStatus();
+                case "POST /room-check/start":
+                    return StartGameRoomCheck(body);
+                case "POST /room-check/stop":
+                    var probe = _roomProbe;
+                    if (probe == null || probe.Result.Id != ReadString(body, "id"))
+                        throw new ApiError(409, "这次联机实测已经结束或更换。");
+                    await probe.StopAsync().ConfigureAwait(false);
+                    return GameRoomCheckStatus();
                 case "POST /rooms/create":
                     var room = MeshRoom.CreateNew(ReadString(body, "title"));
                     var created = CopySettings();
@@ -279,6 +294,79 @@ internal sealed class MeshApiServer : IAsyncDisposable
         finally { _stateGate.Release(); }
     }
 
+    private object StartGameRoomCheck(JsonElement body)
+    {
+        var room = _room;
+        var lifetime = _roomLifetime;
+        if (room == null || lifetime == null || State != EngineState.Running || room.Id != ReadString(body, "roomId"))
+            throw new ApiError(409, "请在当前已连接的联机房间内开始实测。");
+        if (_roomProbe?.Result.SocketReleased == false)
+            throw new ApiError(409, "已有联机实测在运行，请先结束这次实测。");
+        if (!ReadRoomCheckFlag(body, "consent"))
+            throw new ApiError(400, "请明确同意本次联机实测。");
+
+        string mode = ReadString(body, "mode");
+        string code = ReadString(body, "code");
+        bool offer = mode == "offer";
+        if ((!offer && mode != "join") || (offer && code.Length != 0))
+            throw new ApiError(400, "请选择创建或输入队友的配对码。");
+        if (!offer && (code.Length != 32 || !code.All(Uri.IsHexDigit)))
+            throw new ApiError(400, "配对码必须为 32 位十六进制字符。");
+        if (!body.TryGetProperty("port", out var field) || field.ValueKind != JsonValueKind.Number ||
+            !field.TryGetInt32(out int port) || port is < 1 or > 65535)
+            throw new ApiError(400, "请填写双方已配置的单个游戏 UDP 端口。");
+        string game = ReadString(body, "game");
+        string version = ReadString(body, "version");
+        string mods = ReadString(body, "mods");
+        if (game.Length is 0 or > 120 || version.Length is 0 or > 120 || mods.Length > 4096 ||
+            (mods.Length == 0) != ReadRoomCheckFlag(body, "noMods"))
+            throw new ApiError(400, "请填写游戏和版本，并填写实际模组列表或确认无模组。");
+
+        string peerId = ReadString(body, "peerId");
+        bool allowBroadcast = ReadRoomCheckFlag(body, "allowBroadcast");
+        try
+        {
+            var target = GameRoomProbeTarget.Resolve(_snapshot, peerId, port, allowBroadcast);
+            if (!GameRoomCheckScopeIsCurrent(target))
+                throw new ApiError(409, "房间成员状态已变动，请刷新后重试。");
+            if (offer) code = GameRoomProbe.NewCode();
+            _roomProbe = new GameRoomProbe(room.Id, room.NetworkName, target,
+                new GameRoomProbeOptions(game, version, mods, allowBroadcast), code, offer,
+                () => GameRoomCheckScopeIsCurrent(target), lifetime.Token);
+            return new { check = _roomProbe.Result, pairingCode = offer ? code : null };
+        }
+        catch (InvalidOperationException error) { throw new ApiError(409, error.Message); }
+        catch (NetworkInformationException) { throw new ApiError(409, "暂时无法读取虚拟网卡状态，请重试。"); }
+        catch (SocketException error) when (error.SocketErrorCode is SocketError.AddressAlreadyInUse or SocketError.AccessDenied)
+        {
+            throw new ApiError(409, "无法独占游戏 UDP 端口。请先关闭游戏或占用该端口的程序。");
+        }
+        catch (SocketException) { throw new ApiError(409, "无法在虚拟网卡上建立受限的 UDP 测试。"); }
+    }
+
+    private bool GameRoomCheckScopeIsCurrent(GameRoomProbeTarget target)
+    {
+        var snapshot = _snapshot;
+        return _engine.State == EngineState.Running && DateTime.Now - snapshot.At < TimeSpan.FromSeconds(8) &&
+            target.IsCurrent(snapshot);
+    }
+
+    private object GameRoomCheckStatus()
+    {
+        var probe = _roomProbe;
+        bool roomExited = probe != null && _room == null;
+        bool? exitAddressRemoved = null;
+        if (roomExited && probe != null)
+        {
+            try { exitAddressRemoved = !GameRoomProbeTarget.HasRoomAddress(probe.LocalAddress); }
+            catch (NetworkInformationException) { }
+        }
+        return new { check = probe?.Result, roomExited, exitAddressRemoved };
+    }
+
+    private static bool ReadRoomCheckFlag(JsonElement body, string name) =>
+        body.ValueKind == JsonValueKind.Object && body.TryGetProperty(name, out var field) && field.ValueKind == JsonValueKind.True;
+
     private async Task<object> RunDiagnosticFixAsync(string fixId, string payload, CancellationToken cancellationToken)
     {
         switch (fixId)
@@ -310,7 +398,7 @@ internal sealed class MeshApiServer : IAsyncDisposable
             }
             case "tune_network":
             {
-                string message = await TuneAsync(true, true, _binaries?.CorePath, cancellationToken).ConfigureAwait(false);
+                string message = await TuneAsync(cancellationToken).ConfigureAwait(false);
                 return new { ok = true, message };
             }
             case "download_engine":
@@ -343,7 +431,7 @@ internal sealed class MeshApiServer : IAsyncDisposable
 
                 if (GameNetTuner.FindAdapter() != null)
                 {
-                    string tuneMsg = await TuneAsync(true, true, _binaries?.CorePath, cancellationToken).ConfigureAwait(false);
+                    string tuneMsg = await TuneAsync(cancellationToken).ConfigureAwait(false);
                     actions.Add(tuneMsg);
                 }
 
@@ -418,6 +506,24 @@ internal sealed class MeshApiServer : IAsyncDisposable
         await ConnectAsync(incoming, next).ConfigureAwait(false);
     }
 
+    private async Task<GameFirewallResult> GrantGameFirewallAsync(JsonElement body)
+    {
+        if (!_isAdministrator) throw new ApiError(403, "调整 Windows 防火墙规则需要管理员权限。");
+        string roomId = ReadString(body, "roomId");
+        if (State != EngineState.Running || _room?.Id != roomId)
+            throw new ApiError(409, "请先进入当前联机房间。");
+        if (!body.TryGetProperty("port", out var field) || field.ValueKind != JsonValueKind.Number || !field.TryGetInt32(out int port))
+            throw new ApiError(400, "请填写有效的本机游戏端口。");
+
+        var scope = GameFirewallScope.Resolve(roomId, _snapshot, ReadString(body, "peerId"),
+            ReadString(body, "peerIpv4"), port, ReadString(body, "protocol"));
+        return await _gameFirewall.GrantAsync(scope,
+            () => !_shutdown.IsCancellationRequested && GameFirewallScopeIsCurrent(scope)).ConfigureAwait(false);
+    }
+
+    private bool GameFirewallScopeIsCurrent(GameFirewallScope scope) =>
+        State == EngineState.Running && scope.IsCurrent(_room?.Id, _snapshot);
+
     private async Task ConnectAsync(MeshRoom room, MeshSettings settings)
     {
         if (_download is { IsCompleted: false })
@@ -431,8 +537,9 @@ internal sealed class MeshApiServer : IAsyncDisposable
         ValidateRelays(room.Peers);
         room.LastUsedAt = DateTime.Now;
         settings.LastRoomId = room.Id;
+        if (!await DisconnectAsync().ConfigureAwait(false))
+            throw new ApiError(409, _gameFirewall.Status.Message);
         SaveSettings(settings);
-        await DisconnectAsync().ConfigureAwait(false);
         _room = room;
         StartEngine(binaries, room);
     }
@@ -444,28 +551,41 @@ internal sealed class MeshApiServer : IAsyncDisposable
         _engine.Start(binaries, room, _settings);
         var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
         _roomLifetime = lifetime;
-        if (_settings.TuneInterfaceMetric || _settings.FirewallAllow)
-            _autoTune = TuneWhenReadyAsync(binaries, lifetime.Token);
+        if (_settings.TuneInterfaceMetric)
+            _autoTune = TuneWhenReadyAsync(lifetime.Token);
     }
 
-    private async Task DisconnectAsync()
+    private async Task<bool> DisconnectAsync()
     {
         _room = null;
         _retryAt = null;
         _reconnectAttempts = 0;
-        await EndRoomAttemptAsync().ConfigureAwait(false);
-        await _engine.StopAsync().ConfigureAwait(false);
-        _snapshot = new();
-        _tuningStatus = "";
+        try { return await EndRoomAttemptAsync().ConfigureAwait(false); }
+        finally
+        {
+            await _engine.StopAsync().ConfigureAwait(false);
+            _snapshot = new();
+            _tuningStatus = "";
+        }
     }
 
-    private async Task EndRoomAttemptAsync()
+    private async Task<bool> EndRoomAttemptAsync()
     {
-        _roomLifetime?.Cancel();
-        if (_autoTune != null) await _autoTune.ConfigureAwait(false);
-        _autoTune = null;
-        _roomLifetime?.Dispose();
-        _roomLifetime = null;
+        var revocation = _gameFirewall.RevokeAsync();
+        try
+        {
+            _roomLifetime?.Cancel();
+            if (_roomProbe is { } probe) await probe.StopAsync().ConfigureAwait(false);
+            if (_autoTune != null) await _autoTune.ConfigureAwait(false);
+        }
+        finally
+        {
+            _autoTune = null;
+            _roomLifetime?.Dispose();
+            _roomLifetime = null;
+            await revocation.ConfigureAwait(false);
+        }
+        return await revocation.ConfigureAwait(false);
     }
 
     private async Task ReconnectAsync(CancellationToken cancellationToken)
@@ -478,6 +598,12 @@ internal sealed class MeshApiServer : IAsyncDisposable
                 await _stateGate.WaitAsync(cancellationToken).ConfigureAwait(false);
                 try
                 {
+                    if (_room != null && !await _gameFirewall.RevokeIfStaleAsync(GameFirewallScopeIsCurrent).ConfigureAwait(false))
+                    {
+                        AppendLog("[NexDesk] " + _gameFirewall.Status.Message);
+                        await DisconnectAsync().ConfigureAwait(false);
+                        continue;
+                    }
                     if (_room == null || State == EngineState.Running)
                     {
                         _retryAt = null;
@@ -496,7 +622,7 @@ internal sealed class MeshApiServer : IAsyncDisposable
                         {
                             _reconnectAttempts++;
                             _retryAt = null;
-                            await EndRoomAttemptAsync().ConfigureAwait(false);
+                            if (!await EndRoomAttemptAsync().ConfigureAwait(false)) continue;
                             try { StartEngine(_binaries, _room); }
                             catch (Exception error) { AppendLog($"[NexDesk] 重连失败：{error.Message}"); }
                         }
@@ -512,7 +638,7 @@ internal sealed class MeshApiServer : IAsyncDisposable
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
     }
 
-    private async Task TuneWhenReadyAsync(EasyTierBinaries binaries, CancellationToken cancellationToken)
+    private async Task TuneWhenReadyAsync(CancellationToken cancellationToken)
     {
         try
         {
@@ -520,20 +646,20 @@ internal sealed class MeshApiServer : IAsyncDisposable
             if (adapter?.OperationalStatus != OperationalStatus.Up ||
                 !adapter.GetIPProperties().UnicastAddresses.Any(item => item.Address.AddressFamily == AddressFamily.InterNetwork))
                 return;
-            if (_settings.TuneInterfaceMetric || _settings.FirewallAllow)
-                await TuneAsync(_settings.TuneInterfaceMetric, _settings.FirewallAllow, binaries.CorePath, cancellationToken).ConfigureAwait(false);
+            if (_settings.TuneInterfaceMetric)
+                await TuneAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
         catch (Exception error) { AppendLog($"[NexDesk] 自动优化失败：{error.Message}"); }
     }
 
-    private async Task<string> TuneAsync(bool metric, bool firewall, string? corePath, CancellationToken cancellationToken)
+    private async Task<string> TuneAsync(CancellationToken cancellationToken)
     {
         await _tunerGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            _tuningStatus = "正在优化网卡与防火墙…";
-            string message = await GameNetTuner.ApplyAsync(metric, firewall, corePath).ConfigureAwait(false);
+            _tuningStatus = "正在调整虚拟网卡优先级…";
+            string message = await GameNetTuner.ApplyMetricAsync().ConfigureAwait(false);
             _tuningStatus = message;
             AppendLog("[NexDesk] " + message);
             return message;
@@ -607,6 +733,7 @@ internal sealed class MeshApiServer : IAsyncDisposable
             startedAt,
             uptimeSec = startedAt is DateTime start ? (int)Math.Max(0, (DateTime.Now - start).TotalSeconds) : 0,
             tuningStatus = _tuningStatus,
+            gameFirewall = _gameFirewall.Status,
             routeHint,
             invite.InviteCode,
             invite.InviteText,
@@ -639,7 +766,7 @@ internal sealed class MeshApiServer : IAsyncDisposable
     {
         settings.Nickname, settings.RelayPeers, settings.Subnet, settings.FixedIpv4, settings.ListenPort,
         settings.BroadcastRelay, settings.LatencyFirst, settings.KcpProxy, settings.MultiThread, settings.TuneInterfaceMetric,
-        settings.FirewallAllow, settings.MagicDns, settings.ShareDirectAddresses, settings.MinimizeToTray, settings.AutoReconnect,
+        settings.MagicDns, settings.ShareDirectAddresses, settings.MinimizeToTray, settings.AutoReconnect,
     };
 
     private MeshSettings CopySettings(JsonElement patch = default)
@@ -766,6 +893,7 @@ internal sealed class MeshApiServer : IAsyncDisposable
         try
         {
             if (_acceptLoop != null) await _acceptLoop.ConfigureAwait(false);
+            if (_firewallInspection != null) await _firewallInspection.ConfigureAwait(false);
             if (_reconnectLoop != null) await _reconnectLoop.ConfigureAwait(false);
             if (_download != null) await _download.ConfigureAwait(false);
         }

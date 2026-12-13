@@ -25,8 +25,9 @@ import type {
   MeshPingResult,
   MeshSettingsDto,
 } from '../api';
+import { MeshRoomCheckPanel } from './MeshRoomCheckPanel';
 
-type MeshSubTab = 'lobby' | 'tuning' | 'games' | 'diag';
+type MeshSubTab = 'lobby' | 'tuning' | 'games' | 'diag' | 'roomCheck';
 
 interface Props {
   api: GatewayApi;
@@ -51,6 +52,9 @@ export function MeshWorkspace({ api, status, copiedKey, onCopy, onRefresh, onNot
   const [roomTitle, setRoomTitle] = useState('');
   const [joinCode, setJoinCode] = useState('');
   const [busy, setBusy] = useState(false);
+  const [firewallPeerKey, setFirewallPeerKey] = useState('');
+  const [firewallPort, setFirewallPort] = useState('');
+  const [firewallProtocol, setFirewallProtocol] = useState<'' | 'TCP' | 'UDP'>('');
 
   // Per-peer ping results
   const [pingMap, setPingMap] = useState<Record<string, MeshPingResult | { loading: true }>>({});
@@ -108,6 +112,12 @@ export function MeshWorkspace({ api, status, copiedKey, onCopy, onRefresh, onNot
       return () => window.clearInterval(logTimer);
     }
   }, [api, isEmbedded, subTab]);
+
+  useEffect(() => {
+    setFirewallPeerKey('');
+    setFirewallPort('');
+    setFirewallProtocol('');
+  }, [status?.roomId, status?.startedAt, status?.running]);
 
   // Fast poll while connected in Lobby
   useEffect(() => {
@@ -286,6 +296,10 @@ export function MeshWorkspace({ api, status, copiedKey, onCopy, onRefresh, onNot
   }
 
   const peers = status?.peers ?? [];
+  const firewallPeers = peers.filter((peer) => !peer.isLocal && peer.ipv4 && peer.id)
+    .map((peer) => ({ peer, key: JSON.stringify([peer.id, peer.ipv4]) }));
+  const firewallPeer = firewallPeers.find(({ key }) => key === firewallPeerKey)?.peer;
+  const firewallPortValid = /^[0-9]{1,5}$/.test(firewallPort) && Number(firewallPort) > 0 && Number(firewallPort) <= 65535;
   const p2pCount = peers.filter((p) => !p.isLocal && p.isP2P).length;
   const remoteCount = peers.filter((p) => !p.isLocal).length;
   const settings = status?.settings;
@@ -299,6 +313,12 @@ export function MeshWorkspace({ api, status, copiedKey, onCopy, onRefresh, onNot
             <Gamepad2 size={14} />
             联机大厅
           </button>
+          {isEmbedded && (
+            <button className={`tab ${subTab === 'roomCheck' ? 'active' : ''}`} onClick={() => setSubTab('roomCheck')}>
+              <Gamepad2 size={14} />
+              联机实测
+            </button>
+          )}
           <button
             className={`tab ${subTab === 'tuning' ? 'active' : ''}`}
             onClick={() => setSubTab('tuning')}
@@ -336,6 +356,73 @@ export function MeshWorkspace({ api, status, copiedKey, onCopy, onRefresh, onNot
           </button>
         </div>
       </div>
+
+      {isEmbedded && status?.gameFirewall && (subTab === 'lobby' || status.gameFirewall.warning) && (
+        <section className="panel">
+          <div className="panel-head">
+            <div className="panel-title"><Shield size={16} /> 游戏入站防火墙</div>
+            <button
+              className="btn"
+              disabled={busy || !status.isAdministrator}
+              title="撤销本机 NexDesk 联机的临时规则和旧版遗留规则"
+              onClick={() => void runAction(async () => onNotice((await api.removeMeshFirewall()).message))}
+            >
+              清理 NexDesk 联机规则
+            </button>
+          </div>
+          <div className={status.gameFirewall.warning ? 'amber' : 'muted'} role={status.gameFirewall.warning ? 'alert' : 'status'}>
+            {status.gameFirewall.message}
+          </div>
+          {subTab === 'lobby' && status.running && (
+            <>
+              <p className="muted">
+                选择一位房间队友，填写本机游戏监听端口并选择协议。每次仅添加所选规则，断开或退出时撤销本房间的规则。
+              </p>
+              <form className="inline-form" style={{ flexWrap: 'wrap', alignItems: 'end' }} onSubmit={(e) => {
+                e.preventDefault();
+                if (busy || !status.isAdministrator || !status.roomId || !firewallPeer || !firewallPortValid || !firewallProtocol) return;
+                const protocol = firewallProtocol;
+                const roomId = status.roomId;
+                void runAction(async () => {
+                  const result = await api.grantMeshFirewall({
+                    roomId, peerId: firewallPeer.id, peerIpv4: firewallPeer.ipv4, port: Number(firewallPort), protocol,
+                  });
+                  onNotice(result.message);
+                });
+              }}>
+                <div>
+                  <label className="field-label" htmlFor="mesh-firewall-peer">队友虚拟 IPv4</label>
+                  <select className="input" id="mesh-firewall-peer" value={firewallPeerKey} onChange={(e) => setFirewallPeerKey(e.target.value)} required>
+                    <option value="">请选择队友</option>
+                    {firewallPeers.map(({ peer, key }) => (
+                      <option key={key} value={key}>{peer.hostname || '队友'} · {peer.ipv4}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="field-label" htmlFor="mesh-firewall-port">本机游戏端口</label>
+                  <input id="mesh-firewall-port" className="input mono" style={{ width: 110 }} type="text" inputMode="numeric" pattern="[0-9]{1,5}"
+                    maxLength={5} value={firewallPort} onChange={(e) => setFirewallPort(e.target.value)} required />
+                </div>
+                <div>
+                  <label className="field-label" htmlFor="mesh-firewall-protocol">协议</label>
+                  <select className="input" id="mesh-firewall-protocol" value={firewallProtocol} onChange={(e) => {
+                    const protocol = e.target.value;
+                    setFirewallProtocol(protocol === 'TCP' || protocol === 'UDP' ? protocol : '');
+                  }} required>
+                    <option value="">请选择</option>
+                    <option value="TCP">TCP</option>
+                    <option value="UDP">UDP</option>
+                  </select>
+                </div>
+                <button className="btn primary" disabled={busy || !status.isAdministrator || !firewallPeer || !firewallPortValid || !firewallProtocol}>
+                  临时放行
+                </button>
+              </form>
+            </>
+          )}
+        </section>
+      )}
 
       {/* Standalone browser fallback notice */}
       {!isEmbedded && (
@@ -394,15 +481,18 @@ export function MeshWorkspace({ api, status, copiedKey, onCopy, onRefresh, onNot
                         <button
                           className="btn"
                           disabled={busy}
-                          onClick={() => void runAction(() => api.tuneMeshNetwork(), '已完成虚拟网卡优先级与防火墙优化')}
+                          onClick={() => void runAction(async () => onNotice((await api.tuneMeshNetwork()).message))}
                         >
                           <Wrench size={14} />
-                          立即优化网络
+                          调整网卡优先级
                         </button>
                         <button
                           className="btn danger"
                           disabled={busy}
-                          onClick={() => void runAction(() => api.disconnectMeshRoom(), '已断开联机房间')}
+                          onClick={() => void runAction(async () => {
+                            const result = await api.disconnectMeshRoom();
+                            onNotice(result.gameFirewall?.warning ? result.gameFirewall.message : '已断开联机房间');
+                          })}
                         >
                           <Power size={14} />
                           断开房间
@@ -431,9 +521,9 @@ export function MeshWorkspace({ api, status, copiedKey, onCopy, onRefresh, onNot
                     <div className="mesh-stat-value">{status.natType || '检测中…'}</div>
                   </div>
                   <div className="mesh-stat-card">
-                    <div className="mesh-stat-label">网卡与防火墙状态</div>
+                    <div className="mesh-stat-label">虚拟网卡优先级</div>
                     <div className="mesh-stat-value" style={{ fontSize: 12.5 }}>
-                      {status.tuningStatus || '等待虚拟网卡就绪后自动优化…'}
+                      {status.tuningStatus || '可手动调整虚拟网卡跃点'}
                     </div>
                   </div>
                 </div>
@@ -677,6 +767,12 @@ export function MeshWorkspace({ api, status, copiedKey, onCopy, onRefresh, onNot
         </>
       )}
 
+      {isEmbedded && (
+        <div hidden={subTab !== 'roomCheck'}>
+          <MeshRoomCheckPanel api={api} room={status} active={subTab === 'roomCheck'} onCopy={onCopy} />
+        </div>
+      )}
+
       {/* ════════════ SUB-TAB 2: TUNING & RELAYS ════════════ */}
       {subTab === 'tuning' && settings && (
         <div className="mesh-lobby-grid">
@@ -695,8 +791,7 @@ export function MeshWorkspace({ api, status, copiedKey, onCopy, onRefresh, onNot
                   ['kcpProxy', 'KCP 抗丢包', '弱网丢包环境下稳定 TCP 流量'],
                   ['multiThread', '多线程转发', '多核并行处理虚拟网卡流量'],
                   ['tuneInterfaceMetric', '虚拟网卡高优先级', '将 NexDeskMesh 跃点设为 1'],
-                  ['firewallAllow', '防火墙入站放行', '放行 NexDeskMesh 与直连端口'],
-                  ['shareDirectAddresses', '附带公网 IPv6', '邀请码包含本机 IPv6 监听地址'],
+                  ['shareDirectAddresses', '附带公网 IPv6', '邀请码包含本机 IPv6 监听地址，能否直连取决于 Windows 防火墙与网络策略'],
                   ['magicDns', 'MagicDNS', '启用 <昵称>.et.net 本地域名'],
                   ['autoReconnect', '断线自动重连', '引擎退出后自动重试'],
                   ['minimizeToTray', '关闭时最小化到托盘', '后台保持连接'],
@@ -756,15 +851,7 @@ export function MeshWorkspace({ api, status, copiedKey, onCopy, onRefresh, onNot
                     />
                   </div>
                 </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4 }}>
-                  <button
-                    className="btn"
-                    type="button"
-                    onClick={() => void runAction(() => api.removeMeshFirewall(), '已清理 NexDesk 联机防火墙规则')}
-                  >
-                    <Shield size={13} />
-                    清理防火墙规则
-                  </button>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 4 }}>
                   <button className="btn primary" type="submit" disabled={busy}>
                     保存节点配置
                   </button>

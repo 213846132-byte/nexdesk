@@ -48,6 +48,30 @@ namespace NexDesk.WinBridge.Interop
             Send(new[] { CreateAbsoluteMove(x, y) });
         }
 
+        internal static void SetButton(MouseButtonKind button, bool down)
+        {
+            Send(new[] { CreateButton(button, down) });
+        }
+
+        internal static void SetScanCode(int scan, bool down)
+        {
+            var input = new NativeMethods.Input
+            {
+                type = NativeMethods.InputKeyboard,
+                u = new NativeMethods.InputUnion
+                {
+                    ki = new NativeMethods.KeyboardInput
+                    {
+                        wScan = (ushort)(scan & 0xff),
+                        dwFlags = 0x0008u // KEYEVENTF_SCANCODE
+                            | ((scan & 0x100) != 0 ? NativeMethods.KeyEventExtendedKey : 0)
+                            | (down ? 0 : NativeMethods.KeyEventKeyUp)
+                    }
+                }
+            };
+            Send(new[] { input });
+        }
+
         public static void Click(int x, int y, MouseButtonKind button, bool doubleClick)
         {
             NativeMethods.Input move = CreateAbsoluteMove(x, y);

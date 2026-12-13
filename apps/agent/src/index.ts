@@ -69,7 +69,7 @@ function parseArgs(argv: string[]): CliOptions {
   const localApiPort = process.env['NEXDESK_AGENT_API_PORT'] ?? process.env['NEXDESK_LOCAL_API_PORT'];
   const options: CliOptions = {
     mode: (process.env['NEXDESK_MODE'] as AgentMode | undefined) ?? 'assist',
-    serverUrl: process.env['NEXDESK_SERVER_URL'] ?? 'ws://127.0.0.1:18790/ws',
+    serverUrl: process.env['NEXDESK_SERVER_URL'] || process.env['NEXDESK_SERVER'] || '',
     ownerToken: process.env['NEXDESK_OWNER_TOKEN'],
     deviceName: process.env['NEXDESK_NAME'] ?? os.hostname(),
     directPort: process.env['NEXDESK_DIRECT_PORT']
@@ -163,6 +163,7 @@ function printHelp(): void {
 
 环境变量:
   NEXDESK_MODE, NEXDESK_SERVER_URL, NEXDESK_OWNER_TOKEN, NEXDESK_NAME,
+  NEXDESK_HOSTED_SERVER,
   NEXDESK_DIRECT_PORT, NEXDESK_AGENT_API_PORT, NEXDESK_AGENT_DATA_DIR, NEXDESK_AUTO_APPROVE
 `);
 }
@@ -174,7 +175,7 @@ function printBanner(options: CliOptions): void {
   console.log(`  NexDesk Agent ${AGENT_VERSION}`);
   console.log('--------------------------------------------------------------');
   console.log(`  模式       : ${modeLabel}`);
-  console.log(`  信令服     : ${options.serverUrl}`);
+  console.log('  信令服     : ' + (options.serverUrl || '根据设备配置选择'));
   console.log(`  本机管理   : http://127.0.0.1:${options.localApiPort}`);
   console.log(`  直连端口   : ${options.directPort}`);
   console.log(`  设备名称   : ${options.deviceName}`);
@@ -199,7 +200,7 @@ async function main(): Promise<void> {
 
   const agent = createNexDeskAgent({
     mode: options.mode,
-    serverUrl: options.serverUrl,
+    ...(options.serverUrl ? {serverUrl: options.serverUrl} : {}),
     ...(options.ownerToken ? { ownerToken: options.ownerToken } : {}),
     deviceName: options.deviceName,
     directPort: options.directPort,

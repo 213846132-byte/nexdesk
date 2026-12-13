@@ -11,6 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import {
   ALL_PERMISSION_SCOPES,
+  SYSTEM_AUDIO_MAX_READ_BYTES,
   type DisplayInfo,
   type InputClickParams,
   type InputHotkeyParams,
@@ -32,6 +33,7 @@ import { NexDeskAgent, type NexDeskAgentConfig } from './agent.js';
 import { collectMacAddresses, probeNetworkEndpoints, type NetworkInterfaceMap } from './network.js';
 import { RpcError, RpcExecutor, type RpcCallContext, type RpcExecutorOptions } from './rpc.js';
 import { prepareStream } from './stream.js';
+import { SystemAudioSessions, type SystemAudioProcess, type SystemAudioSink } from './system-audio.js';
 import { TrustStore } from './trust-store.js';
 import { buildMagicPacket } from './wol.js';
 import { videoPacketReader } from './winbridge.js';
@@ -170,6 +172,70 @@ function makeExecutor(overrides: Partial<RpcExecutorOptions> = {}): RpcExecutor 
     ...overrides,
   });
 }
+
+class AudioBridge extends MockBridge {
+  sink?: SystemAudioSink;
+  finish?: (reason: Awaited<SystemAudioProcess['closed']>) => void;
+  stops = 0;
+  async supportsSystemAudio() { return true; }
+
+  startSystemAudio(_label: string, sink: SystemAudioSink): SystemAudioProcess {
+    this.sink = sink;
+    return {
+      closed: new Promise((resolve) => { this.finish = resolve; }),
+      stop: () => {
+        this.stops++;
+        this.finish?.('stopped');
+      },
+    };
+  }
+}
+
+test('系统音频独立授权、隔离会话、丢弃旧数据和错误停止令牌', async () => {
+  const bridge = new AudioBridge();
+  const executor = makeExecutor({ bridge, mode: 'owned' });
+  const session = makeContext({ grantedScopes: ['view_screen'], audioControllerLabel: 'Test Host' });
+  await assert.rejects(executor.execute('audio.start', {}, makeContext()), { code: 'scope_denied' });
+  assert.equal((await executor.execute('audio.status', {}, session)).available, true);
+  const stream = await executor.execute('audio.start', {}, session);
+  assert.equal(bridge.stops, 0);
+  bridge.sink!.pcm(Buffer.from([1, 0]));
+  assert.deepEqual(await executor.execute('audio.read', stream, session), { state: 'pending' });
+  const other = { ...session, sessionId: 'other-session' };
+  await assert.rejects(executor.execute('audio.start', {}, other), { code: 'audio_busy' });
+  assert.deepEqual(await executor.execute('audio.read', stream, other), { state: 'ended', reason: 'stopped' });
+  assert.deepEqual(await executor.execute('audio.stop', stream, other), { stopped: false });
+
+  bridge.sink!.ready();
+  assert.deepEqual(await executor.execute('audio.read', stream, session), { state: 'playing', pcmBase64: '' });
+  bridge.sink!.pcm(Buffer.alloc(SYSTEM_AUDIO_MAX_READ_BYTES, 1));
+  bridge.sink!.pcm(Buffer.alloc(SYSTEM_AUDIO_MAX_READ_BYTES, 2));
+  const chunk = await executor.execute('audio.read', stream, session);
+  assert.equal(chunk.state, 'playing');
+  if (chunk.state === 'playing') {
+    assert.deepEqual(Buffer.from(chunk.pcmBase64, 'base64'), Buffer.alloc(SYSTEM_AUDIO_MAX_READ_BYTES, 2));
+  }
+  assert.equal(executor.getRecentAudit().some(event => event.method === 'audio.read'), false);
+
+  assert.deepEqual(await executor.execute('audio.stop', stream, session), { stopped: true });
+  await executor.systemAudio.waitForClose();
+  const next = await executor.execute('audio.start', {}, session);
+  assert.deepEqual(await executor.execute('audio.stop', stream, session), { stopped: false });
+  bridge.finish?.('denied');
+  await Promise.resolve();
+  assert.deepEqual(await executor.execute('audio.read', next, session), { state: 'ended', reason: 'denied' });
+});
+
+test('系统音频在控制端停止拉取后关闭并清除尚未读取的音频', async () => {
+  const bridge = new AudioBridge();
+  const audio = new SystemAudioSessions(bridge, 30);
+  const stream = audio.start('audio-idle', 'Test Host')!;
+  bridge.sink!.ready();
+  bridge.sink!.pcm(Buffer.from([1, 0]));
+  await delay(60);
+  assert.equal(bridge.stops, 1);
+  assert.deepEqual(audio.read('audio-idle', stream.streamId), { state: 'ended', reason: 'expired' });
+});
 
 function makeContext(overrides: Partial<RpcCallContext> = {}): RpcCallContext {
   return {
@@ -664,6 +730,45 @@ test('已过期直连令牌和 session.closed 关闭已认证连接', { timeout:
   await closed;
 });
 
+test('已认证的直连仍须等待被控端批准，并在会话关闭时释放音频', { timeout: 6_000 }, async t => {
+  const bridge = new AudioBridge();
+  const { agent, socket: signaling } = await startTestAgent(t, { mode: 'owned', bridge });
+  const grant: Frame<'session.direct_grant'> = {
+    type: 'session.direct_grant',
+    sessionId: 'audio-direct',
+    controllerId: 'controller',
+    controllerLabel: 'Direct Audio',
+    directToken: crypto.randomUUID(),
+    expiresAt: Date.now() + 10_000,
+    grantedScopes: ['view_screen'],
+  };
+  send(signaling, grant);
+  const direct = await openDirect(t, agent.getStatus().directPort);
+  assert.equal((await authenticate(direct, grant)).ok, true);
+
+  async function call(method: 'audio.start' | 'audio.read', params: object) {
+    const response = receive(direct, 'rpc.response');
+    send(direct, {
+      type: 'rpc.request', sessionId: grant.sessionId, requestId: crypto.randomUUID(),
+      actor: 'human:test', method, params,
+    });
+    const reply = await response;
+    assert.equal(reply.ok, true, JSON.stringify(reply.error));
+    return reply.result;
+  }
+
+  const stream = await call('audio.start', {}) as { streamId: string };
+  assert.deepEqual(await call('audio.read', stream), { state: 'pending' });
+  bridge.sink?.ready();
+  bridge.sink?.pcm(Buffer.from([0, 128]));
+  assert.deepEqual(await call('audio.read', stream), { state: 'playing', pcmBase64: 'AIA=' });
+
+  const directClosed = once(direct, 'close');
+  send(signaling, { type: 'session.closed', sessionId: grant.sessionId, reason: 'test' });
+  await directClosed;
+  assert.equal(bridge.stops, 1);
+});
+
 test('并存的 owned 与 trusted 会话分别授权、转发 RPC 和关闭直连', { timeout: 8_000 }, async (t) => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nexdesk-multi-session-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
@@ -844,7 +949,7 @@ test('stream.prepare 生成 IPv6 Artemis 连接配置，缺少 IPv6 时选 LAN',
   assert.equal(lan.artemisProfile?.host, '192.168.1.20');
 });
 
-test('stream.privacy 通过注入控制器切换，失败时保留上次成功状态', async () => {
+test('stream.privacy 只报告请求结果，不保证显示器持续熄屏', async () => {
   const changes: boolean[] = [];
   let fail = false;
   const executor = makeExecutor({
@@ -867,7 +972,7 @@ test('stream.privacy 通过注入控制器切换，失败时保留上次成功�
     executor.execute('stream.privacy', { enabled: false }, makeContext()),
     { code: 'privacy_screen_failed' },
   );
-  assert.equal((await executor.execute('stream.status', undefined, makeContext())).stream.privacyScreenActive, true);
+  assert.equal((await executor.execute('stream.status', undefined, makeContext())).stream.privacyScreenActive, false);
   fail = false;
   await executor.execute('stream.privacy', { enabled: false }, makeContext());
   assert.equal((await executor.execute('stream.status', undefined, makeContext())).stream.privacyScreenActive, false);
@@ -1145,4 +1250,107 @@ test('Agent reconfigure persists account binding and refreshes assist codes in o
   assert.equal(failed.online, false);
   assert.equal(failed.lastCloseCode, 1006);
   assert.match(failed.lastError ?? '', /Unexpected server response: 404/);
+});
+
+test('owned sessions start, replace and close only their own video', { timeout: 8000 }, async t => {
+  const stopped: string[] = [];
+  class VideoBridge extends MockBridge {
+    startVideo({streamId}: {streamId: string}) {
+      let finish!: () => void;
+      return {
+        ready: Promise.resolve({ok: true, streamId, codec: 'h264' as const, encoder: 'mock', width: 640, height: 480, fps: 30}),
+        closed: new Promise<void>(resolve => { finish = resolve; }),
+        keyframe: () => !stopped.includes(streamId),
+        stop() { stopped.push(streamId); finish(); },
+      };
+    }
+  }
+  const {socket} = await startTestAgent(t, {mode: 'owned', ownerToken: 'local-test', bridge: new VideoBridge()});
+  for (const id of ['A', 'B']) {
+    send(socket, {type: 'session.direct_grant', sessionId: id, controllerId: id, controllerLabel: id,
+      directToken: crypto.randomUUID(), expiresAt: Date.now() + 10000, grantedScopes: ['view_screen']});
+  }
+  async function run(sessionId: string, streamId: string, method: 'video.start' | 'video.keyframe' | 'video.stop') {
+    const reply = receive(socket, 'rpc.response');
+    send(socket, {type: 'rpc.request', requestId: crypto.randomUUID(), sessionId, actor: sessionId, method, params: { streamId }});
+    const result = await reply;
+    assert.equal(result.ok, true, JSON.stringify(result.error));
+    assert.equal((result.result as {ok: boolean}).ok, true);
+  }
+  await run('A', 'a1', 'video.start');
+  await run('B', 'b1', 'video.start');
+  assert.deepEqual(stopped, []);
+  await run('A', 'a2', 'video.start');
+  await run('A', 'a1', 'video.stop');
+  assert.deepEqual(stopped, ['a1']);
+  send(socket, { type: 'session.closed', sessionId: 'A', reason: 'test' });
+  await run('B', 'b1', 'video.keyframe');
+  assert.deepEqual(stopped, ['a1', 'a2']);
+  await run('B', 'b1', 'video.stop');
+  assert.deepEqual(stopped, ['a1', 'a2', 'b1']);
+});
+
+test('verified publish does not overwrite an existing file, including zero byte payloads', async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'nexdesk-publish-'));
+  t.after(() => fs.rm(directory, {recursive: true, force: true}));
+  const executor = makeExecutor();
+  const params = {
+    path: path.join(directory, '.nexdesk-' + crypto.randomUUID() + '.part'),
+    publishName: 'target.bin', offset: 0, totalSize: 0, dataBase64: '', final: true,
+    expectedSha256: sha256(Buffer.alloc(0)),
+  };
+  const result = await executor.execute('fs.upload_chunk', params, makeContext());
+  assert.equal(result.path, path.join(directory, 'target.bin'));
+  assert.equal((await fs.stat(result.path)).size, 0);
+  await assert.rejects(fs.stat(params.path), {code: 'ENOENT'});
+  await fs.writeFile(result.path, 'keep');
+  await assert.rejects(executor.execute('fs.upload_chunk', params, makeContext()), {code: 'file_exists'});
+  assert.equal(await fs.readFile(result.path, 'utf8'), 'keep');
+  await assert.rejects(executor.execute('fs.upload_chunk', {...params, publishName: '../other'}, makeContext()),
+    {code: 'invalid_params'});
+});
+
+test('stream preparation respects virtual monitor frequency and excludes unsupported HDR', async () => {
+  const display = {index: 0, name: 'main', primary: true, x: 0, y: 0, width: 1920, height: 1080, refreshRate: 60};
+  const virtual = {...display, index: 1, primary: false, isVirtual: true, refreshRate: 120};
+  const result = await prepareStream({fps: 144, useVirtualDisplay: true, hdr: true}, TEST_ENDPOINTS, [display, virtual],
+    {capabilities: {...TEST_CAPABILITIES, supportsHdr: false}});
+  assert.equal(result.artemisProfile?.fps, 120);
+  assert.equal(result.artemisProfile?.hdr, false);
+  assert.ok(!result.moonlightArgs.includes('--hdr'));
+  assert.match(result.reason ?? '', /120 fps/);
+});
+
+test('assist status excludes stale codes and renews only after server confirmation, never after lockout', {timeout: 9000}, async t => {
+  const {agent, socket, frame} = await startTestAgent(t, {directPort:-1});
+  assert.equal(agent.getStatus().assistState, 'offline');
+  assert.equal(agent.getStatus().pin, undefined);
+  const deviceId = frame.deviceId;
+  const active = receive(socket, 'agent.heartbeat');
+  const renewal = receive(socket, 'assist.refresh');
+  send(socket, {type:'agent.registered', deviceId, serverTime:Date.now(),
+    assistInvite:{deviceId,assistCode:'321-654-987',pin:'102030',expiresAt: Date.now()+500}});
+  await active;
+  assert.equal(agent.getStatus().assistState,'ready');
+  const request = await renewal;
+  assert.equal(agent.getStatus().assistState,'waiting');
+  assert.equal(agent.getStatus().assistCode,undefined);
+  let more = 0;
+  socket.on('message',raw => {if(JSON.parse(raw.toString()).type === 'assist.refresh') more++;});
+  send(socket,{type:'assist.invite',requestId:request.requestId,
+    invite:{deviceId,assistCode:'222-444-666',pin:'898980',expiresAt:Date.now()+500}});
+  for (let i=0; i<30 && agent.getStatus().assistState !== 'ready'; i++) await delay(10);
+  assert.equal(agent.getStatus().assistCode,'222-444-666');
+  send(socket,{type:'error',code:'ASSIST_CODE_LOCKED',message:'locked'});
+  await delay(750);
+  assert.equal(agent.getStatus().assistState,'locked');
+  assert.equal(agent.getStatus().pin,undefined);
+  assert.equal(more,0);
+  const next = receive(socket,'assist.refresh');
+  const manual = fetch('http://127.0.0.1:'+agent.getStatus().localApiPort+'/api/agent/assist/refresh',{method:'POST'});
+  send(socket,{type:'assist.invite',requestId:(await next).requestId,
+    invite:{deviceId,assistCode:'555-777-888',pin:'161616',expiresAt:Date.now()+5000}});
+  assert.equal((await manual).status,200);
+  assert.equal(agent.getStatus().assistState,'ready');
+  assert.equal(agent.getStatus().assistCode,'555-777-888');
 });

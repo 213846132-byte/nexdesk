@@ -15,10 +15,12 @@ import { fileURLToPath } from 'node:url';
 import type { AuditEvent, DeviceInfo, SavedHostRecord, TrustGrantPayload } from '@nexdesk/protocol';
 import {
   DEFAULT_OWNER_TOKEN,
+  listSavedHosts, upsertSavedHost, removeSavedHost,
   DEFAULT_SERVER_URL,
   loadConfig,
   saveConfig,
 } from './config.js';
+import { routeBatch, routeCost } from './route-quality.js';
 import { FILE_CHUNK_SIZE, NexDeskClient, parseQuickConnectInput } from './client.js';
 import { createLocalGateway } from './gateway.js';
 import { CliUsageError, parseCliArgs } from './cli.js';
@@ -191,6 +193,10 @@ async function startMockServer(trustGrant?: TrustGrantPayload): Promise<MockServ
         case 'rpc.request': {
           const params = message.params as Record<string, any>;
           switch (message.method) {
+            case 'net.probe': {
+              rpcOk({endpoints:[{host:'private-test-value'}], hasPublicIpv6:false, hasEasyTier:false, hasTailscale:false});
+              return;
+            }
             case 'video.start': {
               rpcOk({ ok: true, streamId: params.streamId, codec: 'h264', encoder: 'mock H.264', width: 2560, height: 1440, fps: params.fps });
               return;
@@ -307,6 +313,7 @@ test('loadConfig merges defaults, config file and environment with correct prece
     'NEXDESK_SERVER',
     'NEXDESK_OWNER_TOKEN',
     'NEXDESK_CONTROLLER_LABEL',
+    'NEXDESK_HOSTED_SERVER',
   ] as const;
   const original = new Map(keys.map((key) => [key, process.env[key]]));
 
@@ -314,12 +321,21 @@ test('loadConfig merges defaults, config file and environment with correct prece
   delete process.env.NEXDESK_SERVER;
   delete process.env.NEXDESK_OWNER_TOKEN;
   delete process.env.NEXDESK_CONTROLLER_LABEL;
+  delete process.env.NEXDESK_HOSTED_SERVER;
 
   try {
     const defaults = loadConfig();
     assert.equal(defaults.serverUrl, DEFAULT_SERVER_URL);
     assert.equal(defaults.ownerToken, DEFAULT_OWNER_TOKEN);
     assert.equal(defaults.controllerLabel, os.hostname());
+    assert.equal(defaults.serverUrl, 'ws://127.0.0.1:18790/ws');
+    assert.equal(defaults.ownerToken, '');
+    const hosted = 'wss://signaling.example.com/ws';
+    process.env.NEXDESK_HOSTED_SERVER = hosted;
+    assert.equal(loadConfig().serverUrl, hosted);
+    saveConfig({ ownerToken: 'legacy-local' });
+    assert.equal(loadConfig().serverUrl, 'ws://127.0.0.1:18790/ws');
+    assert.equal(loadConfig({ serverUrl: hosted }).ownerToken, '');
 
     saveConfig({
       serverUrl: 'ws://file.test:18790/ws',
@@ -355,9 +371,26 @@ test('loadConfig merges defaults, config file and environment with correct prece
       controllerLabel: 'override-label',
     });
     assert.equal(overridden.serverUrl, 'wss://override.test/ws');
-    assert.equal(overridden.ownerToken, 'env-token');
+    assert.equal(overridden.ownerToken, '', 'another server must not inherit an environment token');
     assert.equal(overridden.controllerLabel, 'override-label');
     assert.equal(overridden.controllerId, defaults.controllerId);
+    delete process.env.NEXDESK_OWNER_TOKEN;
+    delete process.env.NEXDESK_SERVER;
+    const host: SavedHostRecord = {deviceId:'first', trustId:'t1', name:'test', hostname:'test', trustToken:'test-fixture', scopes:['view_screen'], pinnedAt:1};
+    const writeLegacy = (data: object) => fs.writeFileSync(path.join(directory, 'config.json'), JSON.stringify(data));
+    writeLegacy({savedHosts: [host]});
+    const local = 'ws://127.0.0.1:18790/ws';
+    assert.equal(loadConfig().serverUrl, local);
+    saveConfig({serverUrl:hosted});
+    assert.equal(listSavedHosts(hosted).length, 0);
+    upsertSavedHost({...host, serverUrl: hosted});
+    assert.equal(listSavedHosts().length, 2);
+    removeSavedHost('first', hosted);
+    assert.equal(listSavedHosts(local).length, 1);
+    writeLegacy({});
+    upsertSavedHost({...host, serverUrl: hosted});
+    assert.equal(loadConfig().serverUrl, hosted);
+    assert.equal(loadConfig().savedHosts.length, 1);
   } finally {
     for (const key of keys) {
       const value = original.get(key);
@@ -1076,6 +1109,11 @@ test('NexDeskClient upgrades to direct transport, routes RPC directly and falls 
     socket.on('message', (raw: Buffer) => {
       const message = JSON.parse(raw.toString()) as Record<string, any>;
       directRequests.push(message);
+      if (message.type === 'rpc.request' && message.method === 'input.type') {
+        // Host has acted, but its acknowledgment was lost.
+        socket.close();
+        return;
+      }
       if (message.type === 'direct.auth') socket.send(JSON.stringify({ type: 'direct.authed', sessionId: message.sessionId, ok: true }));
       if (message.type === 'rpc.request') socket.send(JSON.stringify({ type: 'rpc.response', requestId: message.requestId, sessionId: message.sessionId, ok: true, result: { direct: true }, durationMs: 1 }));
     });
@@ -1113,11 +1151,20 @@ test('NexDeskClient upgrades to direct transport, routes RPC directly and falls 
     });
     directPeer!.send(packet);
     assert.deepEqual(await binaryVideo, [session.sessionId, packet]);
-    directPeer?.close();
+    await assert.rejects(client.rpc(session.sessionId, 'input.type', {text:'once'}, 'human:test'), {code: 'DIRECT_LOST'});
+    assert.equal(relayRequests.filter(request => request.method === 'input.type').length, 0);
     const fallbackDeadline = Date.now() + 1_000;
     while (client.getSession(session.sessionId)?.transport !== 'relay' && Date.now() < fallbackDeadline) await new Promise((resolve) => setTimeout(resolve, 10));
     assert.equal(client.getSession(session.sessionId)?.transport, 'relay');
     assert.deepEqual(transportChanges, ['direct-lan', 'relay']);
+    const restored = new Promise<void>(resolve => {
+      const off = client.on('transportChanged', event => {
+        if (event.transport === 'direct-lan') { off(); resolve(); }
+      });
+    });
+    await restored;
+    assert.equal(directRequests.filter(m => m.type === 'direct.auth').length, 2);
+    assert.equal(client.getSession(session.sessionId)?.transport, 'direct-lan');
   } finally {
     await client.close();
     for (const socket of signaling.clients) socket.terminate();
@@ -1196,6 +1243,7 @@ test('gateway saves assist grants, lists and connects saved hosts, and removes l
     assert.equal(hosts[0].online, true);
     assert.equal(hosts[0].device.deviceId, DEVICE_FIXTURE.deviceId);
     assert.equal(hosts[0].trustId, trustGrant.trustId);
+    assert.equal(Object.hasOwn(hosts[0], 'trustToken'), false);
     assert.equal(hosts[0].serverUrl, serverUrl);
     const grantEvent = new Promise<TrustGrantPayload>((resolve) => {
       gateway.client.on('trust.granted', resolve);
@@ -1410,4 +1458,65 @@ test('local account endpoints persist credentials, reconnect the controller and 
   const updateCount = agentChanges.length;
   assert.equal((await patch({ controllerLabel: 'Updated controller' })).status, 200);
   assert.equal(agentChanges.length, updateCount);
+});
+
+test('route samples cover distinct paths and rotate the overflow list across retries', () => {
+  const ipv6 = Array.from({length:14}, (_, n) => ({kind:'ipv6',host:'2001:db8::'+(n+1),port:18791}));
+  const lan = {kind:'ipv4_lan',host:'192.168.1.25',port:18791};
+  const mesh = {kind:'easytier',host:'10.0.1.8',port:18791};
+  const candidates = [...ipv6, lan, mesh, mesh];
+  const seen = new Set();
+  for (let i = 0; i < ipv6.length; i++) {
+    const selected = routeBatch(candidates, i);
+    assert.equal(selected.length,6);
+    assert.ok(selected.includes(lan));
+    assert.ok(selected.includes(mesh));
+    selected.forEach(e => seen.add(e.host));
+  }
+  assert.equal(seen.size,16);
+  assert.deepEqual(routeBatch([],0),[]);
+  assert.deepEqual(routeBatch([lan,lan],7),[lan]);
+  const ideal = routeCost({rttMs:15, missed:0, mbps:50});
+  assert.ok(ideal < routeCost({rttMs:5,missed:1,mbps:100}));
+  assert.ok(ideal < routeCost({rttMs:6,missed:0,mbps:3}));
+  assert.ok(ideal < routeCost({rttMs:80,missed:0,mbps:200}));
+});
+
+test('local latency endpoint limits itself to a selected active session and hides legacy probe details', {timeout: 15000}, async t => {
+  const backend = await startMockServer();
+  const serverUrl = 'ws://127.0.0.1:' + backend.port + '/ws';
+  const gateway = await createLocalGateway({port:0,config:{serverUrl,controllerId:'latency-test',ownerToken:''},logger(){}});
+  t.after(async () => { await gateway.close(); await backend.close(); });
+  await gateway.client.connect();
+  const base = gateway.url + '/api';
+  const {gatewayId} = await (await fetch(base+'/status')).json() as {gatewayId:string};
+  const post = (body:object, origin?:string) => fetch(base+'/latency', {method:'POST',
+    headers:{'Content-Type':'application/json', ...(origin ? {origin} : {})},body:JSON.stringify(body)});
+  const active = await gateway.client.connectOwned(DEVICE_FIXTURE.deviceId,['view_screen']);
+  const selected = {gatewayId,sessionId:active.sessionId};
+  assert.equal((await post({...selected,gatewayId:'other'})).status,409);
+  assert.equal((await post({...selected,sessionId:'closed'})).status,409);
+  assert.equal((await post(selected,'https://example.invalid')).status,403);
+  const local = await post({gatewayId});
+  assert.equal(local.status,200);
+  assert.equal('remote' in (await local.json() as object),false);
+  assert.equal(backend.messages.filter(x=>x.type==='rpc.request').length,0);
+  const reply = await post(selected);
+  assert.equal(reply.status,200);
+  const body = await reply.text();
+  assert.equal(body.includes('private-test-value'),false);
+  assert.equal(body.includes(active.sessionId),false);
+  assert.equal(body.includes('127.0.0.1'),false);
+  const result = JSON.parse(body);
+  assert.equal(result.method,'net.probe');
+  assert.equal(result.route,'relay');
+  assert.equal(result.signaling.received,7);
+  assert.equal(result.remote.received,7);
+  const actions=backend.messages.filter(x=>x.type==='rpc.request').map(x=>x.method);
+  assert.deepEqual(actions,['net.ping',...Array(7).fill('net.probe')]);
+  await gateway.client.disconnect(active.sessionId);
+  const limited = await gateway.client.connectOwned(DEVICE_FIXTURE.deviceId,['file_transfer']);
+  const restricted = await post({gatewayId,sessionId:limited.sessionId});
+  assert.equal((await restricted.json() as {unavailable:string}).unavailable,'scope');
+  assert.equal(backend.messages.filter(x=>x.type==='rpc.request').length,actions.length);
 });

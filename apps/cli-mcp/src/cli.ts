@@ -886,8 +886,7 @@ async function withSession<T>(
     const quick = command.pin
       ? { assistCode: command.target, pin: command.pin }
       : parseQuickConnectInput(command.target);
-    const host = listSavedHosts().find((entry) => entry.deviceId === command.target &&
-      (!entry.serverUrl || entry.serverUrl === client.serverUrl));
+    const host = listSavedHosts(client.serverUrl).find((entry) => entry.deviceId === command.target);
     if (quick) {
       session = await client.connectAssist(quick.assistCode, quick.pin, scopes);
     } else if (host) {

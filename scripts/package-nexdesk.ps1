@@ -2,12 +2,14 @@
 param(
     [switch]$SelfContained,
     [switch]$BundleNode,
-    [switch]$Rebuild
+    [switch]$Rebuild,
+    [ValidatePattern('^v?[0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.-]+)?$')][string]$Version = '0.0.0-local',
+    [string]$OutputDirectory
 )
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-$releaseDir = Join-Path $repoRoot 'release'
+$releaseDir = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $repoRoot 'release' }
 $packageName = 'NexDesk-Unified-win-x64'
 $appProject = Join-Path $repoRoot 'native/NexDesk.App/NexDesk.App.csproj'
 $bridgeProject = Join-Path $repoRoot 'native/NexDesk.WinBridge/NexDesk.WinBridge.csproj'
@@ -55,6 +57,17 @@ try {
     & dotnet publish $appProject -c Release -r win-x64 --self-contained $contained -o $packageDir -p:DebugType=None
     if ($LASTEXITCODE -ne 0) { throw 'NexDesk desktop publish failed.' }
 
+    $setupDir = Join-Path $workDir 'setup'
+    & dotnet publish (Join-Path $repoRoot 'native/NexDesk.Setup/NexDesk.Setup.csproj') -c Release -o $setupDir
+    if ($LASTEXITCODE -ne 0) { throw 'NexDesk Setup publish failed.' }
+    Copy-Item -LiteralPath (Join-Path $setupDir 'NexDesk.Setup.exe') -Destination $packageDir
+    $bootDir = Join-Path $packageDir 'boot-presence'
+    & dotnet publish (Join-Path $repoRoot 'native/NexDesk.BootPresence/NexDesk.BootPresence.csproj') -c Release -r win-x64 --self-contained $contained -o $bootDir -p:DebugType=None
+    if ($LASTEXITCODE -ne 0) { throw 'NexDesk BootPresence publish failed.' }
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'native/NexDesk.BootPresence/README.md') -Destination $bootDir
+    $metadata = [ordered]@{ version = $Version.TrimStart('v'); platform = 'win-x64'; protocol = 1; minimumUpdater = 1 }
+    [IO.File]::WriteAllText((Join-Path $packageDir 'version.json'), ($metadata | ConvertTo-Json), $utf8)
+
     if ($SelfContained) {
         $bridgeObj = Join-Path $workDir 'bridge-build/obj/'
         $bridgeBin = Join-Path $workDir 'bridge-build/bin/'
@@ -98,12 +111,13 @@ try {
     $readme = @"
 NexDesk 统一桌面版（Windows x64）
 
-1. 完整解压后双击 NexDesk.exe。Windows UAC 提示用于启动虚拟网卡和远控输入。
+1. 便携使用请完整解压后双击 NexDesk.exe。安装或维护正式发行版请运行 NexDesk.Setup.exe。Windows UAC 提示用于启动虚拟网卡和远控输入。
 2. 系统需要 Microsoft Edge WebView2 Runtime。$dotnetRequirement $nodeRequirement
 3. “本机协助”显示本机协助码和 PIN。“异地联机”可以创建房间或粘贴房间邀请码。
-4. 连接同一台信令服务的设备可以互相发起协助。需要自定义地址时，在控制台设置 serverUrl，保存后退出并重新打开 NexDesk。
+4. 连接同一台信令服务的设备可以互相发起协助。新设备默认接入公共服务，在专业模式下可改用自建地址。
 5. 关闭窗口默认收起到系统托盘。托盘菜单的“退出”会停止本应用启动的远控和虚拟局域网进程。
 
+登录前在线服务需管理员单独部署，只报告在线，详见 boot-presence/README.md。
 SHA256SUMS.txt 列出包内各文件的 SHA-256 校验值。
 "@
     [IO.File]::WriteAllText((Join-Path $packageDir 'README-使用说明.txt'), $readme, $utf8)
@@ -137,6 +151,8 @@ SHA256SUMS.txt 列出包内各文件的 SHA-256 校验值。
         throw
     }
 
+    $archiveHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText((Join-Path $releaseDir 'SHA256SUMS.txt'), "$archiveHash  $packageName.zip", $utf8)
     Write-Host "Portable package: $zipPath"
     Write-Host "Checksums: $(Join-Path $stageDir 'SHA256SUMS.txt')"
 } finally {

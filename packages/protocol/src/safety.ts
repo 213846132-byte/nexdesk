@@ -3,6 +3,14 @@ import type { PermissionScope, RiskLevel } from './types.js';
 import type { RpcMethod } from './messages.js';
 
 export const REQUIRED_SCOPE_BY_METHOD: Record<RpcMethod, PermissionScope> = {
+  // View is required to request consent. The Windows host still must explicitly
+  // authorize the audio stream itself, even for an owned or trusted session.
+  'audio.status': 'view_screen',
+  'audio.start': 'view_screen',
+  'audio.read': 'view_screen',
+  'audio.stop': 'view_screen',
+  'net.ping': 'view_screen',
+  'input.state': 'input_control',
   'sys.info': 'view_screen',
   'screen.displays': 'view_screen',
   'screen.capture': 'view_screen',

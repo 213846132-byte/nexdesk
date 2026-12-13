@@ -4,10 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { ALL_PERMISSION_SCOPES, type AccountInfo, type SavedHostRecord } from '@nexdesk/protocol';
 
-/** 默认信令服地址（本机开发模式）。 */
-export const DEFAULT_SERVER_URL = 'ws://127.0.0.1:18790/ws';
-/** 默认自有设备共享令牌（仅用于本地开发，生产环境必须替换）。 */
-export const DEFAULT_OWNER_TOKEN = 'nexdesk-dev-token';
+const LOCAL_SERVER_URL = 'ws://127.0.0.1:18790/ws';
+export const DEFAULT_SERVER_URL = LOCAL_SERVER_URL;
+/** 未配置的身份默认不使用开发用共享令牌。 */
+export const DEFAULT_OWNER_TOKEN = '';
 /** 本机控制网关默认端口。 */
 export const DEFAULT_GATEWAY_PORT = 18792;
 
@@ -134,7 +134,12 @@ export function readConfigFile(): FileConfig {
   }
   const controllerId = cleanString(record.controllerId);
   if (controllerId && controllerId.length <= 128) result.controllerId = controllerId;
-  if (Array.isArray(record.savedHosts)) result.savedHosts = record.savedHosts.filter(isSavedHost);
+  if (Array.isArray(record.savedHosts)) {
+    // Bind pre-serverUrl records before any switch, including switches made by environment overrides.
+    result.savedHosts = record.savedHosts.filter(isSavedHost).map(host => ({
+      ...host, serverUrl: host.serverUrl || serverUrl || LOCAL_SERVER_URL,
+    }));
+  }
   return result;
 }
 
@@ -145,21 +150,23 @@ export function readConfigFile(): FileConfig {
 export function loadConfig(overrides: Partial<NexDeskConfig> = {}): NexDeskConfig {
   const fileConfig = readConfigFile();
   const env = process.env;
+  const hostedServer = cleanString(env.NEXDESK_HOSTED_SERVER);
+  const configuredServer = firstDefined(cleanString(overrides.serverUrl), cleanString(env.NEXDESK_SERVER), fileConfig.serverUrl);
 
-  const serverUrl =
-    firstDefined(
-      cleanString(overrides.serverUrl),
-      cleanString(env.NEXDESK_SERVER),
-      fileConfig.serverUrl,
-      DEFAULT_SERVER_URL,
-    ) ?? DEFAULT_SERVER_URL;
+  const legacyLocal = !fileConfig.serverUrl && Boolean(fileConfig.ownerToken || fileConfig.savedHosts?.some(h => h.serverUrl === LOCAL_SERVER_URL) ||
+    fileConfig.mode === 'owned' || cleanString(env.NEXDESK_OWNER_TOKEN) || overrides.ownerToken);
+  const serverUrl = configuredServer ?? (legacyLocal ? LOCAL_SERVER_URL : hostedServer ?? DEFAULT_SERVER_URL);
 
-  const sameServer = fileConfig.serverUrl === undefined || fileConfig.serverUrl === serverUrl;
-  const fileToken = sameServer || !fileConfig.ownerToken?.startsWith('nxa_') ? fileConfig.ownerToken : undefined;
+  const sameServer = (fileConfig.serverUrl ?? LOCAL_SERVER_URL) === serverUrl;
+  const fileToken = sameServer ? fileConfig.ownerToken : undefined;
   // A saved login or logout takes precedence over inherited legacy credentials.
   const accountToken = fileToken === null ? '' : fileToken?.startsWith('nxa_') ? fileToken : undefined;
+  const environmentToken = cleanString(env.NEXDESK_SERVER) && cleanString(env.NEXDESK_SERVER) !== serverUrl
+    ? undefined : cleanString(env.NEXDESK_OWNER_TOKEN);
+  const localDeveloperToken = serverUrl === LOCAL_SERVER_URL && (configuredServer || legacyLocal)
+    ? 'nexdesk-dev-token' : DEFAULT_OWNER_TOKEN;
   const ownerToken = overrides.ownerToken ?? accountToken ??
-    firstDefined(cleanString(env.NEXDESK_OWNER_TOKEN), fileToken ?? undefined, DEFAULT_OWNER_TOKEN) ?? DEFAULT_OWNER_TOKEN;
+    firstDefined(environmentToken, fileToken ?? undefined, localDeveloperToken) ?? DEFAULT_OWNER_TOKEN;
   const account = overrides.account ?? (sameServer && ownerToken === fileConfig.ownerToken ? fileConfig.account : undefined);
 
   const controllerLabel =
@@ -172,7 +179,8 @@ export function loadConfig(overrides: Partial<NexDeskConfig> = {}): NexDeskConfi
     ) ?? 'NexDesk Controller';
 
   const controllerId = cleanString(overrides.controllerId) ?? fileConfig.controllerId ?? ('ctl_' + crypto.randomUUID());
-  const savedHosts = overrides.savedHosts ?? fileConfig.savedHosts ?? [];
+  const savedHosts = overrides.savedHosts ?? (fileConfig.savedHosts ?? []).filter(host =>
+    host.serverUrl === serverUrl);
   if (!fileConfig.controllerId && !overrides.controllerId) {
     writeConfigFile({ ...fileConfig, controllerId, savedHosts: fileConfig.savedHosts ?? [] });
   }
@@ -237,17 +245,23 @@ function writeConfigFile(next: FileConfig): void {
 
 }
 
-export function listSavedHosts(): SavedHostRecord[] {
-  return readConfigFile().savedHosts ?? [];
+export function listSavedHosts(serverUrl?: string): SavedHostRecord[] {
+  const hosts = readConfigFile().savedHosts ?? [];
+  return serverUrl === undefined ? hosts : hosts.filter(host => host.serverUrl === serverUrl);
 }
 
 export function upsertSavedHost(host: SavedHostRecord): void {
-  saveConfig({ savedHosts: [...listSavedHosts().filter((entry) => entry.deviceId !== host.deviceId), host] });
+  const file = readConfigFile();
+  const serverUrl = host.serverUrl ?? file.serverUrl ?? LOCAL_SERVER_URL;
+  const hosts = (file.savedHosts ?? []).filter(entry => entry.deviceId !== host.deviceId || entry.serverUrl !== serverUrl);
+  const pinDefault = !file.serverUrl && serverUrl === cleanString(process.env.NEXDESK_HOSTED_SERVER) && !file.ownerToken &&
+    !hosts.some(entry => entry.serverUrl === LOCAL_SERVER_URL);
+  saveConfig({savedHosts: [...hosts, {...host, serverUrl}], ...(pinDefault ? {serverUrl} : {})});
 }
 
-export function removeSavedHost(deviceId: string): boolean {
+export function removeSavedHost(deviceId: string, serverUrl = loadConfig().serverUrl): boolean {
   const hosts = listSavedHosts();
-  const remaining = hosts.filter((host) => host.deviceId !== deviceId);
+  const remaining = hosts.filter(host => host.deviceId !== deviceId || host.serverUrl !== serverUrl);
   if (remaining.length === hosts.length) return false;
   saveConfig({ savedHosts: remaining });
   return true;

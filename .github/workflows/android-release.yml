@@ -24,6 +24,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.release_tag || github.sha }}
 
       - uses: actions/setup-java@v4
         with:
@@ -64,6 +66,12 @@ jobs:
           apk="$apk_dir/app-release.apk"
           if [[ ! -f "$apk" && -z "${ANDROID_KEYSTORE_PATH:-}" ]]; then
             apk="$apk_dir/app-release-unsigned.apk"
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == release || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            test -s "${ANDROID_KEYSTORE_PATH:-}" || { echo 'Android release keystore is required'; exit 1; }
+            apksigner="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+            # Keep OTA signing compatible with previously distributed builds.
+            "$apksigner" verify --print-certs "$apk" | grep -Fx 'Signer #1 certificate SHA-256 digest: d1efedb1f306ebdd373cd5e4f118346f089824e9677ee01abfcc52bce6002ee1'
           fi
           cp "$apk" NexDesk-Android.apk
           sha256sum NexDesk-Android.apk > NexDesk-Android.apk.sha256

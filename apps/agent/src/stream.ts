@@ -254,7 +254,8 @@ function buildArtemisProfile(
   width = evenDimension(width ?? baseWidth, 1920);
   height = evenDimension(height ?? baseHeight, 1080);
 
-  const maxFps = stream.maxFps > 0 ? stream.maxFps : 60;
+  const hostLimit = stream.maxFps > 0 ? stream.maxFps : 60;
+  const maxFps = display?.refreshRate && display.refreshRate > 1 ? Math.min(hostLimit, display.refreshRate) : hostLimit;
   const fps = Math.round(clamp(params.fps ?? 60, 1, maxFps));
   const bitrateKbps = Math.round(clamp(params.bitrateKbps ?? 20_000, 500, 500_000));
   const profile = {
@@ -266,7 +267,7 @@ function buildArtemisProfile(
     fps,
     bitrateKbps,
     chroma444: params.chroma444 === true && stream.supports444,
-    hdr: params.hdr === true,
+    hdr: params.hdr === true && stream.supportsHdr,
     useVirtualDisplay: params.useVirtualDisplay === true &&
       (stream.virtualDisplayAvailable || displays.some((item) => item.isVirtual)),
     appName: 'Desktop',
@@ -310,9 +311,9 @@ function buildMoonlightArgs(
   ];
 
   if (params.hdr) {
-    args.push('--hdr');
-    if (!stream.supportsHdr) {
-      warnings.push('当前串流宿主未报告 HDR 能力，--hdr 可能被 Moonlight 忽略');
+    if (profile.hdr) args.push('--hdr');
+    else {
+      warnings.push('当前串流宿主未报告 HDR 能力，已改用 SDR');
     }
   }
 
@@ -324,6 +325,9 @@ function buildMoonlightArgs(
     }
   }
 
+  if (params.fps && params.fps > profile.fps) {
+    warnings.push('已按宿主或显示器上限将请求调整为 ' + profile.fps + ' fps');
+  }
   if (params.useVirtualDisplay && !displays.some((item) => item.isVirtual)) {
     warnings.push('当前未检测到活动虚拟屏，请检查 Apollo 的虚拟屏配置');
   }

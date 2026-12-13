@@ -1,4 +1,4 @@
-name: CI and portable release
+name: CI and unified Windows release
 
 on:
   push:
@@ -48,19 +48,63 @@ jobs:
       - name: Build unified desktop app
         run: pnpm build:app
 
+      - name: Check desktop types and Windows recovery
+        shell: pwsh
+        run: |
+          pnpm --filter @nexdesk/desktop-ui exec tsc --noEmit
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet test native/NexDesk.App/Tests/NexDesk.Windows.Tests.csproj -c Release
+
+      - name: Check virtual room probes
+        run: dotnet test native/NexDesk.Mesh.Tests/NexDesk.Mesh.Tests.csproj -c Release
+
+      - name: Verify detection of silent network failures
+        run: pnpm test:liveness
+
+      - name: Check ICE transport
+        run: pnpm test:rtc
+
+      - name: Run Chromium interaction tests
+        shell: pwsh
+        run: |
+          pnpm --filter @nexdesk/desktop-ui exec playwright install chromium
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pnpm test:desktop
+
       - name: Run end-to-end smoke test
         run: pnpm test:e2e
 
-      - name: Build portable assist package
+      - name: Build unified desktop package
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
-        run: ./scripts/package-portable.ps1 -BundleNode
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'easytier.zip'
+          Invoke-WebRequest 'https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip' -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne '27af91e270e554709b048bd32327fefd2dfce5062ae1e8701af7550c6f525f84') {
+            throw 'EasyTier SHA256 mismatch'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath vendor/easytier
+          ./scripts/package-nexdesk.ps1 -BundleNode -SelfContained -Version $env:GITHUB_REF_NAME
+
+      - name: Check setup, rollback and package integrity
+        shell: pwsh
+        run: |
+          $sandbox = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('setup-' + [Guid]::NewGuid().ToString('N')))
+          $package = if ($env:GITHUB_REF -like 'refs/tags/v*') { @((Resolve-Path 'release/NexDesk-Unified-win-x64.zip').Path) } else { @() }
+          dotnet run --project native/NexDesk.Setup/Tests/NexDesk.Setup.Tests.csproj -c Release -- $sandbox.FullName @package
+
+      - name: Smoke-test the bundled Windows runtime
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: node scripts/package-smoke.mjs release/NexDesk-Unified-win-x64
 
       - name: Publish GitHub Release assets
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            release/NexDesk-Assist-win-x64.zip
-            release/NexDesk-Assist-win-x64/SHA256SUMS.txt
+            release/NexDesk-Unified-win-x64.zip
+            release/NexDesk-Unified-win-x64/NexDesk.Setup.exe
+            release/SHA256SUMS.txt
+            release/NexDesk-Unified-win-x64/version.json
+          fail_on_unmatched_files: true
           generate_release_notes: true

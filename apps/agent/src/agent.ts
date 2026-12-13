@@ -1,3 +1,4 @@
+import type { PeerLink, PeerSignal } from '@nexdesk/protocol/peer';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -8,10 +9,9 @@ import WebSocket from 'ws';
 
 import {
   ALL_PERMISSION_SCOPES,
+  watchLiveness,
   DEFAULT_ASSIST_SCOPES,
   assessCommandRisk,
-  generateAssistCode,
-  generateAssistPin,
   NXV1_HEADER_BYTES,
   readVideoHeader,
   type VideoStartParams,
@@ -41,10 +41,9 @@ import {
   type StatusBarHandle,
 } from './winbridge.js';
 
-const DEFAULT_SERVER_URL = 'ws://127.0.0.1:18790/ws';
+const LOCAL_SERVER_URL = 'ws://127.0.0.1:18790/ws';
 const DEFAULT_LOCAL_API_PORT = 18_794;
 const DEFAULT_DIRECT_PORT = 18_791;
-const DEFAULT_ASSIST_TTL_MS = 30 * 60 * 1_000;
 const DEFAULT_HEARTBEAT_MS = 15_000;
 const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 30_000;
@@ -62,6 +61,7 @@ export interface NexDeskAgentConfig {
   privacyScreenControl?: PrivacyScreenControl;
   deviceId?: string;
   dataDir?: string;
+  /** @deprecated Invitation expiry is controlled by the signaling service. */
   assistTtlMs?: number;
   heartbeatMs?: number;
 }
@@ -77,6 +77,7 @@ export interface AgentStatusSnapshot {
   lastCloseCode: number | null;
   directPort: number;
   localApiPort: number;
+  assistState: 'offline' | 'disabled' | 'locked' | 'waiting' | 'busy' | 'ready';
   assistCode?: string;
   pin?: string;
   expiresAt?: number;
@@ -132,7 +133,7 @@ function toDevicePlatform(): DeviceInfo['platform'] {
 function normalizeServerUrl(input: string): string {
   let value = input.trim();
   if (!value) {
-    return DEFAULT_SERVER_URL;
+    return LOCAL_SERVER_URL;
   }
   if (!/^wss?:\/\//i.test(value)) {
     value = /^https?:\/\//i.test(value)
@@ -204,21 +205,25 @@ export class NexDeskAgent {
   private readonly deviceName: string;
   private readonly requestedDirectPort: number;
   private directServer?: DirectServer;
-  private video?: { sessionId: string; streamId: string; ready: Promise<VideoStartResult>; process?: VideoProcess };
-  private videoClosed = Promise.resolve();
+  private readonly peers = new Map<string, PeerLink>();
+  private readonly grantExpiry = new Map<string, number>();
+  private readonly binaryVideo = new Set<string>();
+  private readonly videos = new Map<string, { streamId: string; ready: Promise<VideoStartResult>; process?: VideoProcess }>();
+  private readonly videoClosed = new Map<string, Promise<void>>();
   private localApiPort: number;
   private readonly autoApprove: boolean;
   private readonly bridge: DesktopBridge;
   private readonly deviceId: string;
   private readonly trustIdentity: string;
   private readonly trustStore: TrustStore;
-  private readonly assistTtlMs: number;
   private readonly heartbeatMs: number;
   private readonly executor: RpcExecutor;
 
   private endpoints: NetworkEndpoint[] = [];
   private stream: StreamCapabilities = emptyStreamCapabilities();
 
+  private inviteLocked = false;
+  private inviteTimer?: NodeJS.Timeout;
   private assistCode?: string;
   private assistPin?: string;
   private assistExpiresAt?: number;
@@ -252,25 +257,28 @@ export class NexDeskAgent {
       throw new Error(`无效的 Agent 模式: ${String(this.mode)}`);
     }
 
-    this.serverUrl = normalizeServerUrl(config.serverUrl ?? (typeof stored.serverUrl === 'string' ? stored.serverUrl : DEFAULT_SERVER_URL));
     this.ownerToken = config.ownerToken ?? (typeof stored.ownerToken === 'string' ? stored.ownerToken : undefined);
+    const directory = agentDataDir(config.dataDir);
+    const legacyIdentity = fs.existsSync(path.join(directory, 'identity.json')) && !fs.existsSync(path.join(directory, 'hosted-default'));
+    const hostedServer = process.env.NEXDESK_HOSTED_SERVER?.trim();
+    const defaultUrl = this.ownerToken || this.mode === 'owned' || legacyIdentity || config.autoApprove
+      ? LOCAL_SERVER_URL : hostedServer || LOCAL_SERVER_URL;
+    this.serverUrl = normalizeServerUrl(config.serverUrl?.trim() || (typeof stored.serverUrl === 'string' && stored.serverUrl.trim()) || defaultUrl);
     this.allowAssistCode = config.allowAssistCode !== false;
     this.deviceName = config.deviceName?.trim() || os.hostname();
     this.requestedDirectPort = config.directPort ?? DEFAULT_DIRECT_PORT;
     this.localApiPort = config.localApiPort ?? DEFAULT_LOCAL_API_PORT;
     this.autoApprove = config.autoApprove === true;
     this.bridge = config.bridge ?? new ServeDesktopBridge();
-    const directory = agentDataDir(config.dataDir);
     const identity = loadAgentIdentity(directory);
+    if (!legacyIdentity && hostedServer && this.serverUrl === normalizeServerUrl(hostedServer) && !fs.existsSync(path.join(directory, 'hosted-default'))) {
+      fs.writeFileSync(path.join(directory, 'hosted-default'), '', {flag: 'a'});
+    }
     this.deviceId = config.deviceId ?? identity.deviceId;
     this.trustIdentity = identity.trustIdentity;
     this.trustStore = new TrustStore(directory);
-    this.assistTtlMs = config.assistTtlMs ?? DEFAULT_ASSIST_TTL_MS;
     this.heartbeatMs = config.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
 
-    if (this.mode === 'assist') {
-      this.issueAssistInvite();
-    }
 
     const agent = this;
     this.executor = new RpcExecutor({
@@ -332,15 +340,23 @@ export class NexDeskAgent {
       this.reconnectTimer = undefined;
     }
 
+    this.clearInvite();
     this.pendingAssistRequest = undefined;
     this.pendingTrustedSessions.clear();
     for (const finish of this.assistRefreshes.values()) finish();
     this.directServer?.revokeAll();
     this.stopVideo();
+    for (const id of this.activeSessions.keys()) this.executor.systemAudio.release(id);
+    const releases = [...this.activeSessions.keys()].map(id => this.executor.releaseSessionInput(id));
     this.activeSessions.clear();
+    this.binaryVideo.clear();
+    this.grantExpiry.clear();
+    for (const peer of this.peers.values()) peer.close();
+    await Promise.allSettled(releases);
     this.closeStatusBar();
     this.bridge.dispose?.();
-    await this.videoClosed;
+    await this.executor.systemAudio.waitForClose();
+    await Promise.allSettled(this.videoClosed.values());
 
     const socket = this.ws;
     this.ws = undefined;
@@ -392,6 +408,9 @@ export class NexDeskAgent {
     const audit = this.executor.getRecentAudit(50);
     const trustedControllers = this.trustStore.list();
     const activeController = this.activeControllerSummary();
+    const assistState = !this.online ? 'offline' : !this.allowAssistCode ? 'disabled' :
+      this.inviteLocked ? 'locked' : activeController ? 'busy' :
+      this.assistCode && this.assistPin && (this.assistExpiresAt ?? 0) > Date.now() ? 'ready' : 'waiting';
     return {
       mode: this.mode,
       online: this.online,
@@ -403,9 +422,8 @@ export class NexDeskAgent {
       lastCloseCode: this.lastCloseCode,
       directPort: this.directPort,
       localApiPort: this.localApiPort,
-      assistCode: this.assistCode,
-      pin: this.assistPin,
-      expiresAt: this.assistExpiresAt,
+      assistState,
+      ...(assistState === 'ready' ? {assistCode: this.assistCode, pin: this.assistPin, expiresAt: this.assistExpiresAt} : {}),
       activeController,
       trustedControllers,
       activeSessionPinned: trustedControllers.some((record) => record.controllerId === activeController?.controllerId),
@@ -463,10 +481,29 @@ export class NexDeskAgent {
     };
   }
 
-  private issueAssistInvite(pin = generateAssistPin()): void {
-    this.assistCode = generateAssistCode();
-    this.assistPin = pin;
-    this.assistExpiresAt = Date.now() + this.assistTtlMs;
+  private clearInvite(): void {
+    clearTimeout(this.inviteTimer);
+    this.inviteTimer = undefined;
+    this.assistCode = undefined;
+    this.assistPin = undefined;
+    this.assistExpiresAt = undefined;
+  }
+
+  private scheduleInviteRefresh(delayMs: number): void {
+    clearTimeout(this.inviteTimer);
+    if (!this.allowAssistCode || this.inviteLocked || !this.online || this.stopped) return;
+    const socket = this.ws;
+    this.inviteTimer = setTimeout(async () => {
+      if (!socket || socket !== this.ws || this.inviteLocked || !this.online || this.stopped) return;
+      const expiresIn = (this.assistExpiresAt ?? 0) - Date.now();
+      if (expiresIn > 0) return this.scheduleInviteRefresh(expiresIn);
+      if (this.activeSessions.size || this.pendingAssistRequest || this.assistRefreshes.size) {
+        return this.scheduleInviteRefresh(5000);
+      }
+      const ok = await this.refreshAssistInvite(this.preferredAssistPin);
+      if (!ok && socket === this.ws) this.scheduleInviteRefresh(15000);
+    }, Math.min(2147483647, Math.max(100, delayMs)));
+    this.inviteTimer.unref();
   }
 
   private refreshEndpoints(): void {
@@ -690,28 +727,31 @@ export class NexDeskAgent {
     this.ws = undefined;
     previous?.terminate();
     this.cleanupConnection();
-    this.assistCode = undefined;
-    this.assistPin = undefined;
-    this.assistExpiresAt = undefined;
+    this.clearInvite();
     this.connect();
   }
 
   private cleanupConnection(): void {
     this.online = false;
+    this.clearInvite();
     this.pendingAssistRequest = undefined;
     this.pendingTrustedSessions.clear();
     for (const finish of this.assistRefreshes.values()) finish();
     this.directServer?.revokeAll();
     this.stopVideo();
+    for (const id of this.activeSessions.keys()) {
+      this.executor.systemAudio.release(id);
+      void this.executor.releaseSessionInput(id).catch(() => {});
+    }
     this.activeSessions.clear();
+    this.binaryVideo.clear();
+    this.grantExpiry.clear();
+    for (const peer of this.peers.values()) peer.close();
     this.closeStatusBar();
   }
 
   private async refreshAssistInvite(pin?: string): Promise<boolean> {
-    if (!this.online) {
-      this.issueAssistInvite(pin);
-      return true;
-    }
+    if (!this.online || !this.allowAssistCode || this.assistRefreshes.size) return false;
     const requestId = crypto.randomUUID();
     return new Promise((resolve) => {
       const finish = (invite?: AssistInvite): void => {
@@ -775,7 +815,7 @@ export class NexDeskAgent {
       return;
     }
 
-    const socket = new WebSocket(this.serverUrl);
+    const socket = new WebSocket(this.serverUrl, { handshakeTimeout: 12000 });
     this.ws = socket;
 
     socket.on('open', () => {
@@ -783,6 +823,15 @@ export class NexDeskAgent {
         return;
       }
       console.log(`[agent] 已连接信令服 ${this.serverUrl}`);
+      watchLiveness(socket, {onTimeout: () => { socketError = '信令心跳连续超时，正在重连'; }});
+      const registration = setTimeout(() => {
+        if (this.ws === socket && !this.stopped && !this.online) {
+          socketError = '信令注册超时，正在重连';
+          socket.terminate();
+        }
+      }, 15000);
+      registration.unref();
+      socket.once('close', () => clearTimeout(registration));
       this.register();
     });
 
@@ -839,6 +888,8 @@ export class NexDeskAgent {
     const device = this.deviceInfo();
     this.send({
       type: 'agent.register',
+      routeMeasure: true,
+      rtc: this.requestedDirectPort !== -1 && process.env.NEXDESK_RTC !== '0',
       deviceId: this.deviceId,
       name: this.deviceName,
       hostname: os.hostname(),
@@ -897,9 +948,10 @@ export class NexDeskAgent {
         this.reconnectDelayMs = RECONNECT_BASE_MS;
         this.lastError = null;
         this.lastCloseCode = null;
-        if (frame.assistInvite) {
-          this.applyAssistInvite(frame.assistInvite);
-        }
+        this.clearInvite();
+        this.inviteLocked = false;
+        if (frame.assistInvite) this.applyAssistInvite(frame.assistInvite);
+        else this.scheduleInviteRefresh(3000);
         console.log(`[agent] 注册成功，deviceId=${frame.deviceId}`);
         this.send({
           type: 'agent.heartbeat',
@@ -910,8 +962,8 @@ export class NexDeskAgent {
         break;
       }
       case 'assist.invite': {
-        this.applyAssistInvite(frame.invite);
-        if (frame.requestId) this.assistRefreshes.get(frame.requestId)?.(frame.invite);
+        const accepted = this.applyAssistInvite(frame.invite);
+        if (frame.requestId) this.assistRefreshes.get(frame.requestId)?.(accepted ? frame.invite : undefined);
         break;
       }
       case 'trust.verify': {
@@ -922,8 +974,16 @@ export class NexDeskAgent {
         await this.handleAssistRequest(frame);
         break;
       }
+      case 'session.rtc': {
+        if (frame.kind === 'offer') void this.answerPeer(frame).catch(() => {});
+        break;
+      }
       case 'session.direct_grant': {
         this.applyDirectGrant(frame);
+        if (this.activeSessions.get(frame.sessionId)?.controllerId === frame.controllerId) {
+          this.grantExpiry.set(frame.sessionId, frame.expiresAt);
+        }
+        if (frame.binaryVideo && this.activeSessions.has(frame.sessionId)) this.binaryVideo.add(frame.sessionId);
         break;
       }
       case 'rpc.request': {
@@ -937,6 +997,10 @@ export class NexDeskAgent {
         break;
       }
       case 'error': {
+        if (frame.code === 'ASSIST_CODE_LOCKED') {
+          this.inviteLocked = true;
+          this.clearInvite();
+        }
         if (frame.requestId) this.assistRefreshes.get(frame.requestId)?.();
         console.error(`[agent] 信令服错误 ${frame.code}: ${frame.message}`);
         if (
@@ -953,10 +1017,15 @@ export class NexDeskAgent {
     }
   }
 
-  private applyAssistInvite(invite: AssistInvite): void {
+  private applyAssistInvite(invite: AssistInvite): boolean {
+    if (!this.allowAssistCode || !this.online || invite?.deviceId !== this.deviceId ||
+        !/^\d{3}-?\d{3}-?\d{3}$/.test(invite.assistCode) || !/^\d{6}$/.test(invite.pin) ||
+        !Number.isFinite(invite.expiresAt) || invite.expiresAt <= Date.now()) return false;
+    this.inviteLocked = false;
     this.assistCode = invite.assistCode;
     this.assistPin = invite.pin;
     this.assistExpiresAt = invite.expiresAt;
+    this.scheduleInviteRefresh(invite.expiresAt - Date.now());
     console.log('');
     console.log('==============================================================');
     console.log('  ✅ 已连接信令中心，请将以下信息发给协助方：');
@@ -966,6 +1035,7 @@ export class NexDeskAgent {
     console.log('  提示：对方连接时你屏幕会弹出授权勾选窗口，点同意才会接通。');
     console.log('==============================================================');
     console.log('');
+    return true;
   }
 
   private applyDirectGrant(frame: DirectGrant): void {
@@ -1195,7 +1265,17 @@ export class NexDeskAgent {
       this.pendingAssistRequest = undefined;
     }
     this.pendingTrustedSessions.delete(sessionId);
+    const consumed = this.activeSessions.get(sessionId)?.isAssistSession;
     this.activeSessions.delete(sessionId);
+    if (consumed) {
+      this.clearInvite();
+      this.scheduleInviteRefresh(100);
+    }
+    this.binaryVideo.delete(sessionId);
+    this.grantExpiry.delete(sessionId);
+    this.peers.get(sessionId)?.close();
+    this.executor.systemAudio.release(sessionId);
+    void this.executor.releaseSessionInput(sessionId).catch(() => {});
     this.stopVideo(sessionId);
     this.directServer?.revoke(sessionId);
     if (this.activeSessions.size === 0) {
@@ -1214,16 +1294,19 @@ export class NexDeskAgent {
         }
       }
     }
-    if (revoked && (this.mode === 'assist' || this.allowAssistCode)) {
+    if (revoked && !this.inviteLocked && this.allowAssistCode) {
       void this.refreshAssistInvite(this.preferredAssistPin);
     }
   }
 
   private stopVideo(sessionId?: string, streamId?: string): void {
-    const video = this.video;
-    if (!video || (sessionId !== undefined && video.sessionId !== sessionId) ||
-        (streamId !== undefined && video.streamId !== streamId)) return;
-    this.video = undefined;
+    if (sessionId === undefined) {
+      for (const id of this.videos.keys()) this.stopVideo(id);
+      return;
+    }
+    const video = this.videos.get(sessionId);
+    if (!video || (streamId !== undefined && video.streamId !== streamId)) return;
+    this.videos.delete(sessionId);
     video.process?.stop();
   }
 
@@ -1246,30 +1329,33 @@ export class NexDeskAgent {
       return { ok: true };
     }
     if (method === 'video.keyframe') {
-      const video = this.video;
-      return { ok: video?.sessionId === sessionId && (streamId === undefined || video.streamId === streamId)
+      const video = this.videos.get(sessionId);
+      return { ok: !!video && (streamId === undefined || video.streamId === streamId)
         && (video.process?.keyframe() ?? false) };
     }
     if (!streamId) throw new RpcError('invalid_params', 'video.start requires streamId');
     if (!this.bridge.startVideo) throw new RpcError('video_unavailable', 'H.264 video is unavailable');
     for (const [name, value, min, max] of [
-      ['displayIndex', params.displayIndex, 0, 63], ['fps', params.fps, 1, 60],
+      ['displayIndex', params.displayIndex, 0, 63], ['fps', params.fps, 1, 144],
       ['bitrateKbps', params.bitrateKbps, 100, 100_000], ['maxWidth', params.maxWidth, 0, 16_384],
     ] as const) {
       if (value !== undefined && (!Number.isInteger(value) || value < min || value > max || (name === 'maxWidth' && value === 1))) {
         throw new RpcError('invalid_params', 'Invalid video ' + name);
       }
     }
-    if (this.video?.sessionId === sessionId && this.video.streamId === streamId) return this.video.ready;
-    this.stopVideo();
-    const previous = this.videoClosed;
+    const current = this.videos.get(sessionId);
+    if (current?.streamId === streamId) return current.ready;
+    this.stopVideo(sessionId);
+    const previous = this.videoClosed.get(sessionId) ?? Promise.resolve();
     let seq = 0;
     let relayNeedsKeyframe = true;
+    const prefix = this.binaryVideo.has(sessionId) && /^[a-zA-Z0-9_-]{1,128}$/.test(sessionId)
+      ? Buffer.concat([Buffer.from([1, sessionId.length]), Buffer.from(sessionId)]) : undefined;
     const ready = previous.then(async () => {
-      if (this.video !== video) throw new RpcError('video_cancelled', 'Video request was superseded');
+      if (this.videos.get(sessionId) !== video) throw new RpcError('video_cancelled', 'Video request was superseded');
       const process = this.bridge.startVideo!({ ...params, streamId }, (packet) => {
-        if (this.video !== video) return;
-        if (this.directServer?.sendBinary(sessionId, packet)) {
+        if (this.videos.get(sessionId) !== video) return;
+        if (this.directServer?.sendBinary(sessionId, packet) || this.peers.get(sessionId)?.send(packet)) {
           relayNeedsKeyframe = true;
           return;
         }
@@ -1280,32 +1366,76 @@ export class NexDeskAgent {
         }
         if (relayNeedsKeyframe && !frame.keyFrame) return;
         relayNeedsKeyframe = false;
+        if (prefix) {
+          this.ws.send(Buffer.concat([prefix, packet]), {binary: true});
+          return;
+        }
         const { keyFrame, width, height, timestampMs } = frame;
         this.send({ type: 'video.frame', sessionId, seq: seq++, keyFrame, width, height, timestampMs,
           dataBase64: packet.subarray(NXV1_HEADER_BYTES).toString('base64') });
       });
       video.process = process;
       void process.closed.then(() => {
-        if (this.video === video) this.video = undefined;
+        if (this.videos.get(sessionId) === video) this.videos.delete(sessionId);
       });
       try {
         const result = await process.ready;
-        if (this.video !== video) throw new RpcError('video_cancelled', 'Video request was superseded');
+        if (this.videos.get(sessionId) !== video) throw new RpcError('video_cancelled', 'Video request was superseded');
         return result;
       } catch (error) {
         process.stop();
         throw error;
       }
     });
-    const video: NonNullable<NexDeskAgent['video']> = { sessionId, streamId, ready };
-    this.video = video;
-    this.videoClosed = ready.catch(() => undefined).then(() => video.process?.closed);
+    const video: { streamId: string; ready: Promise<VideoStartResult>; process?: VideoProcess } = { streamId, ready };
+    this.videos.set(sessionId, video);
+    const closed = ready.catch(() => undefined).then(() => video.process?.closed).catch(() => undefined);
+    this.videoClosed.set(sessionId, closed);
+    void closed.then(() => {
+      if (this.videoClosed.get(sessionId) === closed) this.videoClosed.delete(sessionId);
+    });
     try {
       return await ready;
     } catch (error) {
-      if (this.video === video) this.video = undefined;
+      if (this.videos.get(sessionId) === video) this.videos.delete(sessionId);
       throw error;
     }
+  }
+
+  private async answerPeer(signal: PeerSignal): Promise<void> {
+    const id = signal.sessionId;
+    const session = this.activeSessions.get(id);
+    const expires = this.grantExpiry.get(id);
+    if (this.requestedDirectPort === -1 || process.env.NEXDESK_RTC === '0' || !session?.scopes.includes('view_screen') ||
+        !expires || Date.now() >= expires || typeof signal.sdp !== 'string' || signal.sdp.length > 32768) return;
+    const {PeerLink, iceServer} = await import('@nexdesk/protocol/peer');
+    if (this.activeSessions.get(id) !== session || expires <= Date.now()) return;
+    this.peers.get(id)?.close();
+    const active = () => this.activeSessions.get(id) === session && this.peers.get(id) === link && Date.now() < expires;
+    const expiry = setTimeout(() => link.close(), Math.min(2147483647, expires - Date.now()));
+    expiry.unref();
+    const link: PeerLink = new PeerLink(id, signal.negotiation, iceServer(this.serverUrl), {
+      signal: answer => { if (active()) this.send(answer); },
+      ready: () => { if (active()) this.videos.get(id)?.process?.keyframe(); },
+      closed: () => {
+        clearTimeout(expiry);
+        if (this.peers.get(id) === link) {
+          this.peers.delete(id);
+          this.videos.get(id)?.process?.keyframe();
+        }
+      },
+      data: data => {
+        if (!active() || typeof data !== 'string') return;
+        const frame = JSON.parse(data) as RpcRequestFrame;
+        if (frame.type !== 'rpc.request' || frame.sessionId !== id || typeof frame.method !== 'string' ||
+            typeof frame.requestId !== 'string' || !frame.requestId || typeof frame.actor !== 'string' || !frame.actor.trim()) return;
+        void this.executeRpcRequest(frame, session.scopes, session.controllerId, session.label)
+          .then(response => { if (active() && !link.send(JSON.stringify(response))) link.close(); })
+          .catch(() => link.close());
+      },
+    });
+    this.peers.set(id, link);
+    try { await link.accept(signal); } catch { link.close(); }
   }
 
   private async handleRpcRequest(frame: RpcRequestFrame): Promise<void> {
@@ -1354,6 +1484,7 @@ export class NexDeskAgent {
         grantedScopes,
         isAi: [frame.actor, controllerId, controllerLabel].some((actor) => actor !== undefined && isAiActor(actor)),
         allowConfirmBypass: controllerId === undefined,
+        audioControllerLabel: this.activeSessions.get(frame.sessionId)?.label,
       });
       return {
         type: 'rpc.response',

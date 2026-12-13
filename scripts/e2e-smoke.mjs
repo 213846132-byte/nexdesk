@@ -118,7 +118,43 @@ async function main() {
     mcpClient = await openMcp(serverUrl);
 
     const toolsRes = await mcpClient.listTools();
-    assert.equal(toolsRes.tools.length, 33, `Expected 33 MCP tools, got ${toolsRes.tools.length}`);
+    const expectedTools = [
+      'nexdesk_act_and_observe',
+      'nexdesk_clipboard_get',
+      'nexdesk_clipboard_set',
+      'nexdesk_connect_assist',
+      'nexdesk_connect_owned',
+      'nexdesk_connect_trusted',
+      'nexdesk_disconnect',
+      'nexdesk_exec',
+      'nexdesk_fs_list',
+      'nexdesk_fs_pull',
+      'nexdesk_fs_push',
+      'nexdesk_fs_read',
+      'nexdesk_fs_write',
+      'nexdesk_input_click',
+      'nexdesk_input_hotkey',
+      'nexdesk_input_scroll',
+      'nexdesk_input_target',
+      'nexdesk_input_type',
+      'nexdesk_launch_app',
+      'nexdesk_list_devices',
+      'nexdesk_mesh_status',
+      'nexdesk_saved_hosts',
+      'nexdesk_screenshot',
+      'nexdesk_stream_prepare',
+      'nexdesk_stream_privacy',
+      'nexdesk_stream_status',
+      'nexdesk_sys_info',
+      'nexdesk_tap_target',
+      'nexdesk_transport_info',
+      'nexdesk_ui_summary',
+      'nexdesk_ui_tree',
+      'nexdesk_ui_wait',
+      'nexdesk_ui_windows',
+      'nexdesk_wol',
+    ];
+    assert.deepEqual(toolsRes.tools.map(tool => tool.name).sort(), expectedTools);
     console.log(`[E2E] MCP 工具注册通过: ${toolsRes.tools.length} 个`);
 
     const meshToolRes = await mcpClient.callTool({ name: 'nexdesk_mesh_status', arguments: {} });
@@ -136,11 +172,15 @@ async function main() {
     });
     assert(!connRes.isError, `Connect owned failed: ${JSON.stringify(connRes)}`);
 
-    // Give direct upgrade handshake a moment, then verify via nexdesk_transport_info
-    await new Promise((r) => setTimeout(r, 350));
-    const transportRes = await mcpClient.callTool({ name: 'nexdesk_transport_info', arguments: {} });
-    assert(!transportRes.isError, `transport_info failed: ${JSON.stringify(transportRes)}`);
-    const transportText = transportRes.content.find((c) => c.type === 'text')?.text ?? '';
+    const deadline = Date.now() + 6000;
+    let transportText = '';
+    do {
+      const transportRes = await mcpClient.callTool({ name: 'nexdesk_transport_info', arguments: {} });
+      assert(!transportRes.isError, 'transport_info failed');
+      transportText = transportRes.content.find((c) => c.type === 'text')?.text ?? '';
+      if (transportText.includes('direct-')) break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    } while (Date.now() < deadline);
     assert(
       transportText.includes('direct-'),
       `Expected P2P direct upgrade (direct-ipv6/direct-lan), got: ${transportText}`,
