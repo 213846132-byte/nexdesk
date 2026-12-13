@@ -106,7 +106,7 @@ namespace NexDesk.WinBridge.Commands
                 try { InputInjector.SetButton(button, false); Buttons.Remove(button); }
                 catch (BridgeException) { }
             }
-            foreach (var scan in Keys.ToArray().Reverse())
+            foreach (var scan in Enumerable.Reverse(Keys.ToArray()))
             {
                 try { InputInjector.SetScanCode(scan, false); Keys.Remove(scan); }
                 catch (BridgeException) { }

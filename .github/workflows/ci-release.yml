@@ -13,6 +13,8 @@ permissions:
 jobs:
   windows-ci:
     runs-on: windows-latest
+    env:
+      DOTNET_SDK_VERSION: '6.0.428'
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -31,7 +33,14 @@ jobs:
       - name: Setup .NET 6 SDK
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: 6.0.x
+          dotnet-version: ${{ env.DOTNET_SDK_VERSION }}
+
+      - name: Select the .NET SDK for the build
+        shell: pwsh
+        run: |
+          dotnet new globaljson --sdk-version $env:DOTNET_SDK_VERSION --roll-forward disable
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet --version
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
