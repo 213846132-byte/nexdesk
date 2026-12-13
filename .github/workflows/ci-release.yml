@@ -99,8 +99,11 @@ jobs:
         shell: pwsh
         run: |
           $sandbox = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('setup-' + [Guid]::NewGuid().ToString('N')))
-          $package = if ($env:GITHUB_REF -like 'refs/tags/v*') { @((Resolve-Path 'release/NexDesk-Unified-win-x64.zip').Path) } else { @() }
-          dotnet run --project native/NexDesk.Setup/Tests/NexDesk.Setup.Tests.csproj -c Release -- $sandbox.FullName @package
+          $setupArguments = @($sandbox.FullName)
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $setupArguments += (Resolve-Path 'release/NexDesk-Unified-win-x64.zip').Path
+          }
+          dotnet run --project native/NexDesk.Setup/Tests/NexDesk.Setup.Tests.csproj -c Release -- @setupArguments
 
       - name: Smoke-test the bundled Windows runtime
         if: startsWith(github.ref, 'refs/tags/v')
