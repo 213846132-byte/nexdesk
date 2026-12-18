@@ -52,4 +52,26 @@ public sealed class DiagnosticsTests
         Assert.DoesNotContain("Users", json);
         Assert.DoesNotContain("secret", json);
     }
+
+    [Fact]
+    public void NativeStreamFirewallCheckReportsStateAndOneClickFix()
+    {
+        var ok = RemoteDiagnostics.CheckNativeStreamFirewall("ok");
+        Assert.Equal("firewall_native_stream", ok.Id);
+        Assert.Equal("ok", ok.Status);
+        Assert.Null(ok.FixId);
+
+        foreach (string state in new[] { "missing", "mismatch" })
+        {
+            var check = RemoteDiagnostics.CheckNativeStreamFirewall(state);
+            Assert.Equal("firewall_native_stream", check.Id);
+            Assert.Equal("warn", check.Status);
+            Assert.Equal("allow_firewall_native_stream", check.FixId);
+            Assert.Contains("NexDesk Native Stream Host UDP", check.Detail);
+        }
+
+        var unknown = RemoteDiagnostics.CheckNativeStreamFirewall(null);
+        Assert.Equal("info", unknown.Status);
+        Assert.Null(unknown.FixId);
+    }
 }

@@ -37,6 +37,7 @@ public static class Program
         public bool OffscreenTest;
         public string? AudioMode; // null = default (pcm16, off for --offscreen-test); else off|pcm16|adpcm
         public bool SyntheticAudio;
+        public bool AllowInput = true;
         public SessionSecurityMode SecurityMode = SessionSecurityMode.HmacAuthOnly;
     }
 
@@ -104,6 +105,7 @@ public static class Program
             {
                 AudioCodec = sessionAudioCodec,
                 SecurityMode = options.SecurityMode,
+                AllowInput = options.AllowInput,
             });
             host.Start();
 
@@ -121,8 +123,9 @@ public static class Program
                 ? "off"
                 : sessionAudioCodec == AudioCodec.ImaAdpcm ? "adpcm" : "pcm16";
             string encryptionName = options.SecurityMode == SessionSecurityMode.Aes256Gcm ? "gcm" : "hmac";
+            string allowInputName = options.AllowInput ? "true" : "false";
             string readyJson = string.Create(CultureInfo.InvariantCulture,
-                $"{{\"ok\":true,\"port\":{host.Port},\"sessionId\":{options.SessionId},\"codec\":\"{codecName}\",\"audio\":\"{audioName}\",\"encryption\":\"{encryptionName}\"}}");
+                $"{{\"ok\":true,\"port\":{host.Port},\"sessionId\":{options.SessionId},\"codec\":\"{codecName}\",\"audio\":\"{audioName}\",\"encryption\":\"{encryptionName}\",\"allowInput\":{allowInputName}}}");
             Console.Out.WriteLine(readyJson);
             Console.Out.Flush();
 
@@ -260,7 +263,21 @@ public static class Program
                     options.HasSessionId = true;
                     break;
                 case "--session-key":
+                    if (options.SessionKey is not null)
+                        throw new ArgumentException("Specify --session-key or --session-key-env only once.");
                     options.SessionKey = ParseKey(TakeValue(args, ref i, inlineValue, name), name);
+                    break;
+                case "--session-key-env":
+                    if (options.SessionKey is not null)
+                    {
+                        // Still erase the variable so a redundant secret source never lingers.
+                        ReadAndEraseEnvironmentVariable(TakeValue(args, ref i, inlineValue, name), name);
+                        throw new ArgumentException("Specify --session-key or --session-key-env only once.");
+                    }
+                    options.SessionKey = ReadKeyFromEnvironment(TakeValue(args, ref i, inlineValue, name), name);
+                    break;
+                case "--allow-input":
+                    options.AllowInput = ParseBool(TakeValue(args, ref i, inlineValue, name), name);
                     break;
                 case "--display":
                     options.Display = ParseInt(TakeValue(args, ref i, inlineValue, name), name, 0, 64);
@@ -287,8 +304,46 @@ public static class Program
         if (!options.HasSessionId)
             throw new ArgumentException("--session-id is required.");
         if (options.SessionKey is null)
-            throw new ArgumentException("--session-key is required (64 hex characters).");
+            throw new ArgumentException("--session-key or --session-key-env is required (64 hex characters).");
         return options;
+    }
+
+    /// <summary>
+    /// Reads the 64-hex session key from the named environment variable and immediately clears
+    /// that variable so the secret never lingers in the process environment. Diagnostics never
+    /// echo the variable name or its value.
+    /// </summary>
+    private static string? ReadAndEraseEnvironmentVariable(string envName, string optionName)
+    {
+        if (string.IsNullOrWhiteSpace(envName) || envName.Length > 128)
+            throw new ArgumentException($"{optionName} requires an environment variable name.");
+        for (int i = 0; i < envName.Length; i++)
+        {
+            char c = envName[i];
+            if (char.IsWhiteSpace(c) || char.IsControl(c))
+                throw new ArgumentException($"{optionName} requires an environment variable name.");
+        }
+        string? value = Environment.GetEnvironmentVariable(envName);
+        // Erase first: even an invalid key must not remain readable in the environment block.
+        Environment.SetEnvironmentVariable(envName, null);
+        return value;
+    }
+
+    private static byte[] ReadKeyFromEnvironment(string envName, string optionName)
+    {
+        string? value = ReadAndEraseEnvironmentVariable(envName, optionName);
+        if (string.IsNullOrEmpty(value))
+            throw new ArgumentException($"{optionName}: environment variable is not set or empty.");
+        return ParseKey(value, optionName);
+    }
+
+    private static bool ParseBool(string value, string name)
+    {
+        if (value.Equals("true", StringComparison.OrdinalIgnoreCase) || value == "1")
+            return true;
+        if (value.Equals("false", StringComparison.OrdinalIgnoreCase) || value == "0")
+            return false;
+        throw new ArgumentException($"{name} must be 'true' or 'false'.");
     }
 
     private static string TakeValue(string[] args, ref int index, string? inlineValue, string name)
@@ -432,11 +487,14 @@ public static class Program
     private static void PrintUsage(TextWriter writer)
     {
         writer.WriteLine("Usage: NexDesk.Stream.Host --session-id <uint> --session-key <hex64> [options]");
+        writer.WriteLine("       NexDesk.Stream.Host --session-id <uint> --session-key-env <ENV> [options]");
         writer.WriteLine("  --port <udpPort>          UDP listen port (0 = ephemeral; actual port printed in JSON)");
         writer.WriteLine("  --display <idx>           DXGI display index (default 0)");
         writer.WriteLine("  --fps <fps>               Capture/encode fps, 1..240 (default 60)");
         writer.WriteLine("  --bitrate-kbps <kbps>     Target bitrate, 500..100000 (default 8000)");
         writer.WriteLine("  --codec <h264|hevc>       Video codec (default h264)");
+        writer.WriteLine("  --session-key-env <ENV>   Read the 64-hex session key from ENV, then erase ENV (preferred over --session-key)");
+        writer.WriteLine("  --allow-input <bool>      Allow remote Ch1 keyboard/mouse injection, true or false (default true)");
         writer.WriteLine("  --encryption <gcm|hmac>   Session payload security: AES-256-GCM or HMAC-only (default hmac)");
         writer.WriteLine("  --audio <off|pcm16|adpcm> Ch3 audio capture (default pcm16; off with --offscreen-test)");
         writer.WriteLine("  --synthetic-audio         Use the deterministic 440/880 Hz test tone instead of loopback");

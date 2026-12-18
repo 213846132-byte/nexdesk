@@ -66,6 +66,16 @@ interface ClickRipple {
   button: 'left' | 'right' | 'middle';
 }
 
+interface ActiveNativeView {
+  streamId: string;
+  host: string;
+  port: number;
+  codec: string;
+  encryption: string;
+  audio?: string;
+  allowInput?: boolean;
+}
+
 interface Props {
   api: GatewayApi;
   session: ActiveSessionView;
@@ -183,6 +193,11 @@ function DesktopSession({
   const [ripples, setRipples] = useState<ClickRipple[]>([]);
   const [quickTypeOpen, setQuickTypeOpen] = useState(false);
   const [quickTypeText, setQuickTypeText] = useState('');
+  const canUseNativeStream = session.device.platform === 'win32';
+  const [nativeStreamView, setNativeStreamView] = useState<ActiveNativeView | null>(null);
+  const [nativeBusy, setNativeBusy] = useState(false);
+  const [nativeViewerAvailable, setNativeViewerAvailable] = useState<boolean | null>(null);
+  const nativeActiveRef = useRef<string | null>(null);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -311,6 +326,150 @@ function DesktopSession({
   const [inputMode, setInputMode] = useState<'pending' | 'legacy' | 'stateful'>('pending');
   const notice = useRef(onNotice);
   notice.current = onNotice;
+
+  // Reconcile the native viewer state when the canvas mounts (e.g. UI reloaded while the
+  // independent D3D11 window is still running) or when switching remote sessions.
+  useEffect(() => {
+    if (!canUseNativeStream) {
+      nativeActiveRef.current = null;
+      setNativeStreamView(null);
+      return;
+    }
+    let live = true;
+    void (async () => {
+      try {
+        const status = await api.getNativeStreamStatus();
+        if (!live) return;
+        setNativeViewerAvailable(status.available);
+        const active = status.activeSessions.find((item) => item.sessionId === session.sessionId);
+        if (active) {
+          nativeActiveRef.current = active.streamId;
+          setNativeStreamView({
+            streamId: active.streamId,
+            host: active.host,
+            port: active.port,
+            codec: active.codec,
+            encryption: active.encryption,
+          });
+          // A native window is already streaming: keep the WebView2 canvas idle to avoid double GPU load.
+          setStreaming(false);
+        }
+      } catch {
+        // Older gateways without /api/native-stream/* keep the WebView2 canvas as the default path.
+      }
+    })();
+    return () => { live = false; };
+  }, [api, session.sessionId, canUseNativeStream]);
+
+  const activeNativeStreamId = nativeStreamView?.streamId;
+  // While a native window is active, detect when the user closes it so the UI drops the stale state.
+  useEffect(() => {
+    if (!canUseNativeStream || !activeNativeStreamId) return;
+    let live = true;
+    let timer: number | undefined;
+    const poll = async () => {
+      try {
+        const status = await api.getNativeStreamStatus();
+        if (!live) return;
+        setNativeViewerAvailable(status.available);
+        const active = status.activeSessions.find((item) => item.sessionId === session.sessionId);
+        if (!active) {
+          if (nativeActiveRef.current === activeNativeStreamId) {
+            nativeActiveRef.current = null;
+            setNativeStreamView(null);
+            notice.current('原生极速窗口已关闭，远端 Host 已自动释放；网页画布已暂停，点「已暂停」按钮即可继续实时画面。');
+          }
+          return;
+        }
+        if (active.streamId !== activeNativeStreamId) {
+          nativeActiveRef.current = active.streamId;
+          setNativeStreamView({
+            streamId: active.streamId,
+            host: active.host,
+            port: active.port,
+            codec: active.codec,
+            encryption: active.encryption,
+          });
+          return;
+        }
+      } catch {
+        // Transient gateway hiccup: keep polling while the window is believed to be active.
+      }
+      if (live) timer = window.setTimeout(() => { void poll(); }, 2500);
+    };
+    timer = window.setTimeout(() => { void poll(); }, 2500);
+    return () => {
+      live = false;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [api, session.sessionId, canUseNativeStream, activeNativeStreamId]);
+
+  const launchNativeStream = async () => {
+    if (nativeBusy) return;
+    setNativeBusy(true);
+    try {
+      const result = await api.launchNativeStream(session.sessionId, {
+        displayIndex,
+        fps: targetFps,
+        bitrateKbps: profile.bitrateKbps,
+        codec: 'hevc',
+        audio: 'pcm16',
+        fullscreen: false,
+      });
+      nativeActiveRef.current = result.streamId;
+      setNativeStreamView({
+        streamId: result.streamId,
+        host: result.host,
+        port: result.port,
+        codec: result.codec,
+        encryption: result.encryption,
+        audio: result.audio,
+        allowInput: result.allowInput,
+      });
+      // Pause the WebView2 canvas to release browser H.264/JPEG GPU + bandwidth on both ends.
+      setStreaming(false);
+      const encryptionLabel = result.encryption === 'gcm' ? 'AES-256-GCM' : 'HMAC-SHA256';
+      onNotice(
+        `已打开原生极速窗口（${result.host}:${result.port} · ${result.codec.toUpperCase()} · ${encryptionLabel}）：` +
+        (result.allowInput
+          ? '按 Ctrl+Alt+Home 切换键鼠接管，Ctrl+Alt+G 锁鼠，F11 全屏。'
+          : '只读观看，本机键鼠保持透传（未启用键鼠接管），F11 全屏。'),
+      );
+    } catch (error) {
+      onNotice(`原生极速窗口启动失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setNativeBusy(false);
+    }
+  };
+
+  const stopNativeStreamWindow = async () => {
+    if (nativeBusy) return;
+    setNativeBusy(true);
+    try {
+      await api.stopNativeStream(session.sessionId);
+      nativeActiveRef.current = null;
+      setNativeStreamView(null);
+      onNotice('已关闭原生极速窗口并释放远端 Host；网页画布已暂停，点「已暂停」按钮即可继续实时画面。');
+    } catch (error) {
+      onNotice(`关闭原生极速窗口失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setNativeBusy(false);
+    }
+  };
+
+  const resumeWebCanvas = async () => {
+    if (nativeBusy) return;
+    setNativeBusy(true);
+    try {
+      await api.stopNativeStream(session.sessionId).catch(() => undefined);
+      nativeActiveRef.current = null;
+      setNativeStreamView(null);
+      setStreaming(true);
+      onNotice('已关闭原生极速窗口并切回网页实时画面。');
+    } finally {
+      setNativeBusy(false);
+    }
+  };
 
   const closingInput = useRef(Promise.resolve());
   const resetHeld = useCallback(() => {
@@ -850,12 +1009,48 @@ function DesktopSession({
     <div className="live-desk-wrap">
       <div className="live-toolbar">
         <div className="live-toolbar-group">
+          {canUseNativeStream && (nativeStreamView ? (
+            <button
+              className="btn primary"
+              onClick={() => void stopNativeStreamWindow()}
+              disabled={nativeBusy}
+              title="原生极速窗口正在运行；关闭它将同时停止远端 Host，释放采集与编码资源"
+            >
+              <Zap size={14} />
+              {nativeBusy ? '正在关闭…' : '关闭原生窗口'}
+            </button>
+          ) : (
+            <button
+              className="btn primary"
+              onClick={() => void launchNativeStream()}
+              disabled={nativeBusy || nativeViewerAvailable === false}
+              title={nativeViewerAvailable === false
+                ? '本机未找到 NexDesk.Stream.Viewer.exe（原生串流组件未安装），无法打开原生极速窗口；网页实时画面仍可正常使用'
+                : '一键打开原生极速窗口：自动协商一次性 AES-256-GCM 密钥、选出最快直连 IP，并暂停网页画布释放 GPU'}
+            >
+              <Zap size={14} />
+              {nativeBusy ? '正在打开原生窗口…' : '原生极速窗口'}
+            </button>
+          ))}
+          {canUseNativeStream && nativeViewerAvailable === false && !nativeStreamView && (
+            <span className="pill" title="本机未找到 NexDesk.Stream.Viewer.exe（原生串流组件未安装），请重新安装完整发行包">
+              原生窗口不可用：缺少 NexDesk.Stream.Viewer.exe
+            </span>
+          )}
           <button
             className={`btn ${streaming ? 'primary' : ''}`}
-            onClick={() => setStreaming((v) => !v)}
+            onClick={() => {
+              if (streaming) setStreaming(false);
+              else if (nativeStreamView) void resumeWebCanvas();
+              else setStreaming(true);
+            }}
+            disabled={!streaming && Boolean(nativeStreamView) && nativeBusy}
+            title={streaming
+              ? '暂停网页实时画面以释放带宽与 GPU'
+              : nativeStreamView ? '继续网页实时画面' : '网页画面已暂停，点击继续实时画面'}
           >
             {streaming ? <Pause size={14} /> : <Play size={14} />}
-            {streaming ? '实时画面' : '已暂停'}
+            {streaming ? '实时画面' : nativeStreamView ? '继续实时画面' : '已暂停'}
           </button>
 
           {canControl && <button className={game ? 'btn primary' : 'btn'} aria-pressed={game}
@@ -894,6 +1089,14 @@ function DesktopSession({
           <span className="pill cyan mono" title={`控制端到被控端的 RPC 往返时间（${rttSource}），包含请求处理时间`}>
             {streaming ? `${fps} FPS · RTT ${rtt === null ? '—' : rtt + ' ms'} · ${videoMode === 'h264' && !jpegBackup ? 'H.264' : 'JPEG'}` : '已暂停'}
           </span>
+          {nativeStreamView && (
+            <span
+              className="pill cyan mono"
+              title="原生 D3D11 零拷贝直连窗口正在运行；关闭该窗口会自动释放远端 Host"
+            >
+              原生极速运行中 · {nativeStreamView.host}:{nativeStreamView.port} · {nativeStreamView.codec.toUpperCase()} · {nativeStreamView.encryption === 'gcm' ? 'AES-256-GCM' : 'HMAC'}
+            </span>
+          )}
           {canControl && inputMode === 'legacy' && <span className="pill" title="旧版被控端支持点击、文本和快捷键">兼容输入</span>}
           {videoMode === 'h264' && encoderLabel && (
             <span className="pill mono">{encoderLabel}</span>
@@ -1009,8 +1212,16 @@ function DesktopSession({
           ))}
           {!hasFrame && (
             <div className="live-placeholder">
-              <RefreshCw size={22} className="spin" color="#34e8c6" />
-              <div>正在启动远端视频流...</div>
+              {streaming
+                ? <RefreshCw size={22} className="spin" color="#34e8c6" />
+                : <Pause size={22} color="#34e8c6" />}
+              <div>
+                {streaming
+                  ? '正在启动远端视频流...'
+                  : nativeStreamView
+                    ? '已切换到原生极速窗口，网页画布已暂停以释放 GPU 与带宽。'
+                    : '网页画面已暂停。点「已暂停」按钮继续实时画面。'}
+              </div>
               {streamError && <div className="banner-error">{streamError}</div>}
             </div>
           )}

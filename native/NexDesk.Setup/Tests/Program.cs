@@ -19,6 +19,7 @@ internal static partial class Program
     private static readonly string[] Executables =
     {
         Package.SetupName, Package.AppName, "runtime/node.exe", "runtime/NexDesk.WinBridge.exe",
+        "runtime/NexDesk.Stream.Host.exe", "runtime/NexDesk.Stream.Viewer.exe",
         "easytier/easytier-core.exe", "easytier/easytier-cli.exe", "boot-presence/NexDesk.BootPresence.exe"
     };
     private static readonly string[] RuntimeFiles =
@@ -26,7 +27,9 @@ internal static partial class Program
         "NexDesk.dll", "coreclr.dll", "runtime/coreclr.dll", "WebView2Loader.dll", "easytier/wintun.dll",
         "easytier/WinDivert64.sys", "easytier/Packet.dll", "runtime/apps/desktop-ui/dist/index.html",
         "runtime/apps/signaling-server/dist/index.js", "runtime/apps/agent/dist/index.js",
-        "runtime/apps/cli-mcp/dist/cli.js", "runtime/apps/cli-mcp/dist/mcp.js"
+        "runtime/apps/cli-mcp/dist/cli.js", "runtime/apps/cli-mcp/dist/mcp.js",
+        "runtime/NexDesk.Stream.Host.deps.json", "runtime/NexDesk.Stream.Host.runtimeconfig.json",
+        "runtime/NexDesk.Stream.Viewer.deps.json", "runtime/NexDesk.Stream.Viewer.runtimeconfig.json"
     };
 
     private static async Task<int> Main(string[] args)
@@ -137,6 +140,8 @@ internal static partial class Program
         bool startup = false;
         bool failRegistration = false;
         bool failStartup = false;
+        bool failFirewall = false;
+        var firewallCalls = new List<string>();
         var install = new ManagedInstall(root, protect: false, metadata =>
         {
             registered = metadata?.Version.Text;
@@ -145,9 +150,21 @@ internal static partial class Program
         {
             if (failStartup) throw new IOException("simulated startup registration failure");
             startup = enabled;
+        }, arguments =>
+        {
+            firewallCalls.Add(arguments);
+            if (failFirewall && arguments.Contains(" add rule ")) return new FirewallCommandResult(1, "simulated firewall failure");
+            return new FirewallCommandResult(0, "Ok.");
         });
         await Apply(install, first, "1.0.0");
         Assert(registered == "1.0.0" && install.Installed()!.Version.Text == registered, "first install");
+        string hostProgram = Path.Combine(root, "live", "app", "runtime", "NexDesk.Stream.Host.exe");
+        Assert(install.FirewallStatus == "ok", "post-install native stream firewall rule status recorded");
+        Assert(firewallCalls.Contains("advfirewall firewall delete rule name=\"" + ManagedInstall.NativeStreamFirewallRuleName + "\""),
+            "stale native stream firewall rule removed before re-adding");
+        Assert(firewallCalls.Contains("advfirewall firewall add rule name=\"" + ManagedInstall.NativeStreamFirewallRuleName +
+            "\" dir=in action=allow protocol=UDP program=\"" + hostProgram + "\" profile=private,domain enable=yes"),
+            "idempotent inbound UDP native stream firewall rule for live host executable");
         const string user = "S-1-5-21-100-101-102-1001", other = "S-1-5-21-100-101-102-1002";
         Assert(!startup && !install.LogonEnabled(user), "startup is off until explicitly enabled");
         failStartup = true;
@@ -187,9 +204,21 @@ internal static partial class Program
         File.WriteAllText(Path.Combine(root, "transaction"), "replace");
         await Reject(() => Apply(install, second, "1.1.0", accept: false), "unfinished update recovered before next attempt");
         Package.Verify(install.App, Meta("1.0.0"));
+        int firewallAddsBeforeUpdate = firewallCalls.FindAll(call => call.Contains(" add rule ")).Count;
         await Apply(install, second, "1.1.0");
         Assert(registered == "1.1.0", "updated version registered");
         Assert(startup && install.LogonEnabled(user), "successful update preserves opt-in");
+        int firewallAddsAfterUpdate = firewallCalls.FindAll(call => call.Contains(" add rule ")).Count;
+        Assert(firewallAddsAfterUpdate == firewallAddsBeforeUpdate + 1 && install.FirewallStatus == "ok",
+            "upgrade re-applies the same firewall rule idempotently");
+        failFirewall = true;
+        string? firewallWarning = await Apply(install, second, "1.1.0", repair: true);
+        Assert(firewallWarning != null && firewallWarning.Contains("防火墙") &&
+            install.FirewallStatus.StartsWith("failed(1)", StringComparison.Ordinal),
+            "firewall failure is recorded as non-blocking warning");
+        Assert(install.Installed()!.Version.Text == "1.1.0" && File.Exists(Path.Combine(install.App, "runtime", "NexDesk.Stream.Host.exe")),
+            "firewall failure does not roll back a successful install");
+        failFirewall = false;
         await Reject(() => Apply(install, first, "1.0.0"), "downgrade");
         string extra = Path.Combine(install.App, "settings.json");
         File.WriteAllText(extra, "settings placed alongside the app");
@@ -236,6 +265,18 @@ internal static partial class Program
         string incompatible = Path.Combine(test, "incompatible.zip");
         MakeArchive(incompatible, "1.0.0", files => files[Package.VersionName] = Utf8.GetBytes(Json("1.0.0", "win-arm64")));
         Reject(() => Package.Extract(incompatible, HashFile(incompatible), stage + "platform", current), "inner/outer version mismatch");
+        foreach (string missing in new[]
+        {
+            "runtime/NexDesk.Stream.Host.exe", "runtime/NexDesk.Stream.Viewer.exe",
+            "runtime/NexDesk.Stream.Host.deps.json", "runtime/NexDesk.Stream.Host.runtimeconfig.json",
+            "runtime/NexDesk.Stream.Viewer.deps.json", "runtime/NexDesk.Stream.Viewer.runtimeconfig.json",
+        })
+        {
+            string badMissing = Path.Combine(test, "missing-" + missing.Replace('/', '_') + ".zip");
+            MakeArchive(badMissing, "1.0.0", files => files.Remove(missing));
+            Reject(() => Package.Extract(badMissing, HashFile(badMissing), stage + "-" + missing.Replace('/', '_'), current),
+                "missing required native stream file " + missing);
+        }
         string link = Path.Combine(test, "hardlink.zip");
         Assert(CreateHardLink(link, archive, IntPtr.Zero), "NTFS hardlink fixture");
         try { Reject(() => Package.Extract(link, HashFile(archive), stage + "link", current), "hardlink archive refused"); }
@@ -300,8 +341,15 @@ internal static partial class Program
         var security = new DirectorySecurity();
         security.SetSecurityDescriptorSddlForm("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;BU)");
         Directory.CreateDirectory(parent, security);
-        var setup = new ManagedInstall(Path.Combine(parent, "NexDesk"), protect: true, _ => { });
+        var setupFirewallCalls = new List<string>();
+        var setup = new ManagedInstall(Path.Combine(parent, "NexDesk"), true, _ => { }, null, arguments =>
+        {
+            setupFirewallCalls.Add(arguments);
+            return new FirewallCommandResult(0, "Ok.");
+        });
         await Apply(setup, Path.Combine(test, "first.zip"), "1.0.0");
+        Assert(setup.FirewallStatus == "ok" && setupFirewallCalls.Exists(call => call.Contains("add rule") &&
+            call.Contains("NexDesk.Stream.Host.exe")), "protected install ensures the native stream firewall rule");
         Assert(File.Exists(setup.Manager), "verified helper installed with protected DACL");
         SecurePaths.RequireProtected(new FileInfo(setup.Manager));
         SecurePaths.RequireManagedTree(setup.App);

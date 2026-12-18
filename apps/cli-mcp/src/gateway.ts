@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -12,6 +12,8 @@ import {
   type AccountInfo,
   type AuditEvent,
   type DeviceInfo,
+  type NativeStreamStartParams,
+  type NativeStreamStartResult,
   type PermissionScope,
   type RpcMethod,
   type RpcMethodMap,
@@ -37,10 +39,31 @@ import {
 } from './client.js';
 import { getMeshStatus, launchMeshUi } from './mesh.js';
 import { acceptsInput, InputChannel } from './input-channel.js';
+import {
+  collectLocalIpv4Interfaces,
+  resolveNativeViewerExecutable,
+  selectNativeStreamTarget,
+  type LocalIpv4Interface,
+} from './native-stream.js';
 
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
 const DEFAULT_AUDIT_LIMIT = 200;
 const MAX_AUDIT_LIMIT = 200;
+const NATIVE_STREAM_KEY_ENV = 'NEXDESK_NATIVE_STREAM_KEY';
+const NATIVE_STREAM_VIEWER_STOP_GRACE_MS = 1_500;
+
+export interface NativeStreamGatewayOptions {
+  /** Override viewer executable lookup (tests). */
+  resolveViewerExecutable?: () => string | undefined;
+  /** Override the viewer child process spawner (tests). */
+  spawnViewer?: (
+    executable: string,
+    args: string[],
+    options: { env: NodeJS.ProcessEnv; windowsHide: boolean; stdio: 'ignore' },
+  ) => ChildProcess;
+  /** Override local IPv4 enumeration used for same-subnet target selection (tests). */
+  localIpv4?: () => LocalIpv4Interface[];
+}
 
 export interface LocalGatewayOptions {
   /** 覆盖配置文件 / 环境变量中的值（仅用于当前进程）。 */
@@ -65,6 +88,8 @@ export interface LocalGatewayOptions {
   defaultActor?: string;
   /** 日志输出函数（默认写 stderr）。 */
   logger?: (message: string) => void;
+  /** 原生极速窗口的可测试依赖覆盖（生产环境使用默认值）。 */
+  nativeStream?: NativeStreamGatewayOptions;
 }
 
 const buildSessionView = (session: ActiveSession) => ({
@@ -123,6 +148,81 @@ class HttpError extends Error {
     this.status = status;
     this.code = code;
   }
+}
+
+interface ActiveNativeStream {
+  sessionId: string;
+  streamId: string;
+  host: string;
+  port: number;
+  codec: string;
+  encryption: string;
+  audio: string;
+  allowInput: boolean;
+  startedAt: number;
+  child: ChildProcess;
+  stopping: boolean;
+  gone: boolean;
+  remoteStop?: Promise<void>;
+}
+
+function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const onExit = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.off('exit', onExit);
+      child.off('close', onExit);
+      resolve(true);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.off('exit', onExit);
+      child.off('close', onExit);
+      resolve(false);
+    }, timeoutMs);
+    child.once('exit', onExit);
+    child.once('close', onExit);
+  });
+}
+
+async function killChildProcess(child: ChildProcess, graceMs = NATIVE_STREAM_VIEWER_STOP_GRACE_MS): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
+  const exited = waitForChildExit(child, graceMs);
+  try {
+    child.kill();
+  } catch {
+    // The process may have exited between the check and kill().
+  }
+  if (await exited) {
+    return;
+  }
+  if (child.pid && process.platform === 'win32') {
+    try {
+      spawn('taskkill.exe', ['/pid', String(child.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      }).on('error', () => {
+        // Best effort only.
+      });
+    } catch {
+      // Fall through to child.kill().
+    }
+  }
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    // Already exited.
+  }
+  await waitForChildExit(child, 1_000);
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -511,6 +611,12 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
   const audits: AuditEvent[] = [];
   const activeSessions = new Map<string, ActiveSession>();
   const connectingByDevice = new Map<string, Promise<ActiveSession>>();
+  const nativeStreams = new Map<string, ActiveNativeStream>();
+  const resolveNativeViewer = options.nativeStream?.resolveViewerExecutable ?? (() => resolveNativeViewerExecutable());
+  const spawnNativeViewer = options.nativeStream?.spawnViewer ??
+    ((executable: string, args: string[], spawnOptions: { env: NodeJS.ProcessEnv; windowsHide: boolean; stdio: 'ignore' }) =>
+      spawn(executable, args, spawnOptions));
+  const collectLocalIpv4 = options.nativeStream?.localIpv4 ?? (() => collectLocalIpv4Interfaces());
   const sseClients = new Set<SseClient>();
   let closed = false;
   let eventSequence = 0;
@@ -560,6 +666,128 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
     broadcast({ type: 'status', ...buildStatus() });
   };
 
+  // ── Native low-latency viewer orchestration ──────────────────────────────
+  // The one-time session key is only ever forwarded through the viewer child's
+  // environment (NEXDESK_NATIVE_STREAM_KEY); it is never stored in entries,
+  // logged, broadcast or returned by any HTTP endpoint.
+  //
+  // Every operation touching a session's native viewer / remote host (launch, stop,
+  // viewer exit, sessionClosed, replaceClient, close) runs through a per-session
+  // serial queue. User-level operations and invalidation events bump the session
+  // epoch; a launch that observes a newer epoch (or a closed session) aborts before
+  // spawning any viewer and releases its remote host with the exact streamId.
+  interface NativeStreamSessionState {
+    tail: Promise<unknown>;
+    epoch: number;
+    closed: boolean;
+  }
+  interface NativeStreamOp {
+    sessionId: string;
+    epoch: number;
+    state: NativeStreamSessionState;
+  }
+  const nativeSessions = new Map<string, NativeStreamSessionState>();
+  const nativeSessionState = (sessionId: string): NativeStreamSessionState => {
+    let state = nativeSessions.get(sessionId);
+    if (!state) {
+      state = { tail: Promise.resolve(), epoch: 0, closed: false };
+      nativeSessions.set(sessionId, state);
+    }
+    return state;
+  };
+  const enqueueNativeOp = <T>(
+    sessionId: string,
+    operation: (op: NativeStreamOp) => Promise<T>,
+    options: { supersede?: boolean } = {},
+  ): Promise<T> => {
+    const state = nativeSessionState(sessionId);
+    const epoch = options.supersede === false ? state.epoch : ++state.epoch;
+    const op: NativeStreamOp = { sessionId, epoch, state };
+    const run = state.tail.catch(() => undefined).then(() => operation(op));
+    state.tail = run.catch(() => undefined);
+    return run;
+  };
+  const isNativeOpCurrent = (op: NativeStreamOp): boolean =>
+    !closed && !op.state.closed && op.state.epoch === op.epoch;
+
+  const stopRemoteNativeStream = async (sessionId: string, streamId?: string): Promise<void> => {
+    try {
+      const session = activeSessions.get(sessionId) ?? client.getSession(sessionId);
+      if (!session) {
+        return;
+      }
+      await client.rpc(
+        sessionId,
+        'nativeStream.stop',
+        streamId ? { streamId } : {},
+        defaultActor,
+        8_000,
+      );
+    } catch (error) {
+      logger(`停止远端原生串流失败（${sessionId}）: ${(error as Error).message}`);
+    }
+  };
+
+  const stopRemoteNativeOnce = (entry: ActiveNativeStream): Promise<void> => {
+    entry.remoteStop ??= stopRemoteNativeStream(entry.sessionId, entry.streamId);
+    return entry.remoteStop;
+  };
+
+  const broadcastNativeStreamClosed = (entry: ActiveNativeStream): void => {
+    broadcast({
+      type: 'nativeStream.closed',
+      sessionId: entry.sessionId,
+      streamId: entry.streamId,
+    });
+  };
+
+  /** Queue slot held: close this session's current local viewer and release its remote host. */
+  const stopCurrentNativeEntry = async (sessionId: string): Promise<boolean> => {
+    const entry = nativeStreams.get(sessionId);
+    if (!entry) {
+      return false;
+    }
+    nativeStreams.delete(sessionId);
+    entry.gone = true;
+    entry.stopping = true;
+    try {
+      await killChildProcess(entry.child);
+    } catch {
+      // Local viewer teardown is best effort; the remote host must still stop.
+    }
+    await stopRemoteNativeOnce(entry);
+    broadcastNativeStreamClosed(entry);
+    return true;
+  };
+
+  /**
+   * Close this session's local viewer and release its remote host; safe to call repeatedly.
+   * Ownerless cleanup (remote `nativeStream.stop` without a streamId) only ever runs inside the
+   * per-session queue, so it can never race a concurrent launch and kill its brand-new host.
+   */
+  const stopNativeStream = (sessionId: string): Promise<boolean> =>
+    enqueueNativeOp(sessionId, async (op) => {
+      const stopped = await stopCurrentNativeEntry(op.sessionId);
+      if (!stopped) {
+        await stopRemoteNativeStream(op.sessionId);
+      }
+      return stopped;
+    });
+
+  /**
+   * Immediately invalidate every queued/in-flight launch (closed session / account switch / gateway
+   * shutdown), then wait for each per-session queue to tear down its viewer and remote host.
+   */
+  const closeAllNativeStreams = async (sessionIds: Iterable<string>): Promise<void> => {
+    const ids = [...new Set<string>(sessionIds)];
+    for (const sessionId of ids) {
+      const state = nativeSessionState(sessionId);
+      state.closed = true;
+      state.epoch += 1;
+    }
+    await Promise.all(ids.map((sessionId) => stopNativeStream(sessionId).catch(() => undefined)));
+  };
+
   const wireClient = (instance: NexDeskClient): void => {
     instance.on('audit', (event) => {
       // 与信令服一致：最新事件排在最前，供桌面 UI 直接渲染。
@@ -591,6 +819,24 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
     });
     instance.on('sessionClosed', (info) => {
       activeSessions.delete(info.sessionId);
+      // Invalidate queued/in-flight launches synchronously, then serialize local viewer teardown.
+      const state = nativeSessionState(info.sessionId);
+      state.closed = true;
+      state.epoch += 1;
+      void enqueueNativeOp(info.sessionId, async () => {
+        // The session is gone; the agent already stopped its host, so only the local viewer remains.
+        const entry = nativeStreams.get(info.sessionId);
+        if (!entry) return;
+        nativeStreams.delete(info.sessionId);
+        entry.gone = true;
+        entry.stopping = true;
+        try {
+          await killChildProcess(entry.child);
+        } catch {
+          // Best-effort local teardown.
+        }
+        broadcastNativeStreamClosed(entry);
+      }, { supersede: false }).catch(() => undefined);
       broadcast({ type: 'session.closed', sessionId: info.sessionId, reason: info.reason });
       broadcastStatus();
     });
@@ -663,6 +909,7 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    await closeAllNativeStreams([...nativeStreams.keys(), ...nativeSessions.keys()]);
     activeSessions.clear();
     connectingByDevice.clear();
     audits.length = 0;
@@ -783,7 +1030,8 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
     const remoteDiagnostics = route === 'POST /api/remote/diagnostics' ||
       route === 'POST /api/remote/diagnostics/fix';
     const savedHostPath = url.pathname.startsWith('/api/saved-hosts/');
-    const privateRoute = route === 'POST /api/latency' || agentProxy || meshProxy || remoteDiagnostics || savedHostPath || route === 'POST /api/config' ||
+    const nativeStreamPath = url.pathname.startsWith('/api/native-stream/');
+    const privateRoute = route === 'POST /api/latency' || agentProxy || meshProxy || remoteDiagnostics || savedHostPath || nativeStreamPath || route === 'POST /api/config' ||
       url.pathname.startsWith('/api/account/') || url.pathname === '/api/saved-hosts' ||
       url.pathname === '/api/connect/trusted' || url.pathname === '/api/mcp-config';
     if (privateRoute && !local) throw new HttpError(403, '接口仅向本机访问开放', 'LOCAL_ACCESS_REQUIRED');
@@ -945,6 +1193,269 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
           const [connectionError, agentError] = await Promise.all([replaceClient(), reconfigureAgent(null)]);
           sendJson(res, 200, { ok: true, ...buildStatus(), connectionError, agentError });
         });
+        return;
+      }
+
+      case 'GET /api/native-stream/status': {
+        const viewerPath = resolveNativeViewer();
+        sendJson(res, 200, {
+          available: Boolean(viewerPath),
+          ...(viewerPath ? { viewerPath } : {}),
+          activeSessions: [...nativeStreams.values()].map((entry) => ({
+            sessionId: entry.sessionId,
+            streamId: entry.streamId,
+            host: entry.host,
+            port: entry.port,
+            codec: entry.codec,
+            encryption: entry.encryption,
+            startedAt: entry.startedAt,
+          })),
+        });
+        return;
+      }
+
+      case 'POST /api/native-stream/launch': {
+        await ensureConnected();
+        const body = await readJsonBody(req, 16_384);
+        const sessionId = requiredString(body.sessionId, 'sessionId');
+        const session = activeSessions.get(sessionId) ?? client.getSession(sessionId);
+        if (!session) {
+          throw new HttpError(404, '会话不存在或已结束', 'SESSION_NOT_FOUND');
+        }
+        if (!session.grantedScopes.includes('view_screen')) {
+          throw new HttpError(403, '当前会话未被授予 view_screen 权限，无法查看远端屏幕', 'VIEW_SCOPE_REQUIRED');
+        }
+        const displayIndex = optionalNumber(body.displayIndex, 'displayIndex', { min: 0, max: 63, integer: true });
+        const fps = optionalNumber(body.fps, 'fps', { min: 1, max: 144, integer: true });
+        const bitrateKbps = optionalNumber(body.bitrateKbps, 'bitrateKbps', {
+          min: 500,
+          max: 100_000,
+          integer: true,
+        });
+        if (body.codec !== undefined && body.codec !== 'h264' && body.codec !== 'hevc') {
+          throw new HttpError(400, "字段 codec 必须是 'h264' 或 'hevc'");
+        }
+        if (body.audio !== undefined && body.audio !== 'off' && body.audio !== 'pcm16' && body.audio !== 'adpcm') {
+          throw new HttpError(400, "字段 audio 必须是 'off'、'pcm16' 或 'adpcm'");
+        }
+        const fullscreen = optionalBoolean(body.fullscreen, 'fullscreen') === true;
+        const targetFps = fps ?? 60;
+        const targetBitrateKbps = bitrateKbps ?? 12_000;
+        const viewerPath = resolveNativeViewer();
+        if (!viewerPath) {
+          throw new HttpError(
+            503,
+            '未在本机找到 NexDesk.Stream.Viewer.exe，请构建原生串流组件或设置 NEXDESK_STREAM_VIEWER_PATH',
+            'NATIVE_VIEWER_UNAVAILABLE',
+          );
+        }
+
+        const result = await enqueueNativeOp(sessionId, async (op) => {
+          const superseded = (): HttpError => new HttpError(
+            409,
+            '原生串流启动已被更新的请求或会话关闭取代',
+            'NATIVE_STREAM_SUPERSEDED',
+          );
+          if (!isNativeOpCurrent(op)) {
+            throw superseded();
+          }
+          // Any new launch first cleanly terminates the previous viewer and remote host.
+          await stopCurrentNativeEntry(sessionId);
+          if (!isNativeOpCurrent(op)) {
+            throw superseded();
+          }
+
+          const startParams: NativeStreamStartParams = {
+            fps: targetFps,
+            bitrateKbps: targetBitrateKbps,
+            codec: body.codec === 'h264' ? 'h264' : 'hevc',
+            audio: body.audio === 'off' || body.audio === 'pcm16' || body.audio === 'adpcm' ? body.audio : 'pcm16',
+            encryption: 'gcm',
+            ...(displayIndex !== undefined ? { displayIndex } : {}),
+          };
+          const ticket: NativeStreamStartResult = await client.rpc(
+            sessionId,
+            'nativeStream.start',
+            startParams,
+            defaultActor,
+            20_000,
+          );
+          const ticketValid = Boolean(ticket) && ticket.ok === true &&
+            typeof ticket.streamId === 'string' && ticket.streamId.length > 0 && ticket.streamId.length <= 128 &&
+            Number.isInteger(ticket.udpPort) && ticket.udpPort >= 1 && ticket.udpPort <= 65_535 &&
+            Number.isInteger(ticket.udpSessionId) && ticket.udpSessionId >= 1 && ticket.udpSessionId <= 0xffff_ffff &&
+            typeof ticket.sessionKeyHex === 'string' && /^[0-9a-f]{64}$/i.test(ticket.sessionKeyHex) &&
+            (ticket.codec === 'h264' || ticket.codec === 'hevc') &&
+            (ticket.encryption === 'gcm' || ticket.encryption === 'hmac') &&
+            (ticket.audio === 'off' || ticket.audio === 'pcm16' || ticket.audio === 'adpcm') &&
+            typeof ticket.allowInput === 'boolean';
+          if (!ticketValid) {
+            await stopRemoteNativeStream(
+              sessionId,
+              ticket && typeof ticket.streamId === 'string' ? ticket.streamId : undefined,
+            );
+            throw new HttpError(502, '被控端返回的原生串流票据无效', 'NATIVE_STREAM_TICKET_INVALID');
+          }
+
+          // A newer operation (launch/stop/sessionClosed/replaceClient/close) arrived while the
+          // ticket was being negotiated: abort before spawning a viewer and release the remote
+          // host with the exact streamId from that ticket.
+          if (!isNativeOpCurrent(op)) {
+            await stopRemoteNativeStream(sessionId, ticket.streamId);
+            throw superseded();
+          }
+
+          const target = selectNativeStreamTarget({
+            directEndpoint: session.directEndpoint,
+            endpoints: ticket.endpoints,
+            localIpv4: collectLocalIpv4(),
+          });
+          if (!target) {
+            await stopRemoteNativeStream(sessionId, ticket.streamId);
+            throw new HttpError(
+              409,
+              '当前仅走中继，原生直连需要局域网 / IPv6 / EasyTier 等直连地址。请确认双端处于同一局域网，或已开启 EasyTier / Tailscale 后重试。',
+              'NATIVE_DIRECT_UNAVAILABLE',
+            );
+          }
+
+          const args = [
+            '--host', target.host,
+            '--port', String(ticket.udpPort),
+            '--session-id', String(ticket.udpSessionId),
+            '--session-key-env', NATIVE_STREAM_KEY_ENV,
+            '--encryption', ticket.encryption,
+            '--codec', ticket.codec,
+            '--fps', String(targetFps),
+            '--bitrate-kbps', String(targetBitrateKbps),
+            '--audio', ticket.audio === 'off' ? 'off' : 'on',
+            '--allow-input', ticket.allowInput ? 'true' : 'false',
+            '--title', `NexDesk 原生直连 · ${session.device.name}`,
+            ...(fullscreen ? ['--fullscreen'] : []),
+          ];
+          let child: ChildProcess;
+          try {
+            child = spawnNativeViewer(viewerPath, args, {
+              env: { ...process.env, [NATIVE_STREAM_KEY_ENV]: ticket.sessionKeyHex },
+              windowsHide: false,
+              stdio: 'ignore',
+            });
+          } catch (error) {
+            await stopRemoteNativeStream(sessionId, ticket.streamId);
+            throw new HttpError(
+              502,
+              `启动原生串流窗口失败：${(error as Error).message}`,
+              'NATIVE_VIEWER_LAUNCH_FAILED',
+            );
+          }
+
+          const entry: ActiveNativeStream = {
+            sessionId,
+            streamId: ticket.streamId,
+            host: target.host,
+            port: ticket.udpPort,
+            codec: ticket.codec,
+            encryption: ticket.encryption,
+            audio: ticket.audio,
+            allowInput: ticket.allowInput,
+            startedAt: Date.now(),
+            child,
+            stopping: false,
+            gone: false,
+          };
+          nativeStreams.set(sessionId, entry);
+
+          let viewerExitQueued = false;
+          const handleViewerGone = (): void => {
+            if (viewerExitQueued || entry.gone || entry.stopping) {
+              return;
+            }
+            viewerExitQueued = true;
+            // Closing the native window always releases the remote host resources; serialize
+            // through the session queue so it never races a queued launch or stop.
+            void enqueueNativeOp(sessionId, async () => {
+              if (nativeStreams.get(sessionId) === entry) {
+                nativeStreams.delete(sessionId);
+              }
+              if (entry.gone) {
+                return;
+              }
+              entry.gone = true;
+              if (entry.stopping) {
+                return;
+              }
+              entry.stopping = true;
+              await stopRemoteNativeOnce(entry);
+              broadcastNativeStreamClosed(entry);
+            }, { supersede: false }).catch(() => undefined);
+          };
+          child.once('exit', handleViewerGone);
+          child.once('close', handleViewerGone);
+
+          const spawnError = await new Promise<Error | undefined>((resolve) => {
+            let settled = false;
+            const timer = setTimeout(() => {
+              if (settled) return;
+              settled = true;
+              resolve(new Error('等待原生串流窗口启动超时'));
+            }, 5_000);
+            timer.unref?.();
+            child.once('spawn', () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              resolve(undefined);
+            });
+            child.once('error', (error: Error) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              resolve(error);
+            });
+          });
+          if (spawnError) {
+            if (nativeStreams.get(sessionId) === entry) {
+              nativeStreams.delete(sessionId);
+            }
+            entry.gone = true;
+            entry.stopping = true;
+            try {
+              child.kill();
+            } catch {
+              // The failed spawn never created a process.
+            }
+            await stopRemoteNativeOnce(entry);
+            throw new HttpError(
+              502,
+              `启动原生串流窗口失败：${spawnError.message}`,
+              'NATIVE_VIEWER_LAUNCH_FAILED',
+            );
+          }
+          if (child.exitCode !== null || child.signalCode !== null) {
+            handleViewerGone();
+          }
+
+          // Deliberately omit sessionKeyHex: the key only ever lives in the viewer process environment.
+          return {
+            ok: true,
+            streamId: ticket.streamId,
+            host: target.host,
+            port: ticket.udpPort,
+            codec: ticket.codec,
+            encryption: ticket.encryption,
+            audio: ticket.audio,
+            allowInput: ticket.allowInput,
+          };
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      case 'POST /api/native-stream/stop': {
+        const body = await readJsonBody(req, 4_096);
+        const sessionId = requiredString(body.sessionId, 'sessionId');
+        await stopNativeStream(sessionId);
+        sendJson(res, 200, { ok: true });
         return;
       }
 
@@ -1490,6 +2001,8 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
     for (const ws of inputServer.clients) ws.terminate();
     inputServer.close();
     videoServer.close();
+    // Invalidate and close every managed native viewer / release its remote host before dropping the client.
+    await closeAllNativeStreams([...nativeStreams.keys(), ...nativeSessions.keys()]);
     await client.close().catch(() => undefined);
     await new Promise<void>((resolve) => {
       server.close(() => resolve());

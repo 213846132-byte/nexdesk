@@ -34,6 +34,8 @@ public sealed class ViewerCliOptions
     public VideoCodecKind Codec { get; init; } = VideoCodecKind.H264;
     public bool Fullscreen { get; init; }
     public bool AudioEnabled { get; init; } = true;
+    /// <summary>Whether local keyboard/mouse takeover (out-of-band Ch1 injection) is permitted. Default true; false = watch-only.</summary>
+    public bool AllowInput { get; init; } = true;
     public SessionSecurityMode SecurityMode { get; init; } = SessionSecurityMode.HmacAuthOnly;
 
     /// <summary>Redacted diagnostic summary; safe to print to logs/stdout. Never contains key material.</summary>
@@ -42,8 +44,9 @@ public sealed class ViewerCliOptions
         string codec = Codec == VideoCodecKind.Hevc ? "hevc" : "h264";
         string audio = AudioEnabled ? "on" : "off";
         string encryption = SecurityMode == SessionSecurityMode.Aes256Gcm ? "gcm" : "hmac";
+        string allowInput = AllowInput ? "true" : "false";
         return string.Create(CultureInfo.InvariantCulture,
-            $"host={Host} port={Port} sessionId=0x{SessionId:X8} sessionKey=<redacted:{SessionKey.Length}bytes> title=\"{Title}\" fps={Fps} bitrateKbps={BitrateKbps} codec={codec} fullscreen={Fullscreen} audio={audio} encryption={encryption}");
+            $"host={Host} port={Port} sessionId=0x{SessionId:X8} sessionKey=<redacted:{SessionKey.Length}bytes> title=\"{Title}\" fps={Fps} bitrateKbps={BitrateKbps} codec={codec} fullscreen={Fullscreen} audio={audio} allowInput={allowInput} encryption={encryption}");
     }
 
     public override string ToString() => ToRedactedString();
@@ -72,6 +75,7 @@ public sealed class ViewerCliOptions
         VideoCodecKind codec = VideoCodecKind.H264;
         bool fullscreen = false;
         bool audioEnabled = true;
+        bool allowInput = true;
         SessionSecurityMode securityMode = SessionSecurityMode.HmacAuthOnly;
 
         try
@@ -110,7 +114,18 @@ public sealed class ViewerCliOptions
                         hasSessionId = true;
                         break;
                     case "--session-key":
+                        if (sessionKey is not null)
+                            throw new ArgumentException("Specify --session-key or --session-key-env only once.");
                         sessionKey = ParseKey(TakeValue(args, ref i, inlineValue, name), name);
+                        break;
+                    case "--session-key-env":
+                        if (sessionKey is not null)
+                        {
+                            // Still erase the variable so a redundant secret source never lingers.
+                            ReadAndEraseEnvironmentVariable(TakeValue(args, ref i, inlineValue, name), name);
+                            throw new ArgumentException("Specify --session-key or --session-key-env only once.");
+                        }
+                        sessionKey = ReadKeyFromEnvironment(TakeValue(args, ref i, inlineValue, name), name);
                         break;
                     case "--title":
                         title = ParseTitle(TakeValue(args, ref i, inlineValue, name), name);
@@ -132,6 +147,14 @@ public sealed class ViewerCliOptions
                     case "--audio":
                         audioEnabled = ParseAudioEnabled(TakeValue(args, ref i, inlineValue, name), name);
                         break;
+                    case "--allow-input":
+                        allowInput = ParseBooleanOption(TakeValue(args, ref i, inlineValue, name), name);
+                        break;
+                    case "--read-only":
+                        if (inlineValue is not null)
+                            throw new ArgumentException("--read-only does not take a value.");
+                        allowInput = false;
+                        break;
                     case "--encryption":
                         securityMode = ParseEncryption(TakeValue(args, ref i, inlineValue, name), name);
                         break;
@@ -148,7 +171,7 @@ public sealed class ViewerCliOptions
             if (!hasSessionId)
                 throw new ArgumentException("--session-id is required.");
             if (sessionKey is null)
-                throw new ArgumentException("--session-key is required (64 hex characters).");
+                throw new ArgumentException("--session-key or --session-key-env is required (64 hex characters).");
 
             options = new ViewerCliOptions
             {
@@ -162,6 +185,7 @@ public sealed class ViewerCliOptions
                 Codec = codec,
                 Fullscreen = fullscreen,
                 AudioEnabled = audioEnabled,
+                AllowInput = allowInput,
                 SecurityMode = securityMode,
             };
             return true;
@@ -180,6 +204,35 @@ public sealed class ViewerCliOptions
         if (index + 1 >= args.Length)
             throw new ArgumentException($"Missing value for argument '{name}'.");
         return args[++index];
+    }
+
+    /// <summary>
+    /// Reads the 64-hex session key from the named environment variable and immediately clears
+    /// that variable. Diagnostics never echo the variable name or its value, so a misplaced key
+    /// supplied as the variable name can never leak into stderr.
+    /// </summary>
+    private static string? ReadAndEraseEnvironmentVariable(string envName, string optionName)
+    {
+        if (string.IsNullOrWhiteSpace(envName) || envName.Length > 128)
+            throw new ArgumentException($"{optionName} requires an environment variable name.");
+        for (int i = 0; i < envName.Length; i++)
+        {
+            char c = envName[i];
+            if (char.IsWhiteSpace(c) || char.IsControl(c))
+                throw new ArgumentException($"{optionName} requires an environment variable name.");
+        }
+        string? value = Environment.GetEnvironmentVariable(envName);
+        // Erase first: even an invalid key must not remain readable in the environment block.
+        Environment.SetEnvironmentVariable(envName, null);
+        return value;
+    }
+
+    private static byte[] ReadKeyFromEnvironment(string envName, string optionName)
+    {
+        string? value = ReadAndEraseEnvironmentVariable(envName, optionName);
+        if (string.IsNullOrEmpty(value))
+            throw new ArgumentException($"{optionName}: environment variable is not set or empty.");
+        return ParseKey(value, optionName);
     }
 
     /// <summary>
@@ -298,6 +351,15 @@ public sealed class ViewerCliOptions
         throw new ArgumentException($"{name} must be 'on' or 'off'.");
     }
 
+    private static bool ParseBooleanOption(string value, string name)
+    {
+        if (value.Equals("true", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (value.Equals("false", StringComparison.OrdinalIgnoreCase))
+            return false;
+        throw new ArgumentException($"{name} must be 'true' or 'false'.");
+    }
+
     private static VideoCodecKind ParseCodec(string value, string name)
     {
         if (value.Equals("h264", StringComparison.OrdinalIgnoreCase) || value.Equals("avc", StringComparison.OrdinalIgnoreCase))
@@ -311,16 +373,20 @@ public sealed class ViewerCliOptions
     {
         if (writer is null) throw new ArgumentNullException(nameof(writer));
         writer.WriteLine("Usage: NexDesk.Stream.Viewer --host <ip> --port <udpPort> --session-id <uint> --session-key <hex64> [options]");
+        writer.WriteLine("       NexDesk.Stream.Viewer --host <ip> --port <udpPort> --session-id <uint> --session-key-env <ENV> [options]");
         writer.WriteLine("  --host <ip|name>         Host address to connect to (required)");
         writer.WriteLine("  --port <udpPort>         Host UDP stream port, 1..65535 (required)");
         writer.WriteLine("  --session-id <uint>      Session id (decimal or 0x hex) (required)");
         writer.WriteLine("  --session-key <hex64>    Session key: 64 hex characters (32 bytes, required; never echoed)");
+        writer.WriteLine("  --session-key-env <ENV>  Read the 64-hex session key from ENV, then erase ENV (preferred over --session-key)");
         writer.WriteLine("  --title <text>           Window title (default \"NexDesk Viewer\")");
         writer.WriteLine("  --fps <fps>              Requested fps, 1..240 (default 60)");
         writer.WriteLine("  --bitrate-kbps <kbps>    Requested bitrate, 500..100000 (default 8000)");
         writer.WriteLine("  --codec <h264|hevc>      Requested codec (default h264)");
         writer.WriteLine("  --fullscreen             Start in borderless fullscreen (toggle with F11)");
         writer.WriteLine("  --audio <on|off>         Play remote Ch3 system audio locally (default on)");
+        writer.WriteLine("  --allow-input <true|false> Allow keyboard/mouse takeover of the remote host (default true)");
+        writer.WriteLine("  --read-only              Alias for --allow-input false: watch only, local keyboard/mouse pass through");
         writer.WriteLine("  --encryption <gcm|hmac>  Session payload security: AES-256-GCM or HMAC-only (default hmac)");
         writer.WriteLine("  --help                   Show this help");
         writer.WriteLine("Options may also be written as --name=value (for example --session-key=<hex64>).");

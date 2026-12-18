@@ -54,6 +54,17 @@ jobs:
       - name: Build WinBridge
         run: pnpm build:winbridge
 
+      - name: Build native stream host and viewer
+        shell: pwsh
+        run: |
+          dotnet build native/NexDesk.Stream.Host/NexDesk.Stream.Host.csproj -c Release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet build native/NexDesk.Stream.Viewer/NexDesk.Stream.Viewer.csproj -c Release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Test native stream core, protocol, input, audio, ABR, AES-GCM and CLI
+        run: dotnet test native/NexDesk.Stream.Tests/NexDesk.Stream.Tests.csproj -c Release --filter "Category!=HardwareGpu"
+
       - name: Build unified desktop app
         run: pnpm build:app
 

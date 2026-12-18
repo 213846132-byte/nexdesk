@@ -318,6 +318,41 @@ export interface VideoStartResult {
   fps: number;
 }
 
+export type NativeStreamCodec = 'h264' | 'hevc';
+export type NativeStreamAudio = 'off' | 'pcm16' | 'adpcm';
+export type NativeStreamEncryption = 'gcm' | 'hmac';
+
+export interface NativeStreamStartParams {
+  displayIndex?: number;
+  fps?: number;
+  bitrateKbps?: number;
+  codec?: NativeStreamCodec;
+  audio?: NativeStreamAudio;
+  encryption?: NativeStreamEncryption;
+}
+
+export interface NativeStreamStartResult {
+  ok: boolean;
+  streamId: string;
+  udpPort: number;
+  udpSessionId: number;
+  /** One-time 256-bit session key (64 hex chars). Never log or persist this value. */
+  sessionKeyHex: string;
+  encryption: NativeStreamEncryption;
+  codec: NativeStreamCodec;
+  audio: NativeStreamAudio;
+  allowInput: boolean;
+  endpoints: NetworkEndpoint[];
+}
+
+export interface NativeStreamStopParams {
+  streamId?: string;
+}
+
+export interface NativeStreamStopResult {
+  ok: boolean;
+}
+
 export type DesktopInputEvent =
   | { kind: 'move'; x: number; y: number }
   | { kind: 'move_rel'; dx: number; dy: number }
@@ -354,6 +389,8 @@ export interface RpcMethodMap {
   'video.start': { params: VideoStartParams; result: VideoStartResult };
   'video.stop': { params: { streamId?: string }; result: { ok: boolean } };
   'video.keyframe': { params: { streamId?: string }; result: { ok: boolean } };
+  'nativeStream.start': { params: NativeStreamStartParams; result: NativeStreamStartResult };
+  'nativeStream.stop': { params: NativeStreamStopParams; result: NativeStreamStopResult };
   'sys.info': {
     params: Record<string, never> | undefined;
     result: {

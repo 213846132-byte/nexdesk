@@ -41,7 +41,7 @@ test('scope checking enforces ai_automation for non-readonly AI calls', () => {
 });
 
 test('video RPC scope and NXV1 header match the wire format', () => {
-  for (const method of ['video.start', 'video.stop', 'video.keyframe'] as const) {
+  for (const method of ['video.start', 'video.stop', 'video.keyframe', 'nativeStream.start', 'nativeStream.stop'] as const) {
     assert.equal(hasRequiredScope(['view_screen'], method), true);
     assert.equal(hasRequiredScope(['input_control'], method), false);
   }

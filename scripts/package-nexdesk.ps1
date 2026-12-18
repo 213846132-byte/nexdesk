@@ -13,9 +13,35 @@ $releaseDir = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) }
 $packageName = 'NexDesk-Unified-win-x64'
 $appProject = Join-Path $repoRoot 'native/NexDesk.App/NexDesk.App.csproj'
 $bridgeProject = Join-Path $repoRoot 'native/NexDesk.WinBridge/NexDesk.WinBridge.csproj'
+$streamHostProject = Join-Path $repoRoot 'native/NexDesk.Stream.Host/NexDesk.Stream.Host.csproj'
+$streamViewerProject = Join-Path $repoRoot 'native/NexDesk.Stream.Viewer/NexDesk.Stream.Viewer.csproj'
 $bridgeDir = Join-Path $repoRoot 'native/NexDesk.WinBridge/bin/Release/net6.0-windows'
 $easyTierDir = Join-Path $repoRoot 'vendor/easytier/easytier-windows-x86_64'
 $utf8 = [Text.UTF8Encoding]::new($false)
+
+function Publish-StreamComponent {
+    param(
+        [Parameter(Mandatory = $true)][string]$Project,
+        [Parameter(Mandatory = $true)][string]$Name,
+        [switch]$SelfContained,
+        [Parameter(Mandatory = $true)][string]$RuntimeDir,
+        [Parameter(Mandatory = $true)][string]$WorkDir
+    )
+    # Each stream component gets its own temp intermediate/bin output so builds never share stale
+    # assets, while its publish output lands next to WinBridge in the shared runtime directory
+    # (self-contained publishes overwrite identical .NET runtime files instead of duplicating them).
+    # Note: MSBuildProjectExtensionsPath is intentionally NOT overridden — the projects reference
+    # NexDesk.Stream.Core, and a shared extensions path would make both projects restore their
+    # NuGet g.props into the same folder, dropping the Vortice PackageReference imports.
+    $obj = Join-Path $WorkDir "$Name-build/obj/"
+    $bin = Join-Path $WorkDir "$Name-build/bin/"
+    $publishArguments = @('publish', $Project, '-c', 'Release', '-o', $RuntimeDir, '-p:DebugType=None',
+        "-p:IntermediateOutputPath=$obj", "-p:OutputPath=$bin")
+    if ($SelfContained) { $publishArguments += @('-r', 'win-x64', '--self-contained', 'true') }
+    else { $publishArguments += @('--self-contained', 'false') }
+    & dotnet @publishArguments
+    if ($LASTEXITCODE -ne 0) { throw "NexDesk $Name publish failed." }
+}
 
 & (Join-Path $PSScriptRoot 'start-nexdesk.ps1') -BuildOnly -Rebuild:$Rebuild
 $nodeCommand = Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -79,6 +105,10 @@ try {
             Copy-Item -Destination $runtimeDir
     }
 
+    # Native low-latency streaming host & viewer share the runtime directory with WinBridge.
+    Publish-StreamComponent -Project $streamHostProject -Name 'StreamHost' -SelfContained:$SelfContained -RuntimeDir $runtimeDir -WorkDir $workDir
+    Publish-StreamComponent -Project $streamViewerProject -Name 'StreamViewer' -SelfContained:$SelfContained -RuntimeDir $runtimeDir -WorkDir $workDir
+
     $bundles = @('apps/signaling-server/dist/index.js', 'apps/cli-mcp/dist/cli.js',
         'apps/cli-mcp/dist/mcp.js', 'apps/agent/dist/index.js')
     $esmBanner = "import { createRequire as nodeCreateRequire } from 'node:module'; const require = nodeCreateRequire(import.meta.url);"
@@ -100,7 +130,9 @@ try {
     Copy-Item -LiteralPath $easyTierDir -Destination (Join-Path $packageDir 'easytier') -Recurse
     if ($BundleNode) { Copy-Item -LiteralPath $nodeExe -Destination (Join-Path $runtimeDir 'node.exe') }
 
-    foreach ($file in @('NexDesk.exe', 'runtime/NexDesk.WinBridge.exe', 'runtime/apps/desktop-ui/dist/index.html')) {
+    foreach ($file in @('NexDesk.exe', 'runtime/NexDesk.WinBridge.exe',
+            'runtime/NexDesk.Stream.Host.exe', 'runtime/NexDesk.Stream.Viewer.exe',
+            'runtime/apps/desktop-ui/dist/index.html')) {
         if (-not (Test-Path -LiteralPath (Join-Path $packageDir $file) -PathType Leaf)) { throw "Missing package output: $file" }
     }
 

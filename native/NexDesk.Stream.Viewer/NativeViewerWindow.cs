@@ -54,7 +54,10 @@ public sealed class NativeViewerWindow : Form
     private int _needsDecoderSync;
     private bool _started;
 
+    internal const string ReadOnlyStatusText = "只读观看：本机键鼠保持透传";
+
     // WP-05 input & cursor subsystem.
+    private readonly bool _allowInput;
     private ViewerInputSender? _inputSender;
     private KeyboardTakeoverRouter? _keyboardRouter;
     private LowLevelKeyboardHook? _keyboardHook;
@@ -81,6 +84,13 @@ public sealed class NativeViewerWindow : Form
     public NativeViewerWindow(ViewerCliOptions options)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
+        _allowInput = options.AllowInput;
+        _takeoverDesired = _allowInput;
+        if (!_allowInput)
+        {
+            _takeoverActive = false;
+            _hookStatusText = ReadOnlyStatusText;
+        }
         Text = options.Title;
         BackColor = Color.Black;
         ForeColor = Color.White;
@@ -116,6 +126,18 @@ public sealed class NativeViewerWindow : Form
 
     public bool IsFullscreen => _fullscreen;
     public string? LastError => _lastError;
+
+    /// <summary>Whether this viewer may take over the local keyboard/mouse for out-of-band remote injection.</summary>
+    public bool AllowInput => _allowInput;
+
+    /// <summary>True for watch-only mode (--allow-input false / --read-only): local input passes through untouched.</summary>
+    public bool IsReadOnly => !_allowInput;
+
+    internal bool KeyboardHookInstalled => _keyboardHook?.IsInstalled ?? false;
+
+    internal bool RawInputRegistered => _rawMouse?.IsRawInputRegistered ?? false;
+
+    internal string HookStatusText => _hookStatusText;
 
     /// <summary>Whether keyboard/mouse takeover is currently desired while the window is focused.</summary>
     public bool IsKeyboardMouseTakeoverEnabled => _takeoverDesired;
@@ -163,6 +185,12 @@ public sealed class NativeViewerWindow : Form
     {
         if (_closing)
             return;
+        if (!_allowInput)
+        {
+            // Watch-only sessions can never enable keyboard/mouse takeover.
+            _takeoverDesired = false;
+            return;
+        }
         bool changed = _takeoverDesired != enabled;
         _takeoverDesired = enabled;
         if (!enabled && changed)
@@ -187,6 +215,8 @@ public sealed class NativeViewerWindow : Form
     /// <summary>Ctrl+Alt+G / HUD: toggles the manual relative game mouse lock.</summary>
     public void ToggleGameMouseLock()
     {
+        if (!_allowInput)
+            return;
         SmartMouseLockArbiter? arbiter = _mouseLockArbiter;
         if (arbiter is null)
             return;
@@ -224,8 +254,10 @@ public sealed class NativeViewerWindow : Form
     /// </summary>
     public void SetInputHookStatus(bool keyboardMouseTakeover, bool mouseLocked, string? detail = null)
     {
-        string text = $"键鼠接管：{(keyboardMouseTakeover ? "开" : "关")} | 锁鼠：{(mouseLocked ? "开" : "关")}";
-        if (!string.IsNullOrEmpty(detail))
+        string text = _allowInput
+            ? $"键鼠接管：{(keyboardMouseTakeover ? "开" : "关")} | 锁鼠：{(mouseLocked ? "开" : "关")}"
+            : ReadOnlyStatusText;
+        if (_allowInput && !string.IsNullOrEmpty(detail))
             text += " | " + detail;
         _hookStatusText = text;
         if (!IsHandleCreated || _closing)
@@ -408,8 +440,28 @@ public sealed class NativeViewerWindow : Form
     // WP-05 input subsystem lifecycle & state machine
     // ---------------------------------------------------------------------
 
-    private void InitializeInputSubsystem()
+    internal void InitializeInputSubsystem()
     {
+        _cursorManager = new RemoteCursorManager();
+        _inputDetail = string.Empty;
+
+        if (!_allowInput)
+        {
+            // Watch-only mode (--allow-input false / --read-only): never create the input sender,
+            // never install WH_KEYBOARD_LL, never register RawInput mouse devices and never create
+            // the mouse-lock arbiter. Local keyboard & mouse therefore pass through untouched.
+            _inputSender = null;
+            _keyboardRouter = null;
+            _keyboardHook = null;
+            _rawMouse = null;
+            _mouseLockArbiter = null;
+            _takeoverDesired = false;
+            _takeoverActive = false;
+            _windowFocused = false;
+            _hookStatusText = ReadOnlyStatusText;
+            return;
+        }
+
         _inputSender = new ViewerInputSender(payload =>
         {
             NativeStreamViewerClient? client = _client;
@@ -425,8 +477,6 @@ public sealed class NativeViewerWindow : Form
         _mouseLockArbiter = new SmartMouseLockArbiter();
         _rawMouse = new RawMouseInputController(_inputSender, _mouseLockArbiter);
         _rawMouse.MouseLockChanged += _ => RefreshInputPresentation();
-        _cursorManager = new RemoteCursorManager();
-        _inputDetail = string.Empty;
 
         IntPtr hwnd = VideoHandle;
         if (hwnd != IntPtr.Zero)
@@ -444,6 +494,21 @@ public sealed class NativeViewerWindow : Form
     {
         if (_closing || !_started)
             return;
+
+        if (!_allowInput)
+        {
+            // Read-only invariant: no takeover, no keyboard hook, no RawInput takeover, no mouse lock.
+            _takeoverActive = false;
+            _takeoverDesired = false;
+            KeyboardTakeoverRouter? readOnlyRouter = _keyboardRouter;
+            if (readOnlyRouter is not null)
+                readOnlyRouter.TakeoverEnabled = false;
+            _keyboardHook?.Uninstall();
+            _mouseLockArbiter?.SetActive(false);
+            _rawMouse?.SetTakeoverActive(false);
+            RefreshInputPresentation();
+            return;
+        }
 
         bool minimized = WindowState == FormWindowState.Minimized;
         bool active = _windowFocused && _takeoverDesired && !minimized && !_closing;
@@ -577,6 +642,11 @@ public sealed class NativeViewerWindow : Form
 
     private void UpdateHookStatus()
     {
+        if (!_allowInput)
+        {
+            SetInputHookStatus(false, false, null);
+            return;
+        }
         bool active = _takeoverActive;
         bool locked = _mouseLockArbiter?.IsLocked ?? false;
         string detail;

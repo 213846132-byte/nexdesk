@@ -17,6 +17,7 @@ using Xunit.Abstractions;
 
 namespace NexDesk.Stream.Tests;
 
+[Trait("Category", "HardwareGpu")]
 public sealed class NativeStreamHostTests
 {
     private readonly ITestOutputHelper _output;

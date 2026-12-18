@@ -700,6 +700,7 @@ public sealed class EndToEndAudioStreamTests
     // ---------------------------------------------------------------------
 
     [Fact]
+    [Trait("Category", "HardwareGpu")]
     public async Task HostCli_OffscreenTest_ExplicitAudioAdpcm_UsesSyntheticSource_AdvertisesCapabilities_StreamsDecodedCh3_StopsCleanly()
     {
         string hostExe = ResolveHostExe();

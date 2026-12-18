@@ -19,6 +19,7 @@ using ViewerCodec = NexDesk.Stream.Viewer.VideoCodecKind;
 
 namespace NexDesk.Stream.Tests;
 
+[Trait("Category", "HardwareGpu")]
 public sealed class EndToEndNativeStreamTests
 {
     private readonly ITestOutputHelper _output;

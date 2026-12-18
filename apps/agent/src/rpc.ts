@@ -104,6 +104,13 @@ export interface RpcExecutorOptions {
   now?: () => number;
   maxAuditEvents?: number;
   videoRpc?: (sessionId: string, method: 'video.start' | 'video.stop' | 'video.keyframe', params: unknown) => Promise<unknown>;
+  nativeStreamRpc?: (
+    sessionId: string,
+    method: 'nativeStream.start' | 'nativeStream.stop',
+    params: unknown,
+    grantedScopes?: readonly PermissionScope[],
+    isAi?: boolean,
+  ) => Promise<unknown>;
 }
 
 const RPC_METHODS = new Set<string>(Object.keys(REQUIRED_SCOPE_BY_METHOD));
@@ -195,6 +202,10 @@ function summarize(method: RpcMethod, params: unknown): string {
       return `写入剪贴板: ${truncateText(record['text'], 80)}`;
     case 'stream.prepare':
       return `准备串流: ${String(record['width'] ?? 'auto')}x${String(record['height'] ?? 'auto')} @ ${String(record['fps'] ?? 60)}fps`;
+    case 'nativeStream.start':
+      return `启动原生直连串流: 显示器 ${String(record['displayIndex'] ?? 0)} · ${String(record['codec'] ?? 'hevc')} · ${String(record['fps'] ?? 60)}fps`;
+    case 'nativeStream.stop':
+      return '停止原生直连串流';
     case 'stream.pair_pin':
       return `Apollo PIN 配对: ${truncateText(record['clientName'], 60) || 'NexDesk'}`;
     case 'net.probe':
@@ -489,6 +500,12 @@ export class RpcExecutor {
       case 'video.keyframe':
         if (!this.options.videoRpc) throw new RpcError('video_unavailable', 'H.264 video is unavailable');
         return this.options.videoRpc(context.sessionId, method, params);
+      case 'nativeStream.start':
+      case 'nativeStream.stop':
+        if (!this.options.nativeStreamRpc) {
+          throw new RpcError('native_stream_unavailable', '当前被控端不支持原生直连串流');
+        }
+        return this.options.nativeStreamRpc(context.sessionId, method, params, context.grantedScopes, context.isAi);
       case 'screen.capture':
         return this.options.bridge.screenshot(params as ScreenCaptureParams);
       case 'ui.windows':

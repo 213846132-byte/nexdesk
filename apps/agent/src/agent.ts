@@ -21,6 +21,7 @@ import {
   type AssistInvite,
   type AuditEvent,
   type DeviceInfo,
+  type NativeStreamStartParams,
   type NetworkEndpoint,
   type PermissionScope,
   type StreamCapabilities,
@@ -30,6 +31,7 @@ import {
 } from '@nexdesk/protocol';
 
 import { DirectServer, type DirectGrant } from './direct-server.js';
+import { NativeStreamManager } from './native-stream.js';
 import { collectMacAddresses, probeNetworkEndpoints } from './network.js';
 import { RpcError, RpcExecutor } from './rpc.js';
 import { ServeDesktopBridge } from './serve-bridge.js';
@@ -64,6 +66,8 @@ export interface NexDeskAgentConfig {
   /** @deprecated Invitation expiry is controlled by the signaling service. */
   assistTtlMs?: number;
   heartbeatMs?: number;
+  /** Override the native stream host manager (tests). */
+  nativeStreamManager?: NativeStreamManager;
 }
 
 export interface AgentStatusSnapshot {
@@ -218,6 +222,7 @@ export class NexDeskAgent {
   private readonly trustIdentity: string;
   private readonly trustStore: TrustStore;
   private readonly heartbeatMs: number;
+  private readonly nativeStreams: NativeStreamManager;
   private readonly executor: RpcExecutor;
 
   private endpoints: NetworkEndpoint[] = [];
@@ -282,11 +287,16 @@ export class NexDeskAgent {
 
 
     const agent = this;
+    this.nativeStreams = config.nativeStreamManager ?? new NativeStreamManager({
+      getEndpoints: () => this.endpoints,
+    });
     this.executor = new RpcExecutor({
       deviceId: this.deviceId,
       get mode() { return agent.mode; },
       bridge: this.bridge,
       videoRpc: (sessionId, method, params) => this.handleVideoRpc(sessionId, method, params),
+      nativeStreamRpc: (sessionId, method, params, grantedScopes, isAi) =>
+        this.handleNativeStreamRpc(sessionId, method, params, grantedScopes, isAi),
       directPort: () => this.directPort,
       apolloPort: this.apolloPort(),
       privacyScreenControl: config.privacyScreenControl,
@@ -353,7 +363,7 @@ export class NexDeskAgent {
     this.binaryVideo.clear();
     this.grantExpiry.clear();
     for (const peer of this.peers.values()) peer.close();
-    await Promise.allSettled(releases);
+    await Promise.allSettled([...releases, this.nativeStreams.stopAll()]);
     this.closeStatusBar();
     this.bridge.dispose?.();
     await this.executor.systemAudio.waitForClose();
@@ -748,6 +758,7 @@ export class NexDeskAgent {
     this.binaryVideo.clear();
     this.grantExpiry.clear();
     for (const peer of this.peers.values()) peer.close();
+    void this.nativeStreams.stopAll();
     this.closeStatusBar();
   }
 
@@ -1279,6 +1290,7 @@ export class NexDeskAgent {
     this.executor.systemAudio.release(sessionId);
     void this.executor.releaseSessionInput(sessionId).catch(() => {});
     this.stopVideo(sessionId);
+    void this.nativeStreams.stop(sessionId).catch(() => {});
     this.directServer?.revoke(sessionId);
     if (this.activeSessions.size === 0) {
       this.closeStatusBar();
@@ -1299,6 +1311,35 @@ export class NexDeskAgent {
     if (revoked && !this.inviteLocked && this.allowAssistCode) {
       void this.refreshAssistInvite(this.preferredAssistPin);
     }
+  }
+
+  private async handleNativeStreamRpc(
+    sessionId: string,
+    method: 'nativeStream.start' | 'nativeStream.stop',
+    raw: unknown,
+    grantedScopes?: readonly PermissionScope[],
+    isAi = false,
+  ): Promise<unknown> {
+    const session = this.activeSessions.get(sessionId);
+    if (!session) throw new RpcError('no_active_session', '当前没有匹配的会话');
+    if (raw !== undefined && (!raw || typeof raw !== 'object' || Array.isArray(raw))) {
+      throw new RpcError('invalid_params', 'Native stream RPC params must be an object');
+    }
+    const params = (raw ?? {}) as NativeStreamStartParams & { streamId?: unknown };
+    if (method === 'nativeStream.stop') {
+      const streamId = typeof params.streamId === 'string' && params.streamId.length <= 128
+        ? params.streamId
+        : undefined;
+      await this.nativeStreams.stop(sessionId, streamId);
+      return { ok: true };
+    }
+    // The session scopes decide whether the native host may inject keyboard/mouse input. AI actors
+    // additionally require ai_automation before the out-of-band UDP Ch1 input channel is allowed.
+    const scopes = grantedScopes ?? session.scopes;
+    if (!scopes.includes('view_screen')) {
+      throw new RpcError('scope_denied', '当前会话未被授予 view_screen 所需的权限');
+    }
+    return this.nativeStreams.start(sessionId, params, scopes, isAi);
   }
 
   private stopVideo(sessionId?: string, streamId?: string): void {

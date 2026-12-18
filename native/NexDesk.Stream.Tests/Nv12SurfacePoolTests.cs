@@ -9,6 +9,7 @@ using Xunit.Abstractions;
 
 namespace NexDesk.Stream.Tests;
 
+[Trait("Category", "HardwareGpu")]
 public sealed class Nv12SurfacePoolTests
 {
     private readonly ITestOutputHelper _output;

@@ -178,6 +178,8 @@ public partial class MainWindow : Window
         Environment.SetEnvironmentVariable("NEXDESK_EASYTIER_DIR", easyTier);
         Environment.SetEnvironmentVariable("NEXDESK_EASYTIER_PATH", Path.Combine(easyTier, "easytier-core.exe"));
         Environment.SetEnvironmentVariable("NEXDESK_WINBRIDGE_PATH", Path.Combine(AppContext.BaseDirectory, "runtime", "NexDesk.WinBridge.exe"));
+        Environment.SetEnvironmentVariable("NEXDESK_STREAM_HOST_PATH", Path.Combine(AppContext.BaseDirectory, "runtime", "NexDesk.Stream.Host.exe"));
+        Environment.SetEnvironmentVariable("NEXDESK_STREAM_VIEWER_PATH", Path.Combine(AppContext.BaseDirectory, "runtime", "NexDesk.Stream.Viewer.exe"));
         Environment.SetEnvironmentVariable("NODE_OPTIONS", null);
         Environment.SetEnvironmentVariable("NODE_PATH", null);
         Environment.SetEnvironmentVariable("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", null);

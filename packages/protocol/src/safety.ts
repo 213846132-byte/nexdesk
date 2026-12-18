@@ -17,6 +17,8 @@ export const REQUIRED_SCOPE_BY_METHOD: Record<RpcMethod, PermissionScope> = {
   'video.start': 'view_screen',
   'video.stop': 'view_screen',
   'video.keyframe': 'view_screen',
+  'nativeStream.start': 'view_screen',
+  'nativeStream.stop': 'view_screen',
   'ui.windows': 'view_screen',
   'ui.tree': 'view_screen',
   'ui.summary': 'view_screen',

@@ -10,8 +10,8 @@
   "targetFramework": "net6.0-windows",
   "sdkVersion": "6.0.428",
   "currentMilestone": "M4",
-  "currentWorkPackage": "WP-08",
-  "updatedAt": "2026-12-19T04:38:00+08:00",
+  "currentWorkPackage": "WP-09",
+  "updatedAt": "2026-12-19T05:57:00+08:00",
   "quotaPause": {
     "active": false,
     "pausedAt": null,
@@ -126,7 +126,7 @@
       "taskId": "node:delegated-task:command%3Amcp%3A6820f74a-6b59-4ba6-81b3-6b4cddc754a8%3Adelegate-task%3A32ed2280-47d9-4ea3-ab94-9ae7eb673ef5",
       "reviewStatus": "passed",
       "reviewTaskId": "node:delegated-task:command%3Amcp%3A6820f74a-6b59-4ba6-81b3-6b4cddc754a8%3Adelegate-task%3A3a8fadb0-ff77-4fde-8854-5c2116e2db80",
-      "commit": "pending-m3-commit",
+      "commit": "581c37d",
       "metrics": {
         "nonGpuBenchTestsPassed": "318/318",
         "imaAdpcmSnrDb": "46.38L / 40.38R",
@@ -144,7 +144,7 @@
       "taskId": "node:delegated-task:command%3Amcp%3A6820f74a-6b59-4ba6-81b3-6b4cddc754a8%3Adelegate-task%3A0407f211-0caf-4d19-b53b-a44a4fa23ac8",
       "reviewStatus": "passed",
       "reviewTaskId": "node:delegated-task:command%3Amcp%3A6820f74a-6b59-4ba6-81b3-6b4cddc754a8%3Adelegate-task%3A3a8fadb0-ff77-4fde-8854-5c2116e2db80",
-      "commit": "pending-m3-commit",
+      "commit": "581c37d",
       "metrics": {
         "nonGpuBenchTestsPassed": "318/318",
         "aesGcmSendAllocBytesPerPkt": 0.0,
@@ -159,12 +159,20 @@
       "id": "WP-08",
       "milestone": "M4",
       "title": "信令/Agent/Gateway/NexDesk.App 无缝接入一键原生串流",
-      "status": "in_progress",
-      "taskId": null,
-      "reviewStatus": "pending",
-      "reviewTaskId": null,
+      "status": "done",
+      "taskId": "node:delegated-task:command%3Amcp%3A6820f74a-6b59-4ba6-81b3-6b4cddc754a8%3Adelegate-task%3A96867a5f-7890-400a-ba65-b1a6a7a2a13c",
+      "reviewStatus": "passed",
+      "reviewTaskId": "node:delegated-task:command%3Amcp%3A6820f74a-6b59-4ba6-81b3-6b4cddc754a8%3Adelegate-task%3A97a0fe95-837b-4046-9780-69d0a015c149",
       "commit": null,
-      "metrics": {}
+      "metrics": {
+        "tsTestsPassed": "113/113 (protocol 7 + signaling 19 + agent 39 + cli-mcp 48)",
+        "playwrightDesktopTestsPassed": "21/21",
+        "streamNonGpuBenchTestsPassed": "323/323",
+        "streamCiNoGpuTestsPassed": "296/296",
+        "windowsAppTestsPassed": "30/30",
+        "setupTestsPassed": "5/5 stages (with 0.3.0-rc2 zip)",
+        "packagedZipMb": 237.9
+      }
     },
     {
       "id": "WP-09",

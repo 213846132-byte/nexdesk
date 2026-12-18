@@ -93,6 +93,7 @@ internal static class PixelAnalysis
     }
 }
 
+[Trait("Category", "HardwareGpu")]
 public sealed class HardwareVideoDecoderTests
 {
     private readonly ITestOutputHelper _output;

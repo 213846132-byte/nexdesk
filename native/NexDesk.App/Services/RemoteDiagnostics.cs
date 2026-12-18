@@ -28,6 +28,7 @@ internal sealed record RemoteDiagnosticsResult(RemoteDiagnosticCheck[] Checks, R
 internal sealed class RemoteDiagnostics
 {
     private const string FirewallRuleName = "NexDesk Direct";
+    private const string NativeStreamFirewallRuleName = "NexDesk Native Stream Host UDP";
     private const string RestartLabel = "重启本机服务";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly HttpClient Loopback = new(new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false })
@@ -56,6 +57,7 @@ internal sealed class RemoteDiagnostics
         var gatewayTask = ReadStatusAsync(new Uri(runtime.GatewayUrl, "api/status"), cancellationToken);
         var portsTask = ReadListenersAsync(runtime, cancellationToken);
         var firewallTask = FirewallProtocolsAsync(cancellationToken);
+        var streamFirewallTask = NativeStreamFirewallStateAsync(runtime.Paths, cancellationToken);
 
         var gateway = await gatewayTask.ConfigureAwait(false);
         var agent = await agentTask.ConfigureAwait(false);
@@ -71,6 +73,7 @@ internal sealed class RemoteDiagnostics
             AddRecovery(CheckAgent(agent, gateway), runtime, LocalServicesManager.AgentService),
             await signalingTask.ConfigureAwait(false),
             CheckFirewall(await firewallTask.ConfigureAwait(false)),
+            CheckNativeStreamFirewall(await streamFirewallTask.ConfigureAwait(false)),
         };
         return new(checks, RedactedDiagnosticReport.Create(checks, runtime.Recovery));
     }
@@ -232,6 +235,74 @@ internal sealed class RemoteDiagnostics
             FixId: "allow_firewall_18791", FixLabel: "一键放行 18791 端口");
     }
 
+    internal static string ResolveNativeStreamHostPath(LocalServicesManager.RuntimeLayout paths)
+    {
+        string packaged = Path.Combine(paths.Root, "NexDesk.Stream.Host.exe");
+        if (File.Exists(packaged)) return Path.GetFullPath(packaged);
+        string? configured = Environment.GetEnvironmentVariable("NEXDESK_STREAM_HOST_PATH")?.Trim();
+        if (!string.IsNullOrEmpty(configured) && File.Exists(configured)) return Path.GetFullPath(configured);
+        string development = Path.Combine(paths.Root, "native", "NexDesk.Stream.Host", "bin", "Release", "net6.0-windows",
+            "NexDesk.Stream.Host.exe");
+        return File.Exists(development) ? Path.GetFullPath(development) : Path.GetFullPath(packaged);
+    }
+
+    internal static RemoteDiagnosticCheck CheckNativeStreamFirewall(string? state)
+    {
+        const string label = "原生串流防火墙";
+        if (state == "ok")
+            return new("firewall_native_stream", label, "ok", "NexDesk.Stream.Host.exe 的 UDP 入站规则已启用。");
+        if (state == null)
+            return new("firewall_native_stream", label, "info", "无法读取 Windows 防火墙规则。");
+        string detail = state == "mismatch"
+            ? "规则 " + NativeStreamFirewallRuleName + " 未指向当前 NexDesk.Stream.Host.exe。"
+            : "缺少原生串流 UDP 入站放行规则（" + NativeStreamFirewallRuleName + "）。";
+        return new("firewall_native_stream", label, "warn", detail,
+            FixId: "allow_firewall_native_stream", FixLabel: "一键放行原生串流 UDP");
+    }
+
+    private static async Task<string?> NativeStreamFirewallStateAsync(LocalServicesManager.RuntimeLayout paths,
+        CancellationToken cancellationToken)
+    {
+        string program = ResolveNativeStreamHostPath(paths).Replace("'", "''");
+        string script = @"
+            $name = '" + NativeStreamFirewallRuleName + @"'
+            $program = '" + program + @"'
+            $rules = @(Get-NetFirewallRule -DisplayName $name -PolicyStore ActiveStore -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName -eq $name -and $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' })
+            $udp = @($rules | Where-Object { ($_ | Get-NetFirewallPortFilter).Protocol -eq 'UDP' })
+            $match = @($udp | Where-Object { $p = ($_ | Get-NetFirewallApplicationFilter).Program; $p -and ($p -ieq $program) })
+            $state = if ($match.Count -gt 0) { 'ok' } elseif ($rules.Count -gt 0) { 'mismatch' } else { 'missing' }
+            ConvertTo-Json -InputObject ([PSCustomObject]@{ state = $state }) -Compress";
+        NativeStreamFirewallInfo? info = await ReadWindowsJsonAsync<NativeStreamFirewallInfo>(script, cancellationToken)
+            .ConfigureAwait(false);
+        return info?.State;
+    }
+
+    private async Task<string> AllowNativeStreamFirewallAsync(CancellationToken cancellationToken)
+    {
+        var runtime = _services.Snapshot();
+        string program = ResolveNativeStreamHostPath(runtime.Paths);
+        if (!File.Exists(program))
+            throw new InvalidOperationException("未找到 NexDesk.Stream.Host.exe，无法添加原生串流 UDP 放行规则。");
+        string netsh = Path.Combine(Environment.SystemDirectory, "netsh.exe");
+        // Remove stale/duplicate rules with the same name first so the fix converges to one rule.
+        await RunCommandAsync(netsh,
+            new[] { "advfirewall", "firewall", "delete", "rule", "name=" + NativeStreamFirewallRuleName }, cancellationToken)
+            .ConfigureAwait(false);
+        var added = await RunCommandAsync(netsh,
+            new[]
+            {
+                "advfirewall", "firewall", "add", "rule", "name=" + NativeStreamFirewallRuleName,
+                "dir=in", "action=allow", "protocol=UDP", "program=" + program, "profile=private,domain", "enable=yes",
+            }, cancellationToken).ConfigureAwait(false);
+        if (added.ExitCode != 0)
+            throw new InvalidOperationException($"放行原生串流 UDP 失败（代码 {added.ExitCode}）。");
+        string? state = await NativeStreamFirewallStateAsync(runtime.Paths, cancellationToken).ConfigureAwait(false);
+        if (state != "ok")
+            throw new InvalidOperationException("未能验证 NexDesk Native Stream Host UDP 防火墙规则。");
+        return "已放行原生串流 UDP 入站（" + NativeStreamFirewallRuleName + "）。";
+    }
+
     public async Task<RemoteFixResult> FixAsync(string fixId, string payload, CancellationToken cancellationToken)
     {
         await _fixGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -242,6 +313,7 @@ internal sealed class RemoteDiagnostics
                 "restart_services" or "clean_restart_services" => new[] { "gateway_local", "agent_online" },
                 "reset_device_identity" or "sync_agent_server" => new[] { "agent_online" },
                 "allow_firewall_18791" => new[] { "firewall_direct" },
+                "allow_firewall_native_stream" => new[] { "firewall_native_stream" },
                 "open_win_proxy_settings" => Array.Empty<string>(),
                 _ => throw new ArgumentException("未知修复操作。"),
             };
@@ -254,6 +326,7 @@ internal sealed class RemoteDiagnostics
                     "reset_device_identity" => await RestartAsync(resetIdentity: true, cancellationToken).ConfigureAwait(false),
                     "sync_agent_server" => await SyncAgentAsync(cancellationToken).ConfigureAwait(false),
                     "allow_firewall_18791" => await AllowFirewallAsync(cancellationToken).ConfigureAwait(false),
+                    "allow_firewall_native_stream" => await AllowNativeStreamFirewallAsync(cancellationToken).ConfigureAwait(false),
                     "open_win_proxy_settings" => OpenSettings("ms-settings:network-proxy", "已打开 Windows 代理设置。"),
                     _ => await RestartAsync(resetIdentity: false, cancellationToken).ConfigureAwait(false),
                 };
@@ -435,6 +508,8 @@ internal sealed class RemoteDiagnostics
     }
 
     private sealed record PortListener(int Port, int Pid, string? Name);
+
+    private sealed record NativeStreamFirewallInfo(string? State);
 }
 
 internal sealed record RemoteFixResult(bool Ok, string Message, RemoteDiagnosticCheck[] Checks, RedactedDiagnosticReport Report);

@@ -437,6 +437,7 @@ public sealed class AdaptiveBitrateTests
     }
 
     [Fact]
+    [Trait("Category", "HardwareGpu")]
     public void EndToEnd_EncryptedSession_OverWeakNetworkRelay_ABRDecreaseFloorAndRecover()
     {
         const int width = 640;

@@ -62,6 +62,7 @@ public sealed class EncryptionCliTests
     }
 
     [Fact]
+    [Trait("Category", "HardwareGpu")]
     public async Task HostCli_EncryptionGcm_HandshakeEncryptedFrames_RejectsHmacDowngrade_StopsCleanly()
     {
         string hostExe = ResolveHostExe();

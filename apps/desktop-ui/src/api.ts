@@ -38,6 +38,42 @@ export interface ActiveSessionView {
   trusted?: boolean;
 }
 
+export interface NativeStreamActiveView {
+  sessionId: string;
+  streamId: string;
+  host: string;
+  port: number;
+  codec: string;
+  encryption: string;
+  startedAt: number;
+}
+
+export interface NativeStreamStatus {
+  available: boolean;
+  viewerPath?: string;
+  activeSessions: NativeStreamActiveView[];
+}
+
+export interface NativeStreamLaunchOptions {
+  displayIndex?: number;
+  fps?: number;
+  bitrateKbps?: number;
+  codec?: 'h264' | 'hevc';
+  audio?: 'off' | 'pcm16' | 'adpcm';
+  fullscreen?: boolean;
+}
+
+export interface NativeStreamLaunchResult {
+  ok: boolean;
+  streamId: string;
+  host: string;
+  port: number;
+  codec: 'h264' | 'hevc';
+  encryption: 'gcm' | 'hmac';
+  audio: 'off' | 'pcm16' | 'adpcm';
+  allowInput: boolean;
+}
+
 export interface AccountInfo {
   userId: string;
   username: string;
@@ -482,6 +518,30 @@ export class GatewayApi {
 
   getStreamStatus(sessionId: string): Promise<StreamStatusReport> {
     return requestJson(`${this.baseUrl}/api/stream/status`, {
+      method: 'POST',
+      body: JSON.stringify({ sessionId }),
+    });
+  }
+
+  /** 查询本机原生极速窗口组件是否可用以及当前运行中的会话（不包含任何密钥）。 */
+  getNativeStreamStatus(): Promise<NativeStreamStatus> {
+    return requestJson(`${this.baseUrl}/api/native-stream/status`);
+  }
+
+  /** 一键拉起原生极速窗口：自动协商一次性密钥、选最快直连 IP 并启动独立 D3D11 窗口。 */
+  launchNativeStream(
+    sessionId: string,
+    options: NativeStreamLaunchOptions = {},
+  ): Promise<NativeStreamLaunchResult> {
+    return requestJson(`${this.baseUrl}/api/native-stream/launch`, {
+      method: 'POST',
+      body: JSON.stringify({ sessionId, ...options }),
+    });
+  }
+
+  /** 关闭本机原生极速窗口并释放远端 Host。 */
+  stopNativeStream(sessionId: string): Promise<{ ok: boolean }> {
+    return requestJson(`${this.baseUrl}/api/native-stream/stop`, {
       method: 'POST',
       body: JSON.stringify({ sessionId }),
     });

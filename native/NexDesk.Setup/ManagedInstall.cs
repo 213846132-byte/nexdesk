@@ -11,11 +11,28 @@ using System.Threading.Tasks;
 
 namespace NexDesk.Setup;
 
+internal readonly struct FirewallCommandResult
+{
+    internal int ExitCode { get; }
+    internal string Output { get; }
+
+    internal FirewallCommandResult(int exitCode, string output)
+    {
+        ExitCode = exitCode;
+        Output = output ?? string.Empty;
+    }
+}
+
+internal delegate FirewallCommandResult FirewallRunner(string arguments);
+
 internal sealed class ManagedInstall
 {
+    internal const string NativeStreamFirewallRuleName = "NexDesk Native Stream Host UDP";
     private readonly bool _protected;
     private readonly Action<PackageMetadata?> _registration;
     private readonly Action<bool> _registerStartup;
+    private readonly FirewallRunner? _firewallRunner;
+    internal string FirewallStatus { get; private set; } = "未执行";
     private string Live => Path.Combine(Root, "live");
     private string Previous => Path.Combine(Root, "previous");
     private string Work => Path.Combine(Root, "work");
@@ -35,12 +52,14 @@ internal sealed class ManagedInstall
         }
     }
 
-    internal ManagedInstall(string root, bool protect, Action<PackageMetadata?> registration, Action<bool>? registerStartup = null)
+    internal ManagedInstall(string root, bool protect, Action<PackageMetadata?> registration,
+        Action<bool>? registerStartup = null, FirewallRunner? firewallRunner = null)
     {
         Root = root;
         _protected = protect;
         _registration = registration;
         _registerStartup = registerStartup ?? (_ => { });
+        _firewallRunner = firewallRunner;
     }
 
     internal bool IsPresent
@@ -108,7 +127,11 @@ internal sealed class ManagedInstall
     private void RequireNoRunningFiles()
     {
         if (!_protected) return;
-        foreach (string name in new[] { "NexDesk", "NexDesk.WinBridge", "node", "easytier-core", "easytier-cli", "NexDesk.BootPresence" })
+        foreach (string name in new[]
+        {
+            "NexDesk", "NexDesk.WinBridge", "NexDesk.Stream.Host", "NexDesk.Stream.Viewer",
+            "node", "easytier-core", "easytier-cli", "NexDesk.BootPresence"
+        })
         {
             foreach (var process in Process.GetProcessesByName(name))
             {
@@ -264,11 +287,82 @@ internal sealed class ManagedInstall
             await Task.Run(() => Package.Verify(app, release), token);
             token.ThrowIfCancellationRequested();
             await Task.Run(() => Switch(candidate, current, release));
-            return CleanupAfterCommit();
+            string? cleanup = CleanupAfterCommit();
+            string? firewall = EnsureNativeStreamFirewallRule();
+            return firewall == null ? cleanup : cleanup == null ? firewall : cleanup + " " + firewall;
         }
         finally
         {
             if (SecurePaths.Attributes(Journal) == null) TryDelete(Work);
+        }
+    }
+
+    /// <summary>
+    /// After a successful switch to live\app, idempotently ensure Windows Firewall allows inbound
+    /// UDP to the native stream host executable. Failures never block the installation: they are
+    /// recorded in <see cref="FirewallStatus"/> and returned as a non-blocking warning message.
+    /// </summary>
+    private string? EnsureNativeStreamFirewallRule()
+    {
+        if (!_protected && _firewallRunner == null)
+        {
+            FirewallStatus = "skipped: test sandbox";
+            return null;
+        }
+        string hostExe = Path.Combine(App, "runtime", "NexDesk.Stream.Host.exe");
+        FirewallCommandResult result = ApplyNativeStreamFirewallRule(hostExe, _firewallRunner ?? RunNetsh);
+        if (result.ExitCode == 0)
+        {
+            FirewallStatus = "ok";
+            return null;
+        }
+        FirewallStatus = "failed(" + result.ExitCode + "): " + result.Output;
+        return "安装已完成，但未能自动添加原生串流 UDP 入站防火墙规则（" + NativeStreamFirewallRuleName +
+            "，代码 " + result.ExitCode + "）。可在 NexDesk 中运行网络诊断一键修复。";
+    }
+
+    /// <summary>
+    /// Deletes any stale/duplicate rule with the same display name and then adds exactly one
+    /// inbound UDP allow rule for <paramref name="hostExecutablePath"/>, so repeated installs and
+    /// upgrades converge to the same firewall state.
+    /// </summary>
+    internal static FirewallCommandResult ApplyNativeStreamFirewallRule(string hostExecutablePath, FirewallRunner runner)
+    {
+        if (runner == null) throw new ArgumentNullException(nameof(runner));
+        string ruleName = "\"" + NativeStreamFirewallRuleName + "\"";
+        string program = "\"" + hostExecutablePath.Replace("\"", "") + "\"";
+        runner("advfirewall firewall delete rule name=" + ruleName);
+        return runner("advfirewall firewall add rule name=" + ruleName +
+            " dir=in action=allow protocol=UDP program=" + program +
+            " profile=private,domain enable=yes");
+    }
+
+    private static FirewallCommandResult RunNetsh(string arguments)
+    {
+        try
+        {
+            var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "netsh.exe"), arguments)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                WindowStyle = ProcessWindowStyle.Hidden,
+            };
+            using var process = Process.Start(info);
+            if (process == null) return new FirewallCommandResult(-1, "无法启动 netsh.exe");
+            string stdout = process.StandardOutput.ReadToEnd();
+            string stderr = process.StandardError.ReadToEnd();
+            if (!process.WaitForExit(15000))
+            {
+                try { process.Kill(); } catch { }
+                return new FirewallCommandResult(-1, "netsh.exe 超时");
+            }
+            return new FirewallCommandResult(process.ExitCode, (stdout + " " + stderr).Trim());
+        }
+        catch (Exception error) when (error is Win32Exception or IOException or InvalidOperationException)
+        {
+            return new FirewallCommandResult(-1, error.Message);
         }
     }
 

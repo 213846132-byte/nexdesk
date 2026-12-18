@@ -44,6 +44,7 @@ internal sealed class ViewerHudForm : Form
     public ViewerHudForm(NativeViewerWindow owner)
     {
         _owner = owner ?? throw new ArgumentNullException(nameof(owner));
+        bool allowInput = owner.AllowInput;
         SuspendLayout();
 
         FormBorderStyle = FormBorderStyle.None;
@@ -75,7 +76,9 @@ internal sealed class ViewerHudForm : Form
 
         _statsLabel = CreateLabel("连接中…", TextPrimary);
         _securityLabel = CreateLabel("🔒 等待加密协商…", TextSecondary);
-        _hookLabel = CreateLabel("键鼠接管：关 | 锁鼠：关", TextSecondary);
+        _hookLabel = CreateLabel(
+            allowInput ? "键鼠接管：关 | 锁鼠：关" : NativeViewerWindow.ReadOnlyStatusText,
+            TextSecondary);
         _errorLabel = CreateLabel(string.Empty, TextError);
         _errorLabel.Visible = false;
 
@@ -84,16 +87,20 @@ internal sealed class ViewerHudForm : Form
             _owner.ToggleAudioMute();
             _owner.FocusVideoWindow();
         });
-        _takeoverButton = CreateButton("接管键鼠(Ctrl+Alt+Home)", (_, _) =>
+        _takeoverButton = CreateButton(allowInput ? "接管键鼠(Ctrl+Alt+Home)" : "只读观看", (_, _) =>
         {
             _owner.ToggleKeyboardMouseTakeover();
             _owner.FocusVideoWindow();
         });
+        // Watch-only sessions disable both takeover and mouse-lock toggles so a stray click can
+        // never request Ch1 input injection.
+        _takeoverButton.Enabled = allowInput;
         _mouseLockButton = CreateButton("游戏锁鼠(Ctrl+Alt+G)", (_, _) =>
         {
             _owner.ToggleGameMouseLock();
             _owner.FocusVideoWindow();
         });
+        _mouseLockButton.Enabled = allowInput;
         _fullscreenButton = CreateButton("全屏 (F11)", (_, _) =>
         {
             _owner.ToggleFullscreen();
@@ -178,6 +185,12 @@ internal sealed class ViewerHudForm : Form
     }
 
     public bool Collapsed => _collapsed;
+
+    internal bool TakeoverButtonEnabled => _takeoverButton.Enabled;
+
+    internal bool MouseLockButtonEnabled => _mouseLockButton.Enabled;
+
+    internal string HookLabelText => _hookLabel.Text;
 
     // Never let the floating HUD become the active window: clicking its buttons must not steal
     // focus / keyboard takeover away from the video window.

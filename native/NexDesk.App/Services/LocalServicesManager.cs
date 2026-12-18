@@ -117,6 +117,8 @@ internal sealed class LocalServicesManager
         ["NEXDESK_SERVER"] = config.ServerUrl,
         ["NEXDESK_OWNER_TOKEN"] = config.OwnerToken ?? "",
         ["NEXDESK_WINBRIDGE_PATH"] = runtime.Bridge,
+        ["NEXDESK_STREAM_HOST_PATH"] = Path.Combine(runtime.Root, "NexDesk.Stream.Host.exe"),
+        ["NEXDESK_STREAM_VIEWER_PATH"] = Path.Combine(runtime.Root, "NexDesk.Stream.Viewer.exe"),
     };
 
     private Task StartGatewayAsync(RuntimeLayout runtime, ServiceConfig config)

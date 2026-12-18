@@ -118,6 +118,7 @@ internal static class Package
     private static readonly string[] RequiredExecutables =
     {
         AppName, SetupName, "runtime/node.exe", "runtime/NexDesk.WinBridge.exe",
+        "runtime/NexDesk.Stream.Host.exe", "runtime/NexDesk.Stream.Viewer.exe",
         "easytier/easytier-core.exe", "easytier/easytier-cli.exe", "boot-presence/NexDesk.BootPresence.exe"
     };
     private static readonly string[] RequiredFiles =
@@ -126,6 +127,8 @@ internal static class Package
         "runtime/apps/agent/dist/index.js", "runtime/apps/cli-mcp/dist/cli.js",
         "runtime/apps/cli-mcp/dist/mcp.js", "runtime/apps/signaling-server/dist/index.js",
         "runtime/apps/desktop-ui/dist/index.html",
+        "runtime/NexDesk.Stream.Host.deps.json", "runtime/NexDesk.Stream.Host.runtimeconfig.json",
+        "runtime/NexDesk.Stream.Viewer.deps.json", "runtime/NexDesk.Stream.Viewer.runtimeconfig.json",
         "easytier/wintun.dll", "easytier/WinDivert64.sys", "easytier/Packet.dll", "WebView2Loader.dll"
     };
 
