@@ -33,13 +33,17 @@ public sealed class ViewerCliOptions
     public int BitrateKbps { get; init; } = DefaultBitrateKbps;
     public VideoCodecKind Codec { get; init; } = VideoCodecKind.H264;
     public bool Fullscreen { get; init; }
+    public bool AudioEnabled { get; init; } = true;
+    public SessionSecurityMode SecurityMode { get; init; } = SessionSecurityMode.HmacAuthOnly;
 
     /// <summary>Redacted diagnostic summary; safe to print to logs/stdout. Never contains key material.</summary>
     public string ToRedactedString()
     {
         string codec = Codec == VideoCodecKind.Hevc ? "hevc" : "h264";
+        string audio = AudioEnabled ? "on" : "off";
+        string encryption = SecurityMode == SessionSecurityMode.Aes256Gcm ? "gcm" : "hmac";
         return string.Create(CultureInfo.InvariantCulture,
-            $"host={Host} port={Port} sessionId=0x{SessionId:X8} sessionKey=<redacted:{SessionKey.Length}bytes> title=\"{Title}\" fps={Fps} bitrateKbps={BitrateKbps} codec={codec} fullscreen={Fullscreen}");
+            $"host={Host} port={Port} sessionId=0x{SessionId:X8} sessionKey=<redacted:{SessionKey.Length}bytes> title=\"{Title}\" fps={Fps} bitrateKbps={BitrateKbps} codec={codec} fullscreen={Fullscreen} audio={audio} encryption={encryption}");
     }
 
     public override string ToString() => ToRedactedString();
@@ -67,6 +71,8 @@ public sealed class ViewerCliOptions
         int bitrateKbps = DefaultBitrateKbps;
         VideoCodecKind codec = VideoCodecKind.H264;
         bool fullscreen = false;
+        bool audioEnabled = true;
+        SessionSecurityMode securityMode = SessionSecurityMode.HmacAuthOnly;
 
         try
         {
@@ -123,6 +129,12 @@ public sealed class ViewerCliOptions
                             throw new ArgumentException("--fullscreen does not take a value.");
                         fullscreen = true;
                         break;
+                    case "--audio":
+                        audioEnabled = ParseAudioEnabled(TakeValue(args, ref i, inlineValue, name), name);
+                        break;
+                    case "--encryption":
+                        securityMode = ParseEncryption(TakeValue(args, ref i, inlineValue, name), name);
+                        break;
                     default:
                         // Never echo the raw token: an unknown "--name=value" may carry a session key.
                         throw new ArgumentException($"Unknown argument '{DescribeArgument(arg)}'.");
@@ -149,6 +161,8 @@ public sealed class ViewerCliOptions
                 BitrateKbps = bitrateKbps,
                 Codec = codec,
                 Fullscreen = fullscreen,
+                AudioEnabled = audioEnabled,
+                SecurityMode = securityMode,
             };
             return true;
         }
@@ -266,6 +280,24 @@ public sealed class ViewerCliOptions
         return -1;
     }
 
+    private static SessionSecurityMode ParseEncryption(string value, string name)
+    {
+        if (value.Equals("hmac", StringComparison.OrdinalIgnoreCase) || value.Equals("hmac-sha256", StringComparison.OrdinalIgnoreCase))
+            return SessionSecurityMode.HmacAuthOnly;
+        if (value.Equals("gcm", StringComparison.OrdinalIgnoreCase) || value.Equals("aes256gcm", StringComparison.OrdinalIgnoreCase) || value.Equals("aes-256-gcm", StringComparison.OrdinalIgnoreCase))
+            return SessionSecurityMode.Aes256Gcm;
+        throw new ArgumentException($"{name} must be 'gcm' or 'hmac'.");
+    }
+
+    private static bool ParseAudioEnabled(string value, string name)
+    {
+        if (value.Equals("on", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (value.Equals("off", StringComparison.OrdinalIgnoreCase))
+            return false;
+        throw new ArgumentException($"{name} must be 'on' or 'off'.");
+    }
+
     private static VideoCodecKind ParseCodec(string value, string name)
     {
         if (value.Equals("h264", StringComparison.OrdinalIgnoreCase) || value.Equals("avc", StringComparison.OrdinalIgnoreCase))
@@ -288,6 +320,8 @@ public sealed class ViewerCliOptions
         writer.WriteLine("  --bitrate-kbps <kbps>    Requested bitrate, 500..100000 (default 8000)");
         writer.WriteLine("  --codec <h264|hevc>      Requested codec (default h264)");
         writer.WriteLine("  --fullscreen             Start in borderless fullscreen (toggle with F11)");
+        writer.WriteLine("  --audio <on|off>         Play remote Ch3 system audio locally (default on)");
+        writer.WriteLine("  --encryption <gcm|hmac>  Session payload security: AES-256-GCM or HMAC-only (default hmac)");
         writer.WriteLine("  --help                   Show this help");
         writer.WriteLine("Options may also be written as --name=value (for example --session-key=<hex64>).");
     }

@@ -14,6 +14,13 @@ namespace NexDesk.Stream.Viewer;
 /// </summary>
 public delegate void ViewerVideoFrameHandler(ReadOnlySpan<byte> annexBData, bool isKeyFrame, bool isHevc, uint timestampUs, uint frameId);
 
+/// <summary>
+/// Receives one decoded Ch3 audio frame as interleaved signed 16-bit little-endian PCM. The span
+/// aliases a reusable decode buffer owned by the client and is only valid for the duration of the
+/// callback, which runs synchronously on the transport receive thread.
+/// </summary>
+public delegate void ViewerAudioFrameHandler(ReadOnlySpan<byte> pcm16Bytes, uint sampleRate, byte channels, uint audioSeq);
+
 /// <summary>Tuning for <see cref="NativeStreamViewerClient"/>.</summary>
 public sealed class ViewerClientOptions
 {
@@ -22,6 +29,9 @@ public sealed class ViewerClientOptions
     public byte Fps { get; init; } = 60;
     public uint TargetBitrateKbps { get; init; } = 8000;
     public uint Capabilities { get; init; }
+
+    /// <summary>Process incoming Ch3 audio frames (default true; false discards Ch3 at the transport).</summary>
+    public bool AudioEnabled { get; init; } = true;
 
     /// <summary>Interval between Hello retries while waiting for HelloAck.</summary>
     public int HelloIntervalMs { get; init; } = 200;
@@ -37,6 +47,24 @@ public sealed class ViewerClientOptions
 
     /// <summary>Reassembler max age for incomplete frames (ms).</summary>
     public double FrameMaxAgeMs { get; init; } = 25.0;
+
+    /// <summary>
+    /// Payload security mode (default <see cref="SessionSecurityMode.HmacAuthOnly"/> for backward
+    /// compatibility; <see cref="SessionSecurityMode.Aes256Gcm"/> encrypts every packet payload).
+    /// </summary>
+    public SessionSecurityMode SecurityMode { get; init; } = SessionSecurityMode.HmacAuthOnly;
+
+    /// <summary>Enable the M3 adaptive bitrate controller and automatic Ch0 BitrateFeedback (default true).</summary>
+    public bool EnableAbr { get; init; } = true;
+
+    /// <summary>ABR minimum target bitrate floor in kbps (default 1000).</summary>
+    public int MinBitrateKbps { get; init; } = AdaptiveBitrateOptions.DefaultMinBitrateKbps;
+
+    /// <summary>ABR maximum target bitrate ceiling in kbps (default 20000).</summary>
+    public int MaxBitrateKbps { get; init; } = AdaptiveBitrateOptions.DefaultMaxBitrateKbps;
+
+    /// <summary>Periodic ABR sampling period in ms (default 250 ms).</summary>
+    public int AbrIntervalMs { get; init; } = 250;
 }
 
 /// <summary>
@@ -53,6 +81,8 @@ public sealed class NativeStreamViewerClient : IDisposable
     private readonly UdpStreamTransport _transport;
     private readonly VideoFrameReassembler _reassembler;
     private readonly ControlReassembler _controls;
+    private readonly AudioJitterBuffer _audioJitter = new AudioJitterBuffer();
+    private readonly bool _audioEnabled;
     private readonly long _originTicks;
     private readonly object _statsGate = new();
     private readonly CancellationTokenSource _lifetimeCts = new();
@@ -104,19 +134,47 @@ public sealed class NativeStreamViewerClient : IDisposable
     private int _videoHeight;
     private long _skippedNonKeyFrames;
 
+    // Ch3 Audio pipeline telemetry / state (receive thread owns jitter/decode scratch).
+    private byte[] _audioDecodeScratch = Array.Empty<byte>();
+    private bool _audioStarted;
+    private long _audioPacketsReceived;
+    private long _audioRejectedPackets;
+    private long _audioFramesDelivered;
+    private long _audioDecodeErrors;
+    private long _audioCallbackErrors;
+    private long _audioUnderruns;
+    private long _audioPcmBytesDelivered;
+    private int _lastAudioCodecValue = -1;
+    private uint _lastAudioSeq;
+    private uint _lastAudioSampleRate;
+    private byte _lastAudioChannels;
+    private byte _lastAudioFrameDurationMs;
+    private int _lastAudioWirePayloadBytes;
+
+    // WP-07: ABR controller state (guarded by _abrGate) and cached telemetry for lock-free HUD reads.
+    private readonly object _abrGate = new object();
+    private AdaptiveBitrateController? _abr;
+    private Task? _abrTask;
+    private int _abrLoopStarted;
+    private int _currentTargetBitrateKbps;
+    private int _estimatedLossPerMyriad;
+    private long _totalVideoShards;
+
     public NativeStreamViewerClient(IPEndPoint remoteEndPoint, uint sessionId, ReadOnlySpan<byte> sessionKey, ViewerClientOptions? options = null)
     {
         if (remoteEndPoint is null)
             throw new ArgumentNullException(nameof(remoteEndPoint));
         _options = options ?? new ViewerClientOptions();
         ValidateOptions(_options);
+        _audioEnabled = _options.AudioEnabled;
         _originTicks = Stopwatch.GetTimestamp();
+        Volatile.Write(ref _currentTargetBitrateKbps, (int)Math.Min(_options.TargetBitrateKbps, int.MaxValue));
 
         _reassembler = new VideoFrameReassembler(VideoFrameReassembler.DefaultMaxActiveFrames, _options.FrameMaxAgeMs, VideoShardCodec.MaxFrameBytes);
         _reassembler.OnFrameCompleted = HandleFrameCompleted;
         _reassembler.OnFrameDropped = HandleFrameDropped;
         _controls = new ControlReassembler(maxInFlight: 8, maxAgeMs: 5000.0);
-        _transport = UdpStreamTransport.CreateClient(remoteEndPoint, sessionId, sessionKey);
+        _transport = UdpStreamTransport.CreateClient(remoteEndPoint, sessionId, sessionKey, _options.SecurityMode);
         _transport.PacketHandler = OnPacket;
         RemoteEndPoint = remoteEndPoint;
     }
@@ -137,6 +195,12 @@ public sealed class NativeStreamViewerClient : IDisposable
             throw new ArgumentOutOfRangeException(nameof(options), "KeyframeRequestMinIntervalMs must not be negative.");
         if (double.IsNaN(options.FrameMaxAgeMs) || options.FrameMaxAgeMs <= 0)
             throw new ArgumentOutOfRangeException(nameof(options), "FrameMaxAgeMs must be positive.");
+        if (options.SecurityMode != SessionSecurityMode.HmacAuthOnly && options.SecurityMode != SessionSecurityMode.Aes256Gcm)
+            throw new ArgumentOutOfRangeException(nameof(options), "SecurityMode must be HmacAuthOnly or Aes256Gcm.");
+        if (options.MinBitrateKbps < 1 || options.MaxBitrateKbps < options.MinBitrateKbps || options.MaxBitrateKbps > 100000)
+            throw new ArgumentOutOfRangeException(nameof(options), "ABR bitrate bounds must satisfy 1 <= MinBitrateKbps <= MaxBitrateKbps <= 100000.");
+        if (options.AbrIntervalMs < 20)
+            throw new ArgumentOutOfRangeException(nameof(options), "AbrIntervalMs must be at least 20 ms.");
     }
 
     public IPEndPoint RemoteEndPoint { get; }
@@ -154,6 +218,12 @@ public sealed class NativeStreamViewerClient : IDisposable
     /// <summary>Invoked on the receive thread for each (possibly fragmented and reassembled) CursorShape message.</summary>
     public Action<CursorShapeMessage>? OnCursorShape { get; set; }
 
+    /// <summary>
+    /// Invoked synchronously on the receive thread for each decoded PCM16 audio frame in sequence
+    /// order (Pcm16 passes through untouched, ImaAdpcm is decoded zero-allocation first).
+    /// </summary>
+    public ViewerAudioFrameHandler? OnAudioFrame { get; set; }
+
     public bool IsDisposed => _disposedFlag;
     public bool Connected => !_disposedFlag && Volatile.Read(ref _connected) != 0;
     public uint HostCapabilities => _hostCapabilities;
@@ -161,11 +231,28 @@ public sealed class NativeStreamViewerClient : IDisposable
     public bool HostSupportsHevc => (_hostCapabilities & (1u << 1)) != 0;
     public bool HostUsesHardwareEncode => (_hostCapabilities & (1u << 2)) != 0;
     public bool HostUsesGpuSurface => (_hostCapabilities & (1u << 3)) != 0;
+    public bool HostSupportsAudioPcm16 => (_hostCapabilities & AudioCapabilities.Pcm16) != 0;
+    public bool HostSupportsAudioImaAdpcm => (_hostCapabilities & AudioCapabilities.ImaAdpcm) != 0;
     public int NegotiatedWidth => _negotiatedWidth;
     public int NegotiatedHeight => _negotiatedHeight;
     public int NegotiatedFps => _negotiatedFps;
     public uint NegotiatedBitrateKbps => _negotiatedBitrateKbps;
     public ushort NegotiatedProtocolVersion => _protocolVersion;
+
+    /// <summary>Negotiated payload security mode (client side mirrors <see cref="ViewerClientOptions.SecurityMode"/>).</summary>
+    public SessionSecurityMode SecurityMode => _options.SecurityMode;
+
+    /// <summary>True when the session payload is AES-256-GCM encrypted (lock indicator).</summary>
+    public bool IsEncrypted => _options.SecurityMode == SessionSecurityMode.Aes256Gcm;
+
+    /// <summary>True when the M3 ABR controller is enabled for this viewer.</summary>
+    public bool AbrEnabled => _options.EnableAbr;
+
+    /// <summary>Current ABR target bitrate in kbps (negotiated bitrate when ABR is disabled).</summary>
+    public int CurrentTargetBitrateKbps => Volatile.Read(ref _currentTargetBitrateKbps);
+
+    /// <summary>Estimated recent loss rate in per-myriad units (0..10000).</summary>
+    public int EstimatedLossPerMyriad => Volatile.Read(ref _estimatedLossPerMyriad);
 
     public double RttMs
     {
@@ -197,6 +284,42 @@ public sealed class NativeStreamViewerClient : IDisposable
     public long RejectedControlMessages => Interlocked.Read(ref _rejectedControl);
     public long RejectedVideoShards => Interlocked.Read(ref _rejectedVideoShards);
     public string DetectedCodec { get { lock (_statsGate) return _codec; } }
+
+    // Ch3 audio telemetry (all counters are lock-free snapshots; WP-07 can consume them directly).
+    public bool AudioEnabled => _audioEnabled;
+    public long AudioPacketsReceived => Interlocked.Read(ref _audioPacketsReceived);
+    public long AudioRejectedPackets => Interlocked.Read(ref _audioRejectedPackets);
+    public long AudioFramesDelivered => Interlocked.Read(ref _audioFramesDelivered);
+    public long AudioDecodeErrors => Interlocked.Read(ref _audioDecodeErrors);
+    public long AudioCallbackErrors => Interlocked.Read(ref _audioCallbackErrors);
+    public long AudioUnderruns => Interlocked.Read(ref _audioUnderruns);
+    public long AudioPcmBytesDelivered => Interlocked.Read(ref _audioPcmBytesDelivered);
+    public uint LastAudioSequence => Volatile.Read(ref _lastAudioSeq);
+    public uint LastAudioSampleRate => Volatile.Read(ref _lastAudioSampleRate);
+    public byte LastAudioChannels => _lastAudioChannels;
+    public byte LastAudioFrameDurationMs => _lastAudioFrameDurationMs;
+    public int LastAudioWirePayloadBytes => Volatile.Read(ref _lastAudioWirePayloadBytes);
+    public AudioCodec? LastAudioCodec
+    {
+        get
+        {
+            int value = Volatile.Read(ref _lastAudioCodecValue);
+            return value < 0 ? null : (AudioCodec)value;
+        }
+    }
+
+    /// <summary>Frames dropped because they arrived after playback already skipped past them.</summary>
+    public long AudioLateDropped => _audioJitter.LateDropped;
+
+    /// <summary>Frames dropped (oldest first) when the 1-4 frame jitter window overflowed.</summary>
+    public long AudioOverflowDropped => _audioJitter.OverflowDropped;
+
+    /// <summary>Duplicate sequence frames discarded by the jitter buffer.</summary>
+    public long AudioDuplicateDropped => _audioJitter.DuplicateDropped;
+
+    public int AudioJitterBufferCount => _audioJitter.Count;
+    public int AudioJitterTargetFrames => _audioJitter.TargetFrames;
+    public int AudioJitterMaxFrames => _audioJitter.MaxBufferedFrames;
 
     // ---------------------------------------------------------------------
     // Handshake and ping loop
@@ -281,9 +404,119 @@ public sealed class NativeStreamViewerClient : IDisposable
         _negotiatedHeight = ack.Height;
         _negotiatedFps = ack.Fps;
         _negotiatedBitrateKbps = ack.TargetBitrateKbps;
+        InitializeAbr((int)Math.Min(ack.TargetBitrateKbps, int.MaxValue));
         Interlocked.Exchange(ref _connected, 1);
         TaskCompletionSource<bool>? ackTcs = Volatile.Read(ref _ackTcs);
         ackTcs?.TrySetResult(true);
+        if (_options.EnableAbr)
+            StartAbrLoop();
+    }
+
+    private void InitializeAbr(int initialBitrateKbps)
+    {
+        lock (_abrGate)
+        {
+            if (_abr is not null)
+                return;
+            if (!_options.EnableAbr)
+            {
+                _abr = null;
+                Volatile.Write(ref _currentTargetBitrateKbps, (int)Math.Min(_options.TargetBitrateKbps, int.MaxValue));
+                Volatile.Write(ref _estimatedLossPerMyriad, 0);
+                return;
+            }
+            // Keep the negotiated bitrate inside the ABR range so a legitimate 500..100000 kbps
+            // handshake value is never silently clamped (which would cause an immediate cliff decrease).
+            int ackKbps = Math.Clamp(initialBitrateKbps, 500, 100_000);
+            int minKbps = Math.Clamp(Math.Min(_options.MinBitrateKbps, ackKbps), 500, 100_000);
+            int maxKbps = Math.Clamp(Math.Max(_options.MaxBitrateKbps, ackKbps), minKbps, 100_000);
+            var abrOptions = new AdaptiveBitrateOptions
+            {
+                MinBitrateKbps = minKbps,
+                MaxBitrateKbps = maxKbps,
+            };
+            _abr = new AdaptiveBitrateController(ackKbps, abrOptions);
+            Volatile.Write(ref _currentTargetBitrateKbps, _abr.TargetBitrateKbps);
+            Volatile.Write(ref _estimatedLossPerMyriad, 0);
+        }
+    }
+
+    private void StartAbrLoop()
+    {
+        if (!_options.EnableAbr || Interlocked.Exchange(ref _abrLoopStarted, 1) != 0)
+            return;
+        CancellationToken token = _lifetimeCts.Token;
+        _abrTask = Task.Run(async () =>
+        {
+            while (!token.IsCancellationRequested)
+            {
+                try
+                {
+                    await Task.Delay(_options.AbrIntervalMs, token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                try
+                {
+                    SampleAdaptiveBitrate();
+                }
+                catch
+                {
+                    // An ABR evaluation error must never kill the periodic sampling loop.
+                }
+            }
+        });
+    }
+
+    /// <summary>
+    /// Samples the live telemetry into the ABR controller (called on Pong, frame loss, FEC
+    /// recovery and every <see cref="ViewerClientOptions.AbrIntervalMs"/>). When the controller
+    /// recommends a bitrate change (>= 8% from the last sent value or a bound hit), sends a Ch0
+    /// BitrateFeedbackMessage to the host.
+    /// </summary>
+    private void SampleAdaptiveBitrate()
+    {
+        if (!_options.EnableAbr || _disposedFlag || !Connected)
+            return;
+        // Lock order is always _abrGate -> _statsGate. Holding _abrGate while capturing every
+        // cumulative counter and calling Observe serializes concurrent samplers (periodic loop,
+        // Pong, FEC recovery, jitter underrun), so an older snapshot can never overtake a newer one
+        // and roll the controller's previous counters backwards.
+        lock (_abrGate)
+        {
+            AdaptiveBitrateController? abr = _abr;
+            if (abr is null)
+                return;
+            long nowMs;
+            long rttUs;
+            lock (_statsGate)
+            {
+                nowMs = NowMs();
+                rttUs = _lastRttUs;
+            }
+            var sample = new AbrSample
+            {
+                NowMs = nowMs,
+                RttUs = rttUs,
+                CompletedFrames = Interlocked.Read(ref _completedFrames),
+                DroppedFrames = Interlocked.Read(ref _droppedFrames),
+                TotalVideoShards = Interlocked.Read(ref _totalVideoShards),
+                RecoveredFecShards = _reassembler.RecoveredShards,
+                AudioUnderruns = Interlocked.Read(ref _audioUnderruns),
+            };
+            AbrDecision decision = abr.Observe(in sample);
+            Volatile.Write(ref _currentTargetBitrateKbps, decision.TargetBitrateKbps);
+            Volatile.Write(ref _estimatedLossPerMyriad, decision.LossPerMyriad);
+            if (decision.ShouldSendFeedback)
+            {
+                uint target = (uint)Math.Clamp(decision.TargetBitrateKbps, 0, int.MaxValue);
+                ushort loss = (ushort)Math.Clamp(decision.LossPerMyriad, 0, BitrateFeedbackMessage.MaxLossPerMyriad);
+                uint rtt = (uint)Math.Clamp(decision.SmoothedRttUs, 0, uint.MaxValue);
+                TrySendBitrateFeedbackCore(target, loss, rtt);
+            }
+        }
     }
 
     private void StartPingLoop()
@@ -333,6 +566,7 @@ public sealed class NativeStreamViewerClient : IDisposable
                 _smoothedRttUs = (long)Math.Round(_smoothedRttUs * 0.8 + rttUs * 0.2);
         }
         Interlocked.Increment(ref _pongsReceived);
+        SampleAdaptiveBitrate();
     }
 
     // ---------------------------------------------------------------------
@@ -354,8 +588,136 @@ public sealed class NativeStreamViewerClient : IDisposable
                 Interlocked.Increment(ref _rejectedVideoShards);
                 return;
             }
+            long recoveredBefore = _reassembler.RecoveredShards;
             if (!_reassembler.AddShard(in shardHeader, shardData, NowMs()))
+            {
                 Interlocked.Increment(ref _rejectedVideoShards);
+                return;
+            }
+            Interlocked.Increment(ref _totalVideoShards);
+            if (_reassembler.RecoveredShards != recoveredBefore)
+                SampleAdaptiveBitrate();
+        }
+        else if (header.Channel == StreamChannel.Audio)
+        {
+            HandleAudioPayload(payload);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Ch3 Audio receive path (zero-allocation TryParse + zero-allocation ADPCM decode)
+    // ---------------------------------------------------------------------
+
+    private void HandleAudioPayload(ReadOnlySpan<byte> payload)
+    {
+        if (!_audioEnabled)
+            return;
+        if (!AudioPacketCodec.TryParse(payload, out AudioPacketView view))
+        {
+            Interlocked.Increment(ref _audioRejectedPackets);
+            return;
+        }
+
+        Interlocked.Increment(ref _audioPacketsReceived);
+        Volatile.Write(ref _lastAudioCodecValue, (int)view.Codec);
+        Volatile.Write(ref _lastAudioSeq, view.AudioSeq);
+        Volatile.Write(ref _lastAudioSampleRate, view.SampleRate);
+        _lastAudioChannels = view.Channels;
+        _lastAudioFrameDurationMs = view.FrameDurationMs;
+        Volatile.Write(ref _lastAudioWirePayloadBytes, view.Payload.Length);
+
+        int payloadLength = view.Payload.Length;
+        var copy = new byte[payloadLength];
+        view.Payload.CopyTo(copy);
+        var packet = new AudioPacket
+        {
+            AudioSeq = view.AudioSeq,
+            Codec = view.Codec,
+            SampleRate = view.SampleRate,
+            Channels = view.Channels,
+            FrameDurationMs = view.FrameDurationMs,
+            Payload = copy,
+        };
+        if (!_audioJitter.TryEnqueue(packet))
+            return;
+
+        if (!_audioStarted)
+        {
+            if (!_audioJitter.IsPrebufferReady)
+                return;
+            _audioStarted = true;
+        }
+        DrainAudioFrames();
+    }
+
+    private void DrainAudioFrames()
+    {
+        while (true)
+        {
+            if (_audioJitter.TryDequeue(out AudioPacket? packet) && packet is not null)
+            {
+                DeliverAudioFrame(packet);
+                continue;
+            }
+            if (_audioJitter.Count == 0)
+                break;
+            // The next expected sequence is missing while later frames are buffered: skip the gap
+            // and keep playing smoothly instead of stalling forever.
+            if (_audioJitter.SkipMissing())
+            {
+                Interlocked.Increment(ref _audioUnderruns);
+                SampleAdaptiveBitrate();
+                continue;
+            }
+            break;
+        }
+    }
+
+    private void DeliverAudioFrame(AudioPacket packet)
+    {
+        ReadOnlySpan<byte> pcm;
+        if (packet.Codec == AudioCodec.Pcm16)
+        {
+            pcm = packet.Payload;
+        }
+        else if (packet.Codec == AudioCodec.ImaAdpcm)
+        {
+            int pcmBytesNeeded = ImaAdpcmCodec.GetPcm16ByteCount(packet.Payload.Length, packet.Channels);
+            if (pcmBytesNeeded < 0)
+            {
+                Interlocked.Increment(ref _audioDecodeErrors);
+                return;
+            }
+            if (_audioDecodeScratch.Length < pcmBytesNeeded)
+                _audioDecodeScratch = new byte[Math.Max(pcmBytesNeeded, 4096)];
+            if (!ImaAdpcmCodec.TryDecode(packet.Payload, _audioDecodeScratch, packet.Channels, out _, out int pcmBytesWritten)
+                || pcmBytesWritten != pcmBytesNeeded)
+            {
+                Interlocked.Increment(ref _audioDecodeErrors);
+                return;
+            }
+            pcm = _audioDecodeScratch.AsSpan(0, pcmBytesWritten);
+        }
+        else
+        {
+            // Opus is reserved by the wire protocol but not implemented by the native M3 pipeline.
+            Interlocked.Increment(ref _audioDecodeErrors);
+            return;
+        }
+
+        Interlocked.Increment(ref _audioFramesDelivered);
+        Interlocked.Add(ref _audioPcmBytesDelivered, pcm.Length);
+        ViewerAudioFrameHandler? handler = OnAudioFrame;
+        if (handler is null)
+            return;
+        try
+        {
+            handler(pcm, packet.SampleRate, packet.Channels, packet.AudioSeq);
+        }
+        catch
+        {
+            // A sink problem must never kill the UDP receive thread.
+            Interlocked.Increment(ref _audioCallbackErrors);
         }
     }
 
@@ -438,6 +800,7 @@ public sealed class NativeStreamViewerClient : IDisposable
         OnFrameDropped?.Invoke(frameId, needsKeyframe);
         if (needsKeyframe)
             SendKeyframeRequest(KeyframeRequestReason.PacketLoss, throttle: true);
+        SampleAdaptiveBitrate();
     }
 
     // ---------------------------------------------------------------------
@@ -493,11 +856,32 @@ public sealed class NativeStreamViewerClient : IDisposable
         return TrySendControl(new KeyframeRequestMessage { Reason = reason });
     }
 
-    /// <summary>Sends Ch0 BitrateFeedback with an explicit RTT value (M3 ABR).</summary>
+    /// <summary>
+    /// Sends Ch0 BitrateFeedback with an explicit RTT value (M3 ABR). A manual feedback also
+    /// synchronizes the automatic ABR controller to the sent target so the next probe builds on it.
+    /// </summary>
     public bool SendBitrateFeedback(uint targetBitrateKbps, ushort lossPerMyriad, uint rttUs)
     {
         if (_disposedFlag || !Connected || lossPerMyriad > BitrateFeedbackMessage.MaxLossPerMyriad)
             return false;
+        bool sent = TrySendBitrateFeedbackCore(targetBitrateKbps, lossPerMyriad, rttUs);
+        if (sent)
+        {
+            lock (_abrGate)
+            {
+                AdaptiveBitrateController? abr = _abr;
+                if (abr is not null)
+                {
+                    abr.SynchronizeTarget((int)Math.Min(targetBitrateKbps, int.MaxValue));
+                    Volatile.Write(ref _currentTargetBitrateKbps, abr.TargetBitrateKbps);
+                }
+            }
+        }
+        return sent;
+    }
+
+    private bool TrySendBitrateFeedbackCore(uint targetBitrateKbps, ushort lossPerMyriad, uint rttUs)
+    {
         if (!TrySendControl(new BitrateFeedbackMessage
         {
             TargetBitrateKbps = targetBitrateKbps,
@@ -553,6 +937,9 @@ public sealed class NativeStreamViewerClient : IDisposable
             return new ViewerStats
             {
                 Connected = Connected,
+                IsEncrypted = IsEncrypted,
+                CurrentTargetBitrateKbps = Volatile.Read(ref _currentTargetBitrateKbps),
+                EstimatedLossPerMyriad = Volatile.Read(ref _estimatedLossPerMyriad),
                 RttMs = _smoothedRttUs / 1000.0,
                 Fps = _fps,
                 DecodeLatencyMs = _decodeLatencyMs,
@@ -570,6 +957,15 @@ public sealed class NativeStreamViewerClient : IDisposable
                 SkippedNonKeyFrames = _skippedNonKeyFrames,
                 PongsReceived = Interlocked.Read(ref _pongsReceived),
                 RejectedVideoShards = Interlocked.Read(ref _rejectedVideoShards),
+                AudioPacketsReceived = Interlocked.Read(ref _audioPacketsReceived),
+                AudioRejectedPackets = Interlocked.Read(ref _audioRejectedPackets),
+                AudioFramesDelivered = Interlocked.Read(ref _audioFramesDelivered),
+                AudioLateDropped = _audioJitter.LateDropped,
+                AudioOverflowDropped = _audioJitter.OverflowDropped,
+                AudioDuplicateDropped = _audioJitter.DuplicateDropped,
+                AudioUnderruns = Interlocked.Read(ref _audioUnderruns),
+                AudioDecodeErrors = Interlocked.Read(ref _audioDecodeErrors),
+                AudioPcmBytesDelivered = Interlocked.Read(ref _audioPcmBytesDelivered),
             };
         }
     }
@@ -629,6 +1025,19 @@ public sealed class NativeStreamViewerClient : IDisposable
             }
         }
 
+        Task? abrTask = _abrTask;
+        if (abrTask is not null)
+        {
+            try
+            {
+                abrTask.Wait(1000);
+            }
+            catch
+            {
+                // ABR loop shutdown errors are not actionable.
+            }
+        }
+
         try
         {
             _transport.Dispose();
@@ -648,6 +1057,7 @@ public sealed class NativeStreamViewerClient : IDisposable
         }
 
         _controls.Clear();
+        _audioJitter.Clear();
         _pingCts?.Dispose();
         _pingCts = null;
         _lifetimeCts.Dispose();

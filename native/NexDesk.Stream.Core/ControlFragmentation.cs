@@ -20,21 +20,24 @@ public sealed class FragmentMessage : ControlMessage
 }
 
 /// <summary>
-/// Splits oversized control messages (e.g. cursor shapes with more than ~1380 bytes of pixel data)
-/// into Fragment messages that each fit into one unified packet payload (&lt;= 1400 bytes).
+/// Splits oversized control messages (e.g. cursor shapes with more than ~1360 bytes of pixel data)
+/// into Fragment messages that each fit into one unified packet payload in both authentication
+/// modes (&lt;= 1384 bytes plaintext so it still fits an AES-256-GCM encrypted payload).
 /// </summary>
 public static class ControlFragmentation
 {
     public const int FragmentHeaderSize = 11; // type(1) + messageId(4) + totalLength(4) + index(1) + count(1)
-    public const int MaxFragmentChunkBytes = PacketCodec.MaxPayloadLength - FragmentHeaderSize; // 1389
+    // 1384 - 11 = 1373: keeps every fragment payload within the GCM plaintext budget (1384), so
+    // fragmented cursor shapes work unchanged over both HMAC-only and AES-256-GCM sessions.
+    public const int MaxFragmentChunkBytes = PacketCodec.MaxEncryptedPayloadLength - FragmentHeaderSize; // 1373
     public const int MaxFragmentCount = byte.MaxValue;
-    public const int MaxFragmentTotalBytes = MaxFragmentCount * MaxFragmentChunkBytes; // 354195
+    public const int MaxFragmentTotalBytes = MaxFragmentCount * MaxFragmentChunkBytes; // 350115 (255 * 1373)
 
     public static bool RequiresFragmentation(ControlMessage message)
     {
         if (message is null)
             throw new ArgumentNullException(nameof(message));
-        return message.EncodedSize > PacketCodec.MaxPayloadLength;
+        return message.EncodedSize > PacketCodec.MaxEncryptedPayloadLength;
     }
 
     /// <summary>Emits the fragments of <paramref name="message"/> and returns the fragment count.</summary>

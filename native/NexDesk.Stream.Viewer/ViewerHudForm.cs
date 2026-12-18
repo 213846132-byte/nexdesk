@@ -19,14 +19,18 @@ internal sealed class ViewerHudForm : Form
     private static readonly Color TextPrimary = Color.FromArgb(236, 239, 246);
     private static readonly Color TextSecondary = Color.FromArgb(158, 170, 188);
     private static readonly Color TextError = Color.FromArgb(255, 122, 122);
+    private static readonly Color TextSecure = Color.FromArgb(120, 230, 160);
+    private static readonly Color TextInsecure = Color.FromArgb(255, 196, 110);
     private static readonly Color ButtonBack = Color.FromArgb(42, 48, 64);
     private static readonly Color ButtonHover = Color.FromArgb(62, 72, 96);
 
     private readonly NativeViewerWindow _owner;
     private readonly FlowLayoutPanel _panel;
     private readonly Label _statsLabel;
+    private readonly Label _securityLabel;
     private readonly Label _hookLabel;
     private readonly Label _errorLabel;
+    private readonly Button _audioButton;
     private readonly Button _takeoverButton;
     private readonly Button _mouseLockButton;
     private readonly Button _fullscreenButton;
@@ -70,10 +74,16 @@ internal sealed class ViewerHudForm : Form
         };
 
         _statsLabel = CreateLabel("连接中…", TextPrimary);
+        _securityLabel = CreateLabel("🔒 等待加密协商…", TextSecondary);
         _hookLabel = CreateLabel("键鼠接管：关 | 锁鼠：关", TextSecondary);
         _errorLabel = CreateLabel(string.Empty, TextError);
         _errorLabel.Visible = false;
 
+        _audioButton = CreateButton("声音", (_, _) =>
+        {
+            _owner.ToggleAudioMute();
+            _owner.FocusVideoWindow();
+        });
         _takeoverButton = CreateButton("接管键鼠(Ctrl+Alt+Home)", (_, _) =>
         {
             _owner.ToggleKeyboardMouseTakeover();
@@ -108,8 +118,10 @@ internal sealed class ViewerHudForm : Form
         _expandButton.Visible = false;
 
         _panel.Controls.Add(_statsLabel);
+        _panel.Controls.Add(_securityLabel);
         _panel.Controls.Add(_hookLabel);
         _panel.Controls.Add(_errorLabel);
+        _panel.Controls.Add(_audioButton);
         _panel.Controls.Add(_takeoverButton);
         _panel.Controls.Add(_mouseLockButton);
         _panel.Controls.Add(_fullscreenButton);
@@ -223,14 +235,65 @@ internal sealed class ViewerHudForm : Form
             PerformLayout();
     }
 
+    /// <summary>
+    /// Updates the WP-07 security lock indicator and live ABR bitrate readout:
+    /// "🔒 AES-256-GCM 加密 | 码率 8640 kbps | 丢包 0.42%" or the unencrypted HMAC-only warning.
+    /// </summary>
+    public void UpdateSecurityState(bool isEncrypted, int targetBitrateKbps, int lossPerMyriad)
+    {
+        if (IsDisposed)
+            return;
+        string lossText = lossPerMyriad > 0 ? $"{(lossPerMyriad / 100.0).ToString("F2", System.Globalization.CultureInfo.InvariantCulture)}%" : "0.00%";
+        string text = isEncrypted
+            ? $"🔒 AES-256-GCM | 码率 {targetBitrateKbps} kbps | 丢包 {lossText}"
+            : $"⚠ 未加密(HMAC) | 码率 {targetBitrateKbps} kbps | 丢包 {lossText}";
+        Color color = isEncrypted ? TextSecure : TextInsecure;
+        bool dirty = false;
+        if (_securityLabel.Text != text)
+        {
+            _securityLabel.Text = text;
+            dirty = true;
+        }
+        if (_securityLabel.ForeColor != color)
+        {
+            _securityLabel.ForeColor = color;
+            dirty = true;
+        }
+        if (dirty)
+            PerformLayout();
+    }
+
+    /// <summary>Updates the one-click audio mute toggle: 声音 / 已静音 (or 声音：关 when audio is disabled).</summary>
+    public void UpdateAudioState(bool available, bool muted)
+    {
+        if (IsDisposed)
+            return;
+        string text = !available ? "声音：关" : (muted ? "已静音" : "声音");
+        bool dirty = false;
+        if (_audioButton.Text != text)
+        {
+            _audioButton.Text = text;
+            dirty = true;
+        }
+        if (_audioButton.Enabled != available)
+        {
+            _audioButton.Enabled = available;
+            dirty = true;
+        }
+        if (dirty)
+            PerformLayout();
+    }
+
     public void SetCollapsed(bool collapsed)
     {
         if (_collapsed == collapsed || IsDisposed)
             return;
         _collapsed = collapsed;
         _statsLabel.Visible = !collapsed;
+        _securityLabel.Visible = !collapsed;
         _hookLabel.Visible = !collapsed;
         _errorLabel.Visible = !collapsed && _errorLabel.Text.Length > 0;
+        _audioButton.Visible = !collapsed;
         _takeoverButton.Visible = !collapsed;
         _mouseLockButton.Visible = !collapsed;
         _fullscreenButton.Visible = !collapsed;

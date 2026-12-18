@@ -28,9 +28,9 @@ public enum StreamChannel : byte
 /// 0      2    Magic[2]       0x4E 0x58 ("NX")
 /// 2      1    Version        1
 /// 3      1    Channel        0=Control 1=Input 2=Video 3=Audio
-/// 4      1    Flags
+/// 4      1    Flags          bit7 = Encrypted (0x80, AES-256-GCM session; see PacketFlags.Encrypted)
 /// 5      1    Reserved
-/// 6      2    PayloadLength  ushort, &lt;= 1400
+/// 6      2    PayloadLength  ushort, &lt;= 1400 (encrypted: ciphertext length = plaintext + 16)
 /// 8      4    SessionId      uint
 /// 12     4    Sequence       uint
 /// 16     4    TimestampUs    uint

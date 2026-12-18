@@ -9,9 +9,9 @@
   },
   "targetFramework": "net6.0-windows",
   "sdkVersion": "6.0.428",
-  "currentMilestone": "M3",
-  "currentWorkPackage": "WP-06",
-  "updatedAt": "2026-12-19T03:09:00+08:00",
+  "currentMilestone": "M4",
+  "currentWorkPackage": "WP-08",
+  "updatedAt": "2026-12-19T04:38:00+08:00",
   "quotaPause": {
     "active": false,
     "pausedAt": null,
@@ -89,7 +89,7 @@
       "taskId": "node:delegated-task:command%3Amcp%3Aa8a5cafa-4512-4dd9-9b09-658fc9fb4abe%3Adelegate-task%3A617d7c43-ebe9-4271-a511-4b02ebecde6e",
       "reviewStatus": "passed",
       "reviewTaskId": "node:delegated-task:command%3Amcp%3A6820f74a-6b59-4ba6-81b3-6b4cddc754a8%3Adelegate-task%3Aa68a839f-8c98-4961-a732-5d82782ecb3e",
-      "commit": "pending-m2-commit",
+      "commit": "23a3dc3",
       "metrics": {
         "testsPassed": "270/270 (non-encoder-bench)",
         "h264DecodeP50Ms": 0.355,
@@ -108,7 +108,7 @@
       "taskId": "node:delegated-task:command%3Amcp%3A6820f74a-6b59-4ba6-81b3-6b4cddc754a8%3Adelegate-task%3A69abb789-23f1-47af-8d69-6d48cac00d74",
       "reviewStatus": "passed",
       "reviewTaskId": "node:delegated-task:command%3Amcp%3A6820f74a-6b59-4ba6-81b3-6b4cddc754a8%3Adelegate-task%3Aa68a839f-8c98-4961-a732-5d82782ecb3e",
-      "commit": "pending-m2-commit",
+      "commit": "23a3dc3",
       "metrics": {
         "viewerAllTestsPassed": "124/124",
         "nonGpuBenchTestsPassed": "270/270",
@@ -122,29 +122,44 @@
       "id": "WP-06",
       "milestone": "M3",
       "title": "低延迟 UDP 音频（WASAPI 采集/播放 + 抖动缓冲）",
-      "status": "in_progress",
-      "taskId": null,
-      "reviewStatus": "pending",
-      "reviewTaskId": null,
-      "commit": null,
-      "metrics": {}
+      "status": "done",
+      "taskId": "node:delegated-task:command%3Amcp%3A6820f74a-6b59-4ba6-81b3-6b4cddc754a8%3Adelegate-task%3A32ed2280-47d9-4ea3-ab94-9ae7eb673ef5",
+      "reviewStatus": "passed",
+      "reviewTaskId": "node:delegated-task:command%3Amcp%3A6820f74a-6b59-4ba6-81b3-6b4cddc754a8%3Adelegate-task%3A3a8fadb0-ff77-4fde-8854-5c2116e2db80",
+      "commit": "pending-m3-commit",
+      "metrics": {
+        "nonGpuBenchTestsPassed": "318/318",
+        "imaAdpcmSnrDb": "46.38L / 40.38R",
+        "pcm16LoopbackP50Ms": 0.197,
+        "pcm16LoopbackP99Ms": 1.478,
+        "adpcmLoopbackP50Ms": 0.228,
+        "adpcmLoopbackP99Ms": 10.812
+      }
     },
     {
       "id": "WP-07",
       "milestone": "M3",
       "title": "动态码率拥塞控制（ABR）与会话负载加密加固",
-      "status": "pending",
-      "taskId": null,
-      "reviewStatus": "pending",
-      "reviewTaskId": null,
-      "commit": null,
-      "metrics": {}
+      "status": "done",
+      "taskId": "node:delegated-task:command%3Amcp%3A6820f74a-6b59-4ba6-81b3-6b4cddc754a8%3Adelegate-task%3A0407f211-0caf-4d19-b53b-a44a4fa23ac8",
+      "reviewStatus": "passed",
+      "reviewTaskId": "node:delegated-task:command%3Amcp%3A6820f74a-6b59-4ba6-81b3-6b4cddc754a8%3Adelegate-task%3A3a8fadb0-ff77-4fde-8854-5c2116e2db80",
+      "commit": "pending-m3-commit",
+      "metrics": {
+        "nonGpuBenchTestsPassed": "318/318",
+        "aesGcmSendAllocBytesPerPkt": 0.0,
+        "aesGcmRecvAllocBytesPerPkt": 0.0,
+        "aesGcm8Thread20kPacketsValid": "20000/20000 (0 dupSeq, 0 errors)",
+        "aesGcmInputLoopbackP50Us": 84.0,
+        "aesGcmInputLoopbackP99Us": 148.0,
+        "aesGcmVideoThroughputMiBps": 27.44
+      }
     },
     {
       "id": "WP-08",
       "milestone": "M4",
       "title": "信令/Agent/Gateway/NexDesk.App 无缝接入一键原生串流",
-      "status": "pending",
+      "status": "in_progress",
       "taskId": null,
       "reviewStatus": "pending",
       "reviewTaskId": null,

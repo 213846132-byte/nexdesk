@@ -35,6 +35,9 @@ public static class Program
         public int BitrateKbps = 8000;
         public VideoCodecKind Codec = VideoCodecKind.H264;
         public bool OffscreenTest;
+        public string? AudioMode; // null = default (pcm16, off for --offscreen-test); else off|pcm16|adpcm
+        public bool SyntheticAudio;
+        public SessionSecurityMode SecurityMode = SessionSecurityMode.HmacAuthOnly;
     }
 
     public static int Main(string[] args)
@@ -59,6 +62,7 @@ public static class Program
         }
 
         IVideoCaptureSource? source = null;
+        IAudioCaptureSource? audioSource = null;
         NativeStreamHost? host = null;
         try
         {
@@ -84,9 +88,23 @@ public static class Program
                 });
             }
 
-            host = new NativeStreamHost(source, new Win32SendInputInjector(), options.Port);
+            AudioCodec sessionAudioCodec = AudioCodec.Pcm16;
+            if (TryResolveAudio(options, out AudioCodec audioCodec, out bool syntheticAudio))
+            {
+                sessionAudioCodec = audioCodec;
+                audioSource = syntheticAudio
+                    ? new SyntheticAudioCaptureSource(audioCodec)
+                    : new WasapiLoopbackCaptureSource(audioCodec);
+            }
+
+            host = new NativeStreamHost(source, new Win32SendInputInjector(), options.Port, null, audioSource);
             source = null; // ownership transferred to host
-            host.RegisterSession(options.SessionId, options.SessionKey!, new HostSessionOptions());
+            audioSource = null; // ownership transferred to host
+            host.RegisterSession(options.SessionId, options.SessionKey!, new HostSessionOptions
+            {
+                AudioCodec = sessionAudioCodec,
+                SecurityMode = options.SecurityMode,
+            });
             host.Start();
 
             var readyWatch = Stopwatch.StartNew();
@@ -99,8 +117,12 @@ public static class Program
             }
 
             string codecName = host.ActualCodec == VideoCodecKind.Hevc ? "hevc" : "h264";
+            string audioName = !host.AudioEnabled
+                ? "off"
+                : sessionAudioCodec == AudioCodec.ImaAdpcm ? "adpcm" : "pcm16";
+            string encryptionName = options.SecurityMode == SessionSecurityMode.Aes256Gcm ? "gcm" : "hmac";
             string readyJson = string.Create(CultureInfo.InvariantCulture,
-                $"{{\"ok\":true,\"port\":{host.Port},\"sessionId\":{options.SessionId},\"codec\":\"{codecName}\"}}");
+                $"{{\"ok\":true,\"port\":{host.Port},\"sessionId\":{options.SessionId},\"codec\":\"{codecName}\",\"audio\":\"{audioName}\",\"encryption\":\"{encryptionName}\"}}");
             Console.Out.WriteLine(readyJson);
             Console.Out.Flush();
 
@@ -163,6 +185,14 @@ public static class Program
             {
                 // Ignore teardown errors in CLI exit path.
             }
+            try
+            {
+                audioSource?.Dispose();
+            }
+            catch
+            {
+                // Ignore teardown errors in CLI exit path.
+            }
         }
     }
 
@@ -209,9 +239,19 @@ public static class Program
                 options.OffscreenTest = true;
                 continue;
             }
+            if (name == "--synthetic-audio")
+            {
+                if (inlineValue is not null)
+                    throw new ArgumentException("--synthetic-audio does not take a value.");
+                options.SyntheticAudio = true;
+                continue;
+            }
 
             switch (name)
             {
+                case "--audio":
+                    options.AudioMode = ParseAudioMode(TakeValue(args, ref i, inlineValue, name), name);
+                    break;
                 case "--port":
                     options.Port = ParseInt(TakeValue(args, ref i, inlineValue, name), name, 0, 65535);
                     break;
@@ -234,6 +274,9 @@ public static class Program
                     break;
                 case "--codec":
                     options.Codec = ParseCodec(TakeValue(args, ref i, inlineValue, name), name);
+                    break;
+                case "--encryption":
+                    options.SecurityMode = ParseEncryption(TakeValue(args, ref i, inlineValue, name), name);
                     break;
                 default:
                     // Never echo the raw token: an unknown "--name=value" may carry a session key.
@@ -330,6 +373,44 @@ public static class Program
         return -1;
     }
 
+    /// <summary>
+    /// Resolves the effective Ch3 audio capture configuration from CLI flags:
+    /// default is pcm16 for the real desktop and off for --offscreen-test; an explicit --audio value
+    /// or --synthetic-audio enables/selects it. Synthetic sources are used for --offscreen-test or
+    /// --synthetic-audio so CI/tests never depend on a physical sound card.
+    /// </summary>
+    private static bool TryResolveAudio(CliOptions options, out AudioCodec codec, out bool synthetic)
+    {
+        codec = AudioCodec.Pcm16;
+        synthetic = options.SyntheticAudio || options.OffscreenTest;
+        if (options.AudioMode == "off")
+            return false;
+        if (options.AudioMode == "adpcm")
+        {
+            codec = AudioCodec.ImaAdpcm;
+            return true;
+        }
+        if (options.AudioMode == "pcm16")
+        {
+            codec = AudioCodec.Pcm16;
+            return true;
+        }
+        // No explicit --audio: real desktop defaults to pcm16; offscreen defaults to off unless
+        // --synthetic-audio explicitly requested it.
+        return !options.OffscreenTest || options.SyntheticAudio;
+    }
+
+    private static string ParseAudioMode(string value, string name)
+    {
+        if (value.Equals("off", StringComparison.OrdinalIgnoreCase))
+            return "off";
+        if (value.Equals("pcm16", StringComparison.OrdinalIgnoreCase) || value.Equals("pcm", StringComparison.OrdinalIgnoreCase))
+            return "pcm16";
+        if (value.Equals("adpcm", StringComparison.OrdinalIgnoreCase) || value.Equals("imaadpcm", StringComparison.OrdinalIgnoreCase))
+            return "adpcm";
+        throw new ArgumentException($"{name} must be 'off', 'pcm16' or 'adpcm'.");
+    }
+
     private static VideoCodecKind ParseCodec(string value, string name)
     {
         if (value.Equals("h264", StringComparison.OrdinalIgnoreCase) || value.Equals("avc", StringComparison.OrdinalIgnoreCase))
@@ -337,6 +418,15 @@ public static class Program
         if (value.Equals("hevc", StringComparison.OrdinalIgnoreCase) || value.Equals("h265", StringComparison.OrdinalIgnoreCase))
             return VideoCodecKind.Hevc;
         throw new ArgumentException($"{name} must be 'h264' or 'hevc'.");
+    }
+
+    private static SessionSecurityMode ParseEncryption(string value, string name)
+    {
+        if (value.Equals("hmac", StringComparison.OrdinalIgnoreCase) || value.Equals("hmac-sha256", StringComparison.OrdinalIgnoreCase))
+            return SessionSecurityMode.HmacAuthOnly;
+        if (value.Equals("gcm", StringComparison.OrdinalIgnoreCase) || value.Equals("aes256gcm", StringComparison.OrdinalIgnoreCase) || value.Equals("aes-256-gcm", StringComparison.OrdinalIgnoreCase))
+            return SessionSecurityMode.Aes256Gcm;
+        throw new ArgumentException($"{name} must be 'gcm' or 'hmac'.");
     }
 
     private static void PrintUsage(TextWriter writer)
@@ -347,6 +437,9 @@ public static class Program
         writer.WriteLine("  --fps <fps>               Capture/encode fps, 1..240 (default 60)");
         writer.WriteLine("  --bitrate-kbps <kbps>     Target bitrate, 500..100000 (default 8000)");
         writer.WriteLine("  --codec <h264|hevc>       Video codec (default h264)");
+        writer.WriteLine("  --encryption <gcm|hmac>   Session payload security: AES-256-GCM or HMAC-only (default hmac)");
+        writer.WriteLine("  --audio <off|pcm16|adpcm> Ch3 audio capture (default pcm16; off with --offscreen-test)");
+        writer.WriteLine("  --synthetic-audio         Use the deterministic 440/880 Hz test tone instead of loopback");
         writer.WriteLine("  --offscreen-test          Use the GPU offscreen pattern source instead of the desktop");
         writer.WriteLine("  --help                    Show this help");
     }

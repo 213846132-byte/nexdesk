@@ -82,7 +82,7 @@ public sealed class AudioJitterBufferTests
         Assert.Equal(9, shortPayload!.Payload.Length);
 
         Assert.False(AudioPacketCodec.Validate(null));
-        Assert.False(AudioPacketCodec.Validate(new AudioPacket { Codec = (AudioCodec)2, SampleRate = 48000, Channels = 2, FrameDurationMs = 10 }));
+        Assert.False(AudioPacketCodec.Validate(new AudioPacket { Codec = (AudioCodec)3, SampleRate = 48000, Channels = 2, FrameDurationMs = 10 }));
         Assert.False(AudioPacketCodec.Validate(new AudioPacket { Codec = AudioCodec.Opus, SampleRate = 7999, Channels = 2, FrameDurationMs = 10 }));
         Assert.False(AudioPacketCodec.Validate(new AudioPacket { Codec = AudioCodec.Opus, SampleRate = 48000, Channels = 0, FrameDurationMs = 10 }));
         Assert.False(AudioPacketCodec.Validate(new AudioPacket { Codec = AudioCodec.Opus, SampleRate = 48000, Channels = 9, FrameDurationMs = 10 }));
@@ -91,7 +91,7 @@ public sealed class AudioJitterBufferTests
 
         // Field violations on the wire.
         byte[] badCodec = valid.ToArray();
-        badCodec[4] = 2;
+        badCodec[4] = 3;
         Assert.False(AudioPacketCodec.TryDeserialize(badCodec, out _));
         byte[] badRate = valid.ToArray();
         BitConverter.TryWriteBytes(badRate.AsSpan(5, 4), 7999u);
@@ -416,7 +416,7 @@ public sealed class AudioJitterBufferTests
 
         // Malformed wire input rejected identically by TryParse and TryDeserialize.
         Assert.False(AudioPacketCodec.TryParse(ReadOnlySpan<byte>.Empty, out _));
-        byte[] badCodec = wire.ToArray(); badCodec[4] = 2;
+        byte[] badCodec = wire.ToArray(); badCodec[4] = 3;
         Assert.False(AudioPacketCodec.TryParse(badCodec, out _));
         byte[] badRate = wire.ToArray(); BitConverter.TryWriteBytes(badRate.AsSpan(5, 4), 7999u);
         Assert.False(AudioPacketCodec.TryParse(badRate, out _));

@@ -5,15 +5,31 @@ namespace NexDesk.Stream.Core;
 
 public enum AudioCodec : byte
 {
+    /// <summary>Raw signed 16-bit little-endian interleaved PCM (zero encode/decode latency; LAN default).</summary>
     Pcm16 = 0,
+
+    /// <summary>Reserved for Opus (not implemented by the native M3 pipeline).</summary>
     Opus = 1,
+
+    /// <summary>Zero-dependency 4-bit IMA-ADPCM block codec (<see cref="ImaAdpcmCodec"/>), ~4:1 compression.</summary>
+    ImaAdpcm = 2,
+}
+
+/// <summary>
+/// Audio capability bits advertised in Ch0 HelloAck. Values intentionally match the audio bits of
+/// the host's capability mask so viewer and host stay in lockstep across assemblies.
+/// </summary>
+public static class AudioCapabilities
+{
+    public const uint Pcm16 = 1u << 14;
+    public const uint ImaAdpcm = 1u << 15;
 }
 
 /// <summary>
 /// Ch3 audio frame. Wire layout (little-endian, 11-byte header):
 /// <code>
 /// 0      uint  AudioSeq
-/// 4      byte  Codec (0=Pcm16, 1=Opus)
+/// 4      byte  Codec (0=Pcm16, 1=Opus, 2=ImaAdpcm)
 /// 5      uint  SampleRate
 /// 9      byte  Channels
 /// 10     byte  FrameDurationMs
@@ -67,6 +83,17 @@ public static class AudioPacketCodec
     public const int MaxChannels = 8;
     public const uint MinSampleRate = 8000;
 
+    /// <summary>True for every codec value known to this protocol revision.</summary>
+    public static bool IsSupportedCodec(AudioCodec codec)
+        => codec == AudioCodec.Pcm16 || codec == AudioCodec.Opus || codec == AudioCodec.ImaAdpcm;
+
+    /// <summary>Validates the fixed Ch3 header fields shared by every serialization/parse path.</summary>
+    public static bool AreValidFields(AudioCodec codec, uint sampleRate, byte channels, byte frameDurationMs)
+        => IsSupportedCodec(codec)
+           && sampleRate >= MinSampleRate
+           && channels >= MinChannels && channels <= MaxChannels
+           && frameDurationMs >= 1;
+
     public static bool Validate(AudioPacket? packet)
     {
         if (packet is null)
@@ -74,14 +101,39 @@ public static class AudioPacketCodec
         byte[]? payload = packet.Payload;
         if (payload is null || payload.Length > AudioPacket.MaxPayloadBytes)
             return false;
-        if ((byte)packet.Codec > (byte)AudioCodec.Opus)
+        return AreValidFields(packet.Codec, packet.SampleRate, packet.Channels, packet.FrameDurationMs);
+    }
+
+    /// <summary>
+    /// Zero-allocation writer: serializes a Ch3 audio frame directly from a payload span into
+    /// <paramref name="destination"/> without constructing an <see cref="AudioPacket"/>. Used by the
+    /// host capture hot path.
+    /// </summary>
+    public static bool TryWrite(
+        Span<byte> destination,
+        uint audioSeq,
+        AudioCodec codec,
+        uint sampleRate,
+        byte channels,
+        byte frameDurationMs,
+        ReadOnlySpan<byte> payload,
+        out int bytesWritten)
+    {
+        bytesWritten = 0;
+        if (!AreValidFields(codec, sampleRate, channels, frameDurationMs))
             return false;
-        if (packet.SampleRate < MinSampleRate)
+        if (payload.Length > AudioPacket.MaxPayloadBytes)
             return false;
-        if (packet.Channels < MinChannels || packet.Channels > MaxChannels)
+        int total = AudioPacket.HeaderSize + payload.Length;
+        if (destination.Length < total)
             return false;
-        if (packet.FrameDurationMs < 1)
-            return false;
+        BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(0, 4), audioSeq);
+        destination[4] = (byte)codec;
+        BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(5, 4), sampleRate);
+        destination[9] = channels;
+        destination[10] = frameDurationMs;
+        payload.CopyTo(destination.Slice(AudioPacket.HeaderSize));
+        bytesWritten = total;
         return true;
     }
 
@@ -91,17 +143,7 @@ public static class AudioPacketCodec
         if (!Validate(packet))
             return false;
         AudioPacket p = packet!;
-        int total = AudioPacket.HeaderSize + p.Payload.Length;
-        if (destination.Length < total)
-            return false;
-        BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(0, 4), p.AudioSeq);
-        destination[4] = (byte)p.Codec;
-        BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(5, 4), p.SampleRate);
-        destination[9] = p.Channels;
-        destination[10] = p.FrameDurationMs;
-        p.Payload.CopyTo(destination.Slice(AudioPacket.HeaderSize));
-        bytesWritten = total;
-        return true;
+        return TryWrite(destination, p.AudioSeq, p.Codec, p.SampleRate, p.Channels, p.FrameDurationMs, p.Payload, out bytesWritten);
     }
 
     public static byte[] Serialize(AudioPacket packet)
@@ -132,9 +174,7 @@ public static class AudioPacketCodec
         uint sampleRate = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(5, 4));
         byte channels = payload[9];
         byte durationMs = payload[10];
-        if ((byte)codec > (byte)AudioCodec.Opus)
-            return false;
-        if (sampleRate < MinSampleRate || channels < MinChannels || channels > MaxChannels || durationMs < 1)
+        if (!AreValidFields(codec, sampleRate, channels, durationMs))
             return false;
 
         view = new AudioPacketView(

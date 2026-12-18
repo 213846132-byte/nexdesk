@@ -263,6 +263,42 @@ public sealed class ViewerCliTests
     }
 
     [Fact]
+    public void TryParse_AudioSwitch_DefaultsOn_SupportsOnOffAndInline_RejectsInvalidValuesWithoutLeak()
+    {
+        string[] minimal = { "--host", "127.0.0.1", "--port", "9000", "--session-id", "1", "--session-key", KeyHex };
+
+        Assert.True(ViewerCliOptions.TryParse(minimal, out ViewerCliOptions? defaults, out _, out _));
+        Assert.True(defaults!.AudioEnabled);
+        Assert.Contains("audio=on", defaults.ToRedactedString());
+
+        Assert.True(ViewerCliOptions.TryParse(minimal.Concat(new[] { "--audio", "off" }).ToArray(), out ViewerCliOptions? off, out _, out _));
+        Assert.False(off!.AudioEnabled);
+        Assert.Contains("audio=off", off.ToRedactedString());
+
+        Assert.True(ViewerCliOptions.TryParse(minimal.Concat(new[] { "--audio=off" }).ToArray(), out ViewerCliOptions? offInline, out _, out _));
+        Assert.False(offInline!.AudioEnabled);
+
+        Assert.True(ViewerCliOptions.TryParse(minimal.Concat(new[] { "--audio", "ON" }).ToArray(), out ViewerCliOptions? on, out _, out _));
+        Assert.True(on!.AudioEnabled);
+
+        var writer = new System.IO.StringWriter();
+        ViewerCliOptions.WriteUsage(writer);
+        Assert.Contains("--audio <on|off>", writer.ToString());
+
+        // Invalid values must be rejected with a key-free error that does not echo the supplied value.
+        string badValue = "speakers" + KeyHex.Substring(0, 12);
+        Assert.False(ViewerCliOptions.TryParse(
+            minimal.Concat(new[] { "--audio", badValue }).ToArray(),
+            out ViewerCliOptions? invalid, out string? error, out bool help));
+        Assert.Null(invalid);
+        Assert.False(help);
+        Assert.Contains("--audio", error);
+        Assert.DoesNotContain(badValue, error, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("speakers", error, StringComparison.OrdinalIgnoreCase);
+        AssertNoKeyLeak(error);
+    }
+
+    [Fact]
     public void ViewerEndpoint_Resolve_LoopbackAndInvalidPort()
     {
         var endpoint = ViewerEndpoint.Resolve("127.0.0.1", 9555);

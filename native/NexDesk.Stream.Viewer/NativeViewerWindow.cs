@@ -29,6 +29,7 @@ public sealed class NativeViewerWindow : Form
     private readonly object _contentGate = new();
     private readonly ManualResetEventSlim _frameSignal = new(false);
     private readonly System.Windows.Forms.Timer _uiTimer;
+    private IAudioPlaybackSink? _audioSink;
 
     // Zero-allocation latest-frame mailbox (transport receive thread -> render thread).
     private byte[] _pendingBuffer = Array.Empty<byte>();
@@ -277,6 +278,58 @@ public sealed class NativeViewerWindow : Form
     public void RequestKeyframe() => _client?.RequestKeyframe();
 
     public void RequestDisconnect() => Close();
+
+    // ---------------------------------------------------------------------
+    // WP-06 audio playback sink / HUD mute control
+    // ---------------------------------------------------------------------
+
+    /// <summary>
+    /// Optional factory for the audio playback sink (defaults to <see cref="WasapiAudioPlayer"/>).
+    /// Tests can inject a silent mock <see cref="IAudioPlaybackSink"/> before the window is shown so
+    /// no sound is ever played through the local speakers.
+    /// </summary>
+    public Func<IAudioPlaybackSink>? AudioSinkFactory { get; set; }
+
+    /// <summary>Active local audio playback sink, or null when --audio off / before session start.</summary>
+    public IAudioPlaybackSink? AudioPlaybackSink => _audioSink;
+
+    public bool IsAudioAvailable => _audioSink is not null;
+
+    public bool IsAudioMuted => _audioSink?.Muted ?? false;
+
+    /// <summary>HUD button: toggles local playback mute without taking focus from the video window.</summary>
+    public void ToggleAudioMute() => SetAudioMuted(!IsAudioMuted);
+
+    public void SetAudioMuted(bool muted)
+    {
+        IAudioPlaybackSink? sink = _audioSink;
+        if (sink is null)
+            return;
+        try
+        {
+            sink.Muted = muted;
+        }
+        catch
+        {
+            // A playback device failure must never break the viewer UI.
+        }
+        RefreshHud();
+    }
+
+    private void OnAudioFrameReceived(ReadOnlySpan<byte> pcm16Bytes, uint sampleRate, byte channels, uint audioSeq)
+    {
+        IAudioPlaybackSink? sink = _audioSink;
+        if (sink is null)
+            return;
+        try
+        {
+            sink.WritePcm16(pcm16Bytes, sampleRate, channels);
+        }
+        catch
+        {
+            // Never let a playback sink exception kill the UDP receive thread.
+        }
+    }
 
     /// <summary>Returns keyboard focus to the video window after a HUD button click.</summary>
     internal void FocusVideoWindow()
@@ -711,10 +764,28 @@ public sealed class NativeViewerWindow : Form
                 Height = 1080,
                 Fps = (byte)Math.Clamp(_options.Fps, 1, 240),
                 TargetBitrateKbps = (uint)Math.Clamp(_options.BitrateKbps, 500, 100000),
+                AudioEnabled = _options.AudioEnabled,
+                SecurityMode = _options.SecurityMode,
             };
+
+            IAudioPlaybackSink? audioSink = null;
+            if (_options.AudioEnabled)
+            {
+                try
+                {
+                    audioSink = AudioSinkFactory is not null ? AudioSinkFactory() : new WasapiAudioPlayer();
+                }
+                catch (Exception audioError)
+                {
+                    _lastError = "音频初始化失败: " + audioError.Message;
+                }
+            }
+            _audioSink = audioSink;
+
             var client = new NativeStreamViewerClient(endPoint, _options.SessionId, _options.SessionKey, clientOptions);
             client.OnVideoFrame = OnVideoFrameReceived;
             client.OnFrameDropped = OnFrameDropped;
+            client.OnAudioFrame = OnAudioFrameReceived;
             client.OnCursorPosition = position =>
             {
                 LastCursorPosition = position;
@@ -812,6 +883,21 @@ public sealed class NativeViewerWindow : Form
             catch
             {
                 // Ignore client teardown errors.
+            }
+        }
+
+        // Stop the local audio render thread only after the network client can no longer call it.
+        IAudioPlaybackSink? audioSink = _audioSink;
+        _audioSink = null;
+        if (audioSink is not null)
+        {
+            try
+            {
+                audioSink.Dispose();
+            }
+            catch
+            {
+                // Ignore audio playback teardown errors.
             }
         }
 
@@ -1049,11 +1135,17 @@ public sealed class NativeViewerWindow : Form
             statsText = $"RTT {stats.RttMs:F1} ms | 解码 {stats.DecodeLatencyMs:F1} ms | 渲染 {stats.RenderLatencyMs:F1} ms | FPS {stats.Fps:F0} | {resolution} | {codec}";
             if (stats.DroppedFrames > 0)
                 statsText += $" | 丢帧 {stats.DroppedFrames}";
+            long audioLoss = stats.AudioLateDropped + stats.AudioOverflowDropped + stats.AudioUnderruns;
+            if (audioLoss > 0)
+                statsText += $" | 音频跳过 {audioLoss}";
         }
 
         ViewerHudForm? hud = _hud;
         if (hud is not null && !hud.IsDisposed)
         {
+            hud.UpdateAudioState(_audioSink is not null, _audioSink?.Muted ?? false);
+            if (stats is not null)
+                hud.UpdateSecurityState(stats.IsEncrypted, stats.CurrentTargetBitrateKbps, stats.EstimatedLossPerMyriad);
             hud.UpdateContent(statsText, _hookStatusText, _lastError);
             RepositionHud();
         }

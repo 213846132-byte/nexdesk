@@ -29,6 +29,8 @@ public enum NativeHostCapabilities : uint
     InputLeaseAllRelease = 1u << 11,
     ControlFragmentation = 1u << 12,
     VideoFecXor = 1u << 13,
+    AudioPcm16 = 1u << 14,
+    AudioImaAdpcm = 1u << 15,
 }
 
 /// <summary>Status byte carried by Ch0 HelloAck (0 = accepted).</summary>
@@ -58,6 +60,18 @@ public sealed class HostSessionOptions
     public bool AllowInput { get; init; } = true;
     public bool AllowKeyframeRequests { get; init; } = true;
     public bool AllowBitrateControl { get; init; } = true;
+
+    /// <summary>Whether this session may receive Ch3 audio frames (default true).</summary>
+    public bool AllowAudio { get; init; } = true;
+
+    /// <summary>Negotiated/requested audio codec for this session (default <see cref="AudioCodec.Pcm16"/>).</summary>
+    public AudioCodec AudioCodec { get; init; } = AudioCodec.Pcm16;
+
+    /// <summary>
+    /// Payload security mode for this session (default <see cref="SessionSecurityMode.HmacAuthOnly"/>
+    /// for backward compatibility; <see cref="SessionSecurityMode.Aes256Gcm"/> encrypts every packet).
+    /// </summary>
+    public SessionSecurityMode SecurityMode { get; init; } = SessionSecurityMode.HmacAuthOnly;
 }
 
 /// <summary>Diagnostic observer invoked on the capture thread for every encoded frame.</summary>
@@ -76,6 +90,13 @@ public sealed class NativeStreamHost : IDisposable
     public const ushort ProtocolVersion = 1;
     public const int MinBitrateKbps = 500;
     public const int MaxBitrateKbps = 100_000;
+
+    /// <summary>
+    /// Maximum raw audio payload accepted from an <see cref="IAudioCaptureSource"/>: the encoded Ch3
+    /// packet (11-byte header + payload) must still fit the AES-256-GCM plaintext budget (1384 B),
+    /// so payloads above 1373 bytes are rejected before broadcast in every security mode.
+    /// </summary>
+    public const int MaxAudioCapturePayloadBytes = PacketCodec.MaxEncryptedPayloadLength - AudioPacket.HeaderSize; // 1373
     private const uint MaxHelloDimension = 16384;
     private const uint MaxHelloFps = 240;
     private const uint MaxHelloBitrateKbps = 1_000_000;
@@ -107,6 +128,7 @@ public sealed class NativeStreamHost : IDisposable
 
     private readonly IVideoCaptureSource _capture;
     private readonly IHostInputInjector _injector;
+    private readonly IAudioCaptureSource? _audioCapture;
     private readonly UdpStreamTransport _transport;
     private readonly VideoFecPacketizer _packetizer;
     private readonly VideoShardSink _shardSink;
@@ -121,6 +143,13 @@ public sealed class NativeStreamHost : IDisposable
     private bool _hasInputOwner;
     private HostSession[] _leaseScratch = Array.Empty<HostSession>();
     [ThreadStatic] private static List<HostSession>? t_broadcastTargets;
+    [ThreadStatic] private static List<HostSession>? t_audioTargets;
+    private long _audioFrameCounter;
+    private long _audioFramesCaptured;
+    private long _audioFramesSent;
+    private long _audioFramesDropped;
+    private int _audioCodecValue = -1;
+    private uint _lastAudioSequence;
     private int _pendingBitrateBps;
     private readonly long _originTicks;
     private readonly CancellationTokenSource _captureCts = new CancellationTokenSource();
@@ -164,10 +193,12 @@ public sealed class NativeStreamHost : IDisposable
         IVideoCaptureSource captureSource,
         IHostInputInjector? inputInjector = null,
         int udpPort = 0,
-        NativeStreamHostOptions? options = null)
+        NativeStreamHostOptions? options = null,
+        IAudioCaptureSource? audioCaptureSource = null)
     {
         _capture = captureSource ?? throw new ArgumentNullException(nameof(captureSource));
         _injector = inputInjector ?? new Win32SendInputInjector();
+        _audioCapture = audioCaptureSource;
         _options = options ?? new NativeStreamHostOptions();
         if (_options.LeaseCheckIntervalMs < 1)
             throw new ArgumentOutOfRangeException(nameof(options), "LeaseCheckIntervalMs must be positive.");
@@ -186,6 +217,8 @@ public sealed class NativeStreamHost : IDisposable
             _capture.OnCursorPosition = OnCursorPosition;
             _capture.OnCursorShape = OnCursorShape;
             _capture.OnCaptureIteration = ApplyPendingBitrateFromCaptureLoop;
+            if (_audioCapture is not null)
+                _audioCapture.AudioFrameCaptured = OnAudioFrameCaptured;
         }
         catch
         {
@@ -245,6 +278,31 @@ public sealed class NativeStreamHost : IDisposable
     public long InjectorFailures => Interlocked.Read(ref _injectorFailures);
     public long LeaseReleases => Interlocked.Read(ref _leaseReleases);
     public long LeaseAllReleases => Interlocked.Read(ref _leaseAllReleases);
+
+    /// <summary>True when an <see cref="IAudioCaptureSource"/> is attached and feeding Ch3.</summary>
+    public bool AudioEnabled => _audioCapture is not null;
+
+    /// <summary>Number of captured audio frames received from the source.</summary>
+    public long AudioFramesCaptured => Interlocked.Read(ref _audioFramesCaptured);
+
+    /// <summary>Total per-session Ch3 audio datagrams sent (one per active audio-allowed session per frame).</summary>
+    public long AudioFramesSent => Interlocked.Read(ref _audioFramesSent);
+
+    /// <summary>Captured frames rejected before broadcast (invalid shape, oversize payload or serialization failure).</summary>
+    public long AudioFramesDropped => Interlocked.Read(ref _audioFramesDropped);
+
+    /// <summary>Last sequence number assigned to a captured audio frame.</summary>
+    public uint LastAudioSequence => Volatile.Read(ref _lastAudioSequence);
+
+    /// <summary>Codec of the most recently serialized audio frame, or null before the first frame.</summary>
+    public AudioCodec? CapturedAudioCodec
+    {
+        get
+        {
+            int value = Volatile.Read(ref _audioCodecValue);
+            return value < 0 ? null : (AudioCodec)value;
+        }
+    }
 
     public int ActiveSessionCount
     {
@@ -323,6 +381,19 @@ public sealed class NativeStreamHost : IDisposable
             _leaseStop.Set();
             throw;
         }
+
+        if (_audioCapture is not null)
+        {
+            try
+            {
+                _audioCapture.Start();
+            }
+            catch
+            {
+                // Audio capture failures (for example no sound card in a headless session) must never
+                // prevent the video/input stream from starting.
+            }
+        }
     }
 
     public void RegisterSession(uint sessionId, ReadOnlySpan<byte> sessionKey, HostSessionOptions options)
@@ -331,6 +402,10 @@ public sealed class NativeStreamHost : IDisposable
             throw new ArgumentNullException(nameof(options));
         if (options.LeaseTimeoutMs < 1)
             throw new ArgumentOutOfRangeException(nameof(options), "LeaseTimeoutMs must be positive.");
+        if (options.AudioCodec != AudioCodec.Pcm16 && options.AudioCodec != AudioCodec.ImaAdpcm)
+            throw new ArgumentOutOfRangeException(nameof(options), "AudioCodec must be Pcm16 or ImaAdpcm.");
+        if (options.SecurityMode != SessionSecurityMode.HmacAuthOnly && options.SecurityMode != SessionSecurityMode.Aes256Gcm)
+            throw new ArgumentOutOfRangeException(nameof(options), "SecurityMode must be HmacAuthOnly or Aes256Gcm.");
         if (_disposed)
             throw new ObjectDisposedException(nameof(NativeStreamHost));
         if (sessionKey.IsEmpty)
@@ -358,7 +433,7 @@ public sealed class NativeStreamHost : IDisposable
                     throw new ObjectDisposedException(nameof(NativeStreamHost));
                 // Register the key and swap the session under the same lock so a packet arriving
                 // concurrently can never reach the previous session with the new key.
-                _transport.RegisterSession(sessionId, sessionKey);
+                _transport.RegisterSession(sessionId, sessionKey, options.SecurityMode);
                 _sessions[sessionId] = session;
             }
         }
@@ -393,6 +468,29 @@ public sealed class NativeStreamHost : IDisposable
 
         _leaseStop.Set();
         _captureCts.Cancel();
+
+        // Stop and join the audio capture thread before the transport is torn down so a capture
+        // callback can never race SendToSession on a disposed socket.
+        IAudioCaptureSource? audioCapture = _audioCapture;
+        if (audioCapture is not null)
+        {
+            try
+            {
+                audioCapture.AudioFrameCaptured = null;
+            }
+            catch
+            {
+                // Ignore detach failures during teardown.
+            }
+            try
+            {
+                audioCapture.Dispose();
+            }
+            catch
+            {
+                // Ignore audio capture teardown errors.
+            }
+        }
 
         Task? captureTask = _captureTask;
         if (captureTask is not null)
@@ -609,6 +707,15 @@ public sealed class NativeStreamHost : IDisposable
             NativeHostCapabilities.InputLeaseAllRelease |
             NativeHostCapabilities.ControlFragmentation |
             NativeHostCapabilities.VideoFecXor;
+
+        if (_audioCapture is not null)
+        {
+            // Advertise only the single audio codec the attached capture source actually emits.
+            if (_audioCapture.Codec == AudioCodec.ImaAdpcm)
+                caps |= NativeHostCapabilities.AudioImaAdpcm;
+            else
+                caps |= NativeHostCapabilities.AudioPcm16;
+        }
 
         if (_capture.ActualCodec == VideoCodecKind.Hevc)
             caps |= NativeHostCapabilities.CodecHevc;
@@ -883,6 +990,85 @@ public sealed class NativeStreamHost : IDisposable
             {
                 session.KeyFrameShardFailed = true;
             }
+        }
+        targets.Clear();
+        return sent;
+    }
+
+    // ---------------------------------------------------------------------
+    // Ch3 Audio (capture thread -> stackalloc AudioPacketCodec -> active sessions)
+    // ---------------------------------------------------------------------
+
+    private void OnAudioFrameCaptured(ReadOnlySpan<byte> payload, AudioCodec codec, uint sampleRate, byte channels, byte frameDurationMs)
+    {
+        if (_disposed)
+            return;
+        try
+        {
+            Interlocked.Increment(ref _audioFramesCaptured);
+            if (payload.Length > MaxAudioCapturePayloadBytes || !AudioPacketCodec.AreValidFields(codec, sampleRate, channels, frameDurationMs))
+            {
+                Interlocked.Increment(ref _audioFramesDropped);
+                return;
+            }
+
+            long counter = Interlocked.Increment(ref _audioFrameCounter);
+            uint audioSeq = unchecked((uint)counter);
+            Span<byte> wire = stackalloc byte[PacketCodec.MaxEncryptedPayloadLength];
+            if (!AudioPacketCodec.TryWrite(wire, audioSeq, codec, sampleRate, channels, frameDurationMs, payload, out int length))
+            {
+                Interlocked.Increment(ref _audioFramesDropped);
+                return;
+            }
+            Volatile.Write(ref _lastAudioSequence, audioSeq);
+            Volatile.Write(ref _audioCodecValue, (int)codec);
+
+            int sent;
+            try
+            {
+                sent = BroadcastAudio(wire.Slice(0, length), codec);
+            }
+            catch
+            {
+                // A broadcast failure (e.g. a transient socket/auth error) must never escape into
+                // the WASAPI capture loop and abort audio capture.
+                Interlocked.Increment(ref _audioFramesDropped);
+                return;
+            }
+            if (sent > 0)
+                Interlocked.Add(ref _audioFramesSent, sent);
+        }
+        catch
+        {
+            // Defensive outer guard: no audio-processing fault may terminate the capture thread.
+            Interlocked.Increment(ref _audioFramesDropped);
+        }
+    }
+
+    private int BroadcastAudio(ReadOnlySpan<byte> payload, AudioCodec codec)
+    {
+        List<HostSession> targets = t_audioTargets ??= new List<HostSession>(4);
+        targets.Clear();
+        lock (_gate)
+        {
+            if (_disposed)
+                return 0;
+            foreach (HostSession session in _sessions.Values)
+            {
+                // Only sessions whose negotiated audio capability matches the advertised/captured
+                // codec receive this Ch3 frame.
+                if (session.Active && session.Options.AllowAudio && session.Options.AudioCodec == codec)
+                    targets.Add(session);
+            }
+        }
+
+        // Never hold _gate while calling SendToSession: Ch3 sends must not stall hello/lease/Ch1/Ch2.
+        int sent = 0;
+        for (int i = 0; i < targets.Count; i++)
+        {
+            HostSession session = targets[i];
+            if (_transport.SendToSession(session.SessionId, StreamChannel.Audio, payload))
+                sent++;
         }
         targets.Clear();
         return sent;

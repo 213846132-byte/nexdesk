@@ -6,6 +6,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Threading;
 
 namespace NexDesk.Stream.Core;
@@ -258,6 +259,14 @@ public sealed class UdpStreamTransport : IDisposable
     private readonly SourceEndpointCache _sourceCache;
     private readonly Dictionary<uint, SessionEntry> _sessions = new Dictionary<uint, SessionEntry>();
     private readonly object _sessionsGate = new object();
+    // Serializes client sequence allocation + authenticated packet write so concurrent senders
+    // (ABR feedback, ping, input, keyframe requests) cannot write GCM sequences out of order.
+    private readonly object _clientSendGate = new object();
+    // Tombs of every AES-256-GCM (SessionId, key fingerprint) pair ever registered on this
+    // transport instance. Cleared only on Dispose. Re-registering the same key for the same session
+    // would restart Sequence at 1 and reuse GCM nonces, so it is rejected outright.
+    private readonly List<(uint SessionId, byte[] Fingerprint)> _usedGcmKeys = new List<(uint SessionId, byte[])>();
+    private const int GcmKeyFingerprintBytes = 16;
     private readonly Thread _receiveThread;
     private readonly long _originTimestamp;
 
@@ -317,8 +326,12 @@ public sealed class UdpStreamTransport : IDisposable
         }
     }
 
-    /// <summary>Creates a client transport bound to an ephemeral local port and targeting <paramref name="remoteEndPoint"/>.</summary>
+    /// <summary>Creates a legacy HMAC-only client transport bound to an ephemeral local port and targeting <paramref name="remoteEndPoint"/>.</summary>
     public static UdpStreamTransport CreateClient(IPEndPoint remoteEndPoint, uint sessionId, ReadOnlySpan<byte> sessionKey, StreamPacketHandler? handler = null)
+        => CreateClient(remoteEndPoint, sessionId, sessionKey, SessionSecurityMode.HmacAuthOnly, handler);
+
+    /// <summary>Creates a client transport bound to an ephemeral local port and targeting <paramref name="remoteEndPoint"/>.</summary>
+    public static UdpStreamTransport CreateClient(IPEndPoint remoteEndPoint, uint sessionId, ReadOnlySpan<byte> sessionKey, SessionSecurityMode securityMode, StreamPacketHandler? handler = null)
     {
         if (remoteEndPoint is null)
             throw new ArgumentNullException(nameof(remoteEndPoint));
@@ -329,7 +342,7 @@ public sealed class UdpStreamTransport : IDisposable
         try
         {
             IPEndPoint sendTarget = NormalizeForSocket(remoteEndPoint, ipv6);
-            auth = new PacketAuthContext(sessionKey);
+            auth = new PacketAuthContext(sessionKey, securityMode, isHost: false);
             return new UdpStreamTransport(socket, ipv6, isHost: false, sessionId, auth, sendTarget, handler);
         }
         catch
@@ -344,6 +357,9 @@ public sealed class UdpStreamTransport : IDisposable
 
     /// <summary>True when the transport runs on an IPv6 dual-mode socket (false = IPv4 fallback).</summary>
     public bool IsDualModeIPv6 => _isDualModeIPv6;
+
+    /// <summary>Security mode used by this transport when it is a client (host sessions may mix modes).</summary>
+    public SessionSecurityMode SecurityMode => _clientAuth?.SecurityMode ?? SessionSecurityMode.HmacAuthOnly;
 
     public IPEndPoint LocalEndPoint { get; }
     public int LocalPort => LocalEndPoint.Port;
@@ -374,16 +390,21 @@ public sealed class UdpStreamTransport : IDisposable
     // ---------------------------------------------------------------------
 
     /// <summary>
-    /// Registers (or replaces) a host-side session key. Replacing or disposing zeroes and frees the
-    /// previous key's HMAC context. The peer endpoint and replay window start fresh per registration.
+    /// Registers (or replaces) a host-side session key using <paramref name="securityMode"/>
+    /// (default <see cref="SessionSecurityMode.HmacAuthOnly"/>). Replacing or disposing zeroes and
+    /// frees the previous key's auth context. The peer endpoint and replay window start fresh per
+    /// registration.
     /// </summary>
-    public void RegisterSession(uint sessionId, ReadOnlySpan<byte> sessionKey)
+    public void RegisterSession(uint sessionId, ReadOnlySpan<byte> sessionKey, SessionSecurityMode securityMode = SessionSecurityMode.HmacAuthOnly)
     {
         if (!_isHost)
             throw new InvalidOperationException("Sessions can only be registered on a host transport.");
         if (sessionKey.IsEmpty)
             throw new ArgumentException("Session key must not be empty.", nameof(sessionKey));
-        var auth = new PacketAuthContext(sessionKey);
+        byte[]? fingerprint = securityMode == SessionSecurityMode.Aes256Gcm
+            ? ComputeGcmKeyFingerprint(sessionKey)
+            : null;
+        var auth = new PacketAuthContext(sessionKey, securityMode, isHost: true);
         lock (_sessionsGate)
         {
             if (_disposed)
@@ -391,9 +412,61 @@ public sealed class UdpStreamTransport : IDisposable
                 auth.Dispose();
                 throw new ObjectDisposedException(nameof(UdpStreamTransport));
             }
+            if (fingerprint is not null)
+            {
+                for (int i = 0; i < _usedGcmKeys.Count; i++)
+                {
+                    (uint usedSessionId, byte[] usedFingerprint) = _usedGcmKeys[i];
+                    if (usedSessionId == sessionId && CryptographicOperations.FixedTimeEquals(usedFingerprint, fingerprint))
+                    {
+                        auth.Dispose();
+                        throw new InvalidOperationException(
+                            $"AES-256-GCM key for session 0x{sessionId:X8} was already registered on this transport; " +
+                            "reusing it would repeat GCM nonces. Register a fresh session key.");
+                    }
+                }
+            }
             if (_sessions.TryGetValue(sessionId, out SessionEntry? old))
                 old.Auth.Dispose();
             _sessions[sessionId] = new SessionEntry { Auth = auth };
+            if (fingerprint is not null)
+                _usedGcmKeys.Add((sessionId, fingerprint));
+        }
+    }
+
+    private static byte[] ComputeGcmKeyFingerprint(ReadOnlySpan<byte> sessionKey)
+    {
+        Span<byte> hash = stackalloc byte[32];
+        SHA256.HashData(sessionKey, hash);
+        byte[] fingerprint = hash.Slice(0, GcmKeyFingerprintBytes).ToArray();
+        CryptographicOperations.ZeroMemory(hash);
+        return fingerprint;
+    }
+
+    // Strictly monotonic 32-bit wire sequence. In AES-256-GCM mode the sequence is part of the
+    // nonce, so wrapping past uint.MaxValue must refuse to send instead of reusing nonces.
+    private static bool TryNextSequence(ref long counter, bool rejectWrap, out uint sequence)
+    {
+        long next = Interlocked.Increment(ref counter);
+        if (next > uint.MaxValue && rejectWrap)
+        {
+            sequence = 0;
+            return false;
+        }
+        sequence = unchecked((uint)next);
+        return true;
+    }
+
+    /// <summary>Test hook: sets the raw client outgoing counter value (the next send increments it).</summary>
+    internal void SetClientOutgoingSequenceForTest(long counterValue) => Interlocked.Exchange(ref _clientSequence, counterValue);
+
+    /// <summary>Test hook: sets the raw per-session host outgoing counter value (the next send increments it).</summary>
+    internal void SetSessionOutgoingSequenceForTest(uint sessionId, long counterValue)
+    {
+        lock (_sessionsGate)
+        {
+            if (_sessions.TryGetValue(sessionId, out SessionEntry? entry))
+                Interlocked.Exchange(ref entry.OutgoingSequence, counterValue);
         }
     }
 
@@ -442,10 +515,16 @@ public sealed class UdpStreamTransport : IDisposable
             return false;
         if (_clientRemote is null || _clientAuth is null)
             return false;
-        if (payload.Length > PacketCodec.MaxPayloadLength)
+        if (payload.Length > _clientAuth.MaxPayloadLength)
             throw new ArgumentOutOfRangeException(nameof(payload));
-        uint sequence = unchecked((uint)Interlocked.Increment(ref _clientSequence));
-        return SendPacketCore(_clientRemote, _clientAuth, _clientSessionId, sequence, channel, payload, flags);
+        lock (_clientSendGate)
+        {
+            if (_disposed)
+                return false;
+            if (!TryNextSequence(ref _clientSequence, _clientAuth.IsEncrypted, out uint sequence))
+                return false;
+            return SendPacketCore(_clientRemote, _clientAuth, _clientSessionId, sequence, channel, payload, flags);
+        }
     }
 
     /// <summary>
@@ -470,8 +549,11 @@ public sealed class UdpStreamTransport : IDisposable
             {
                 if (!_sessions.TryGetValue(sessionId, out SessionEntry? entry) || entry.Peer is null)
                     return false;
+                if (payload.Length > entry.Auth.MaxPayloadLength)
+                    throw new ArgumentOutOfRangeException(nameof(payload));
                 target = entry.Peer;
-                uint sequence = unchecked((uint)Interlocked.Increment(ref entry.OutgoingSequence));
+                if (!TryNextSequence(ref entry.OutgoingSequence, entry.Auth.IsEncrypted, out uint sequence))
+                    return false;
                 var header = new PacketHeader
                 {
                     Channel = channel,
@@ -697,15 +779,23 @@ public sealed class UdpStreamTransport : IDisposable
                     // A malformed datagram must never terminate the receive loop.
                     Interlocked.Increment(ref _rejectedPackets);
                 }
+                finally
+                {
+                    // The handler has finished with the datagram: wipe any decrypted GCM plaintext
+                    // (or stale ciphertext) from the receive scratch before the next recvfrom.
+                    if (received > 0)
+                        buffer.AsSpan(0, received).Clear();
+                }
             }
         }
         finally
         {
+            Array.Clear(buffer, 0, buffer.Length);
             ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 
-    private void HandleDatagram(ReadOnlySpan<byte> packet)
+    private void HandleDatagram(Span<byte> packet)
     {
         IPAddress displayAddress = _sourceCache.DisplayAddress;
         int remotePort = _sourceCache.Port;
@@ -914,6 +1004,9 @@ public sealed class UdpStreamTransport : IDisposable
             foreach (KeyValuePair<uint, SessionEntry> pair in _sessions)
                 pair.Value.Auth.Dispose();
             _sessions.Clear();
+            for (int i = 0; i < _usedGcmKeys.Count; i++)
+                CryptographicOperations.ZeroMemory(_usedGcmKeys[i].Fingerprint);
+            _usedGcmKeys.Clear();
         }
         _clientAuth?.Dispose();
     }

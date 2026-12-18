@@ -23,6 +23,16 @@ public static class PacketCodec
     /// <summary>Maximum channel payload accepted by the protocol (1400 bytes).</summary>
     public const int MaxPayloadLength = 1400;
 
+    /// <summary>Full AES-256-GCM authentication tag length in bytes appended after the ciphertext.</summary>
+    public const int GcmTagLength = 16;
+
+    /// <summary>
+    /// Maximum plaintext payload of an AES-256-GCM encrypted packet (1400 - 16 = 1384 bytes): the
+    /// 16-byte trailing GCM tag shares the 1400-byte wire payload budget, so the full datagram still
+    /// fits <see cref="MaxPacketSize"/> (28 + 1384 + 16 = 1428 bytes).
+    /// </summary>
+    public const int MaxEncryptedPayloadLength = MaxPayloadLength - GcmTagLength;
+
     /// <summary>Maximum full datagram size (28 + 1400 = 1428 bytes).</summary>
     public const int MaxPacketSize = HeaderSize + MaxPayloadLength;
 
@@ -177,6 +187,8 @@ public static class PacketCodec
 
     internal static int WritePacketCore(Span<byte> destination, in PacketHeader header, ReadOnlySpan<byte> payload, HMACSHA256 hmac)
     {
+        if ((header.Flags & PacketFlags.Encrypted) != 0)
+            throw new ArgumentException("The Encrypted flag is reserved for AES-256-GCM sessions.", nameof(header));
         int total = HeaderSize + payload.Length;
         if (destination.Length < total)
             throw new ArgumentException($"Destination buffer ({destination.Length}) is smaller than the packet ({total}).", nameof(destination));
@@ -198,8 +210,12 @@ public static class PacketCodec
         out PacketHeader header,
         out ReadOnlySpan<byte> payload)
     {
-        header = parsed;
+        header = default;
         payload = default;
+        // Bare HMAC packets must never carry the Encrypted flag (blocks forged HMAC+Encrypted hybrids
+        // that would otherwise look like a GCM packet to a downgrade check).
+        if ((parsed.Flags & PacketFlags.Encrypted) != 0)
+            return false;
 
         Span<byte> computed = stackalloc byte[PacketHeader.AuthTagSize];
         ComputeTag(
@@ -212,10 +228,10 @@ public static class PacketCodec
         BinaryPrimitives.WriteUInt64LittleEndian(received, parsed.AuthTag);
         if (!CryptographicOperations.FixedTimeEquals(computed, received))
         {
-            header = default;
             return false;
         }
 
+        header = parsed;
         payload = packet.Slice(HeaderSize, parsed.PayloadLength);
         return true;
     }
