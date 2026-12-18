@@ -17,6 +17,7 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="2.5.6" PrivateAssets="all" />
     <ProjectReference Include="../NexDesk.Stream.Core/NexDesk.Stream.Core.csproj" />
     <ProjectReference Include="../NexDesk.Stream.Host/NexDesk.Stream.Host.csproj" />
+    <ProjectReference Include="../NexDesk.Stream.Viewer/NexDesk.Stream.Viewer.csproj" />
   </ItemGroup>
 
 </Project>

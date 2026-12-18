@@ -9,9 +9,9 @@
   },
   "targetFramework": "net6.0-windows",
   "sdkVersion": "6.0.428",
-  "currentMilestone": "M2",
-  "currentWorkPackage": "WP-04",
-  "updatedAt": "2026-12-19T00:37:30+08:00",
+  "currentMilestone": "M3",
+  "currentWorkPackage": "WP-06",
+  "updatedAt": "2026-12-19T03:09:00+08:00",
   "quotaPause": {
     "active": false,
     "pausedAt": null,
@@ -51,7 +51,7 @@
       "taskId": "node:delegated-task:command%3Amcp%3Aa8f9f809-b56b-44e0-ae1d-aea453a75ade%3Adelegate-task%3Ae7568e8b-8996-4d45-88dc-c05e9be6ca3e",
       "reviewStatus": "passed",
       "reviewTaskId": "node:delegated-task:command%3Amcp%3Aa8a5cafa-4512-4dd9-9b09-658fc9fb4abe%3Adelegate-task%3A4f8b79dd-3493-44cc-a509-a40962845bd6",
-      "commit": "pending-m1-commit",
+      "commit": "114860e",
       "metrics": {
         "testsPassed": "158/158",
         "gpu": "AMD Radeon RX 9060 XT",
@@ -72,7 +72,7 @@
       "taskId": "node:delegated-task:command%3Amcp%3Aa8a5cafa-4512-4dd9-9b09-658fc9fb4abe%3Adelegate-task%3Acc5841fe-4cad-4a58-b9df-b98206b775a4",
       "reviewStatus": "passed",
       "reviewTaskId": "node:delegated-task:command%3Amcp%3Aa8a5cafa-4512-4dd9-9b09-658fc9fb4abe%3Adelegate-task%3A4f8b79dd-3493-44cc-a509-a40962845bd6",
-      "commit": "pending-m1-commit",
+      "commit": "114860e",
       "metrics": {
         "testsPassed": "158/158",
         "helloHandshakeUs": 366.2,
@@ -85,29 +85,44 @@
       "id": "WP-04",
       "milestone": "M2",
       "title": "NexDesk.Stream.Viewer 原生 Win32 + D3D11 零拷贝硬解渲染与悬浮 HUD",
-      "status": "in_progress",
-      "taskId": null,
-      "reviewStatus": "pending",
-      "reviewTaskId": null,
-      "commit": null,
-      "metrics": {}
+      "status": "done",
+      "taskId": "node:delegated-task:command%3Amcp%3Aa8a5cafa-4512-4dd9-9b09-658fc9fb4abe%3Adelegate-task%3A617d7c43-ebe9-4271-a511-4b02ebecde6e",
+      "reviewStatus": "passed",
+      "reviewTaskId": "node:delegated-task:command%3Amcp%3A6820f74a-6b59-4ba6-81b3-6b4cddc754a8%3Adelegate-task%3Aa68a839f-8c98-4961-a732-5d82782ecb3e",
+      "commit": "pending-m2-commit",
+      "metrics": {
+        "testsPassed": "270/270 (non-encoder-bench)",
+        "h264DecodeP50Ms": 0.355,
+        "h264RenderP50Ms": 0.106,
+        "hevc120FpsDecodeP50Ms": 0.332,
+        "hevc120FpsRenderP50Ms": 0.096,
+        "hevc120FpsEndToEndP50Ms": 0.987,
+        "hevc120FpsEndToEndP99Ms": 1.506
+      }
     },
     {
       "id": "WP-05",
       "milestone": "M2",
       "title": "NexDesk.Stream.Viewer WH_KEYBOARD_LL 全局键鼠接管、Raw Input 与硬件光标",
-      "status": "pending",
-      "taskId": null,
-      "reviewStatus": "pending",
-      "reviewTaskId": null,
-      "commit": null,
-      "metrics": {}
+      "status": "done",
+      "taskId": "node:delegated-task:command%3Amcp%3A6820f74a-6b59-4ba6-81b3-6b4cddc754a8%3Adelegate-task%3A69abb789-23f1-47af-8d69-6d48cac00d74",
+      "reviewStatus": "passed",
+      "reviewTaskId": "node:delegated-task:command%3Amcp%3A6820f74a-6b59-4ba6-81b3-6b4cddc754a8%3Adelegate-task%3Aa68a839f-8c98-4961-a732-5d82782ecb3e",
+      "commit": "pending-m2-commit",
+      "metrics": {
+        "viewerAllTestsPassed": "124/124",
+        "nonGpuBenchTestsPassed": "270/270",
+        "gdiLeakAfter200CursorRotations": 0,
+        "inputEndToEnd200PktP50Us": 36.6,
+        "inputEndToEnd200PktP99Us": 97.7,
+        "hookCallbackUnder200msBlockMs": "< 5ms"
+      }
     },
     {
       "id": "WP-06",
       "milestone": "M3",
       "title": "低延迟 UDP 音频（WASAPI 采集/播放 + 抖动缓冲）",
-      "status": "pending",
+      "status": "in_progress",
       "taskId": null,
       "reviewStatus": "pending",
       "reviewTaskId": null,

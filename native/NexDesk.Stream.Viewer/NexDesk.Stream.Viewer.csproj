@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net6.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <RootNamespace>NexDesk.Stream.Viewer</RootNamespace>
+    <AssemblyName>NexDesk.Stream.Viewer</AssemblyName>
+    <Version>0.3.0</Version>
+    <Authors>NexDesk</Authors>
+    <Description>NexDesk Route-B native viewer engine: Win32/WinForms window, D3D11 zero-copy Media Foundation hardware H.264/HEVC decoder, video-processor BGRA presentation with FlipDiscard/AllowTearing swap chain, UDP viewer client session and lightweight floating HUD.</Description>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="NexDesk.Stream.Tests" />
+    <PackageReference Include="Vortice.Direct3D11" Version="2.4.2" />
+    <PackageReference Include="Vortice.DXGI" Version="2.4.2" />
+    <PackageReference Include="Vortice.MediaFoundation" Version="2.4.2" />
+    <ProjectReference Include="../NexDesk.Stream.Core/NexDesk.Stream.Core.csproj" />
+  </ItemGroup>
+
+</Project>
