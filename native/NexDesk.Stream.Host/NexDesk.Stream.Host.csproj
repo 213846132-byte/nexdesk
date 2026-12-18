@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>NexDesk.Stream.Host</RootNamespace>
+    <AssemblyName>NexDesk.Stream.Host</AssemblyName>
+    <Version>0.3.0</Version>
+    <Authors>NexDesk</Authors>
+    <Description>NexDesk Route-B native host engine and standalone UDP streaming host CLI: DXGI desktop capture, fixed NV12 GPU surface pool, hardware low-latency H.264/HEVC encoder, hardware cursor capture, direct SendInput injection and UDP/FEC streaming.</Description>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="NexDesk.Stream.Tests" />
+    <PackageReference Include="Vortice.Direct3D11" Version="2.4.2" />
+    <PackageReference Include="Vortice.DXGI" Version="2.4.2" />
+    <PackageReference Include="Vortice.MediaFoundation" Version="2.4.2" />
+    <ProjectReference Include="../NexDesk.Stream.Core/NexDesk.Stream.Core.csproj" />
+  </ItemGroup>
+
+</Project>
