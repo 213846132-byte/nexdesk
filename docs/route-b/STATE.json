@@ -1,0 +1,135 @@
+{
+  "project": "NexDesk Route-B Native Streaming",
+  "route": "B",
+  "workerModel": {
+    "providerInstanceId": "opencode",
+    "model": "opencode-go/deepseek-v4.1-flash",
+    "defaultVariant": "high",
+    "reviewVariant": "max"
+  },
+  "targetFramework": "net6.0-windows",
+  "sdkVersion": "6.0.428",
+  "currentMilestone": "M1",
+  "currentWorkPackage": "WP-02",
+  "updatedAt": "2026-12-18T23:07:00+08:00",
+  "quotaPause": {
+    "active": false,
+    "pausedAt": null,
+    "resumeAt": null,
+    "scheduledTaskId": null,
+    "workPackage": null,
+    "reason": null,
+    "pauseCount": 0
+  },
+  "workPackages": [
+    {
+      "id": "WP-01",
+      "milestone": "M0",
+      "title": "NexDesk.Stream.Core 二进制协议、4通道复用、UDP/FEC 与基准测试",
+      "status": "done",
+      "taskId": "node:delegated-task:command%3Amcp%3Aa8f9f809-b56b-44e0-ae1d-aea453a75ade%3Adelegate-task%3A37f0a3da-9a0f-41b4-b63c-8bc816f6afe9",
+      "reviewStatus": "passed",
+      "reviewTaskId": "node:delegated-task:command%3Amcp%3Aa8f9f809-b56b-44e0-ae1d-aea453a75ade%3Adelegate-task%3A55762f87-5278-4474-9c5f-f42e8636dd56",
+      "commit": "pending-local-commit",
+      "metrics": {
+        "testsPassed": "113/113",
+        "hotPathSendAllocBytesPerPkt": 0.0,
+        "hotPathRecvAllocBytesPerPkt": 0.0,
+        "inputLoopbackRttP50Us": 67,
+        "inputLoopbackRttP99Us": 118,
+        "video64kLoopbackP50Us": 1070,
+        "video64kLoopbackP99Us": 1454,
+        "video64kThroughputMiBps": 44.12,
+        "fec1_5Mb20PctLossRecovery": "328/328 (100% byte-exact)"
+      }
+    },
+    {
+      "id": "WP-02",
+      "milestone": "M1",
+      "title": "NexDesk.Stream.Host DXGI 采集、固定显存池与硬件低延迟编码",
+      "status": "pending",
+      "taskId": null,
+      "reviewStatus": "pending",
+      "reviewTaskId": null,
+      "commit": null,
+      "metrics": {}
+    },
+    {
+      "id": "WP-03",
+      "milestone": "M1",
+      "title": "NexDesk.Stream.Host 独立光标同步与原生直连 SendInput 注入",
+      "status": "pending",
+      "taskId": null,
+      "reviewStatus": "pending",
+      "reviewTaskId": null,
+      "commit": null,
+      "metrics": {}
+    },
+    {
+      "id": "WP-04",
+      "milestone": "M2",
+      "title": "NexDesk.Stream.Viewer 原生 Win32 + D3D11 零拷贝硬解渲染与悬浮 HUD",
+      "status": "pending",
+      "taskId": null,
+      "reviewStatus": "pending",
+      "reviewTaskId": null,
+      "commit": null,
+      "metrics": {}
+    },
+    {
+      "id": "WP-05",
+      "milestone": "M2",
+      "title": "NexDesk.Stream.Viewer WH_KEYBOARD_LL 全局键鼠接管、Raw Input 与硬件光标",
+      "status": "pending",
+      "taskId": null,
+      "reviewStatus": "pending",
+      "reviewTaskId": null,
+      "commit": null,
+      "metrics": {}
+    },
+    {
+      "id": "WP-06",
+      "milestone": "M3",
+      "title": "低延迟 UDP 音频（WASAPI 采集/播放 + 抖动缓冲）",
+      "status": "pending",
+      "taskId": null,
+      "reviewStatus": "pending",
+      "reviewTaskId": null,
+      "commit": null,
+      "metrics": {}
+    },
+    {
+      "id": "WP-07",
+      "milestone": "M3",
+      "title": "动态码率拥塞控制（ABR）与会话负载加密加固",
+      "status": "pending",
+      "taskId": null,
+      "reviewStatus": "pending",
+      "reviewTaskId": null,
+      "commit": null,
+      "metrics": {}
+    },
+    {
+      "id": "WP-08",
+      "milestone": "M4",
+      "title": "信令/Agent/Gateway/NexDesk.App 无缝接入一键原生串流",
+      "status": "pending",
+      "taskId": null,
+      "reviewStatus": "pending",
+      "reviewTaskId": null,
+      "commit": null,
+      "metrics": {}
+    },
+    {
+      "id": "WP-09",
+      "milestone": "M4",
+      "title": "CI/打包集成、狗头人↔阿瑟瑞克双机实测验收与发版",
+      "status": "pending",
+      "taskId": null,
+      "reviewStatus": "pending",
+      "reviewTaskId": null,
+      "commit": null,
+      "metrics": {}
+    }
+  ]
+}

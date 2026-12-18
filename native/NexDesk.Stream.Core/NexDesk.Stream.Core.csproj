@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net6.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>NexDesk.Stream.Core</RootNamespace>
+    <AssemblyName>NexDesk.Stream.Core</AssemblyName>
+    <Version>0.3.0</Version>
+    <Authors>NexDesk</Authors>
+    <Description>NexDesk Route-B native low-latency streaming kernel: binary framing, HMAC auth, control/input/video/audio channels, XOR FEC and pooled UDP transport.</Description>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+</Project>
