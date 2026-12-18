@@ -87,7 +87,7 @@ namespace NexDesk.WinBridge.Commands
                     if (args.GetArrayLength() != 4 || args[0].GetString() != "--owner" || args[2].GetString() != "--events")
                         throw new UsageException("Invalid input-state arguments.");
                     StatefulInput.Apply(args[1].GetString(), args[3].GetString());
-                    WriteSuccess(id, "{\"ok\":true}");
+                    WriteSuccess(id, JsonSerializer.Serialize(new { ok = true, capabilities = new { relativeMove = true, xButtons = true } }));
                     return;
                 }
 

@@ -112,6 +112,8 @@ const gatewayApi = new GatewayApi();
 function formatTransportBadge(session: ActiveSessionView): { label: string; tone: 'cyan' | 'blue' | 'amber' } {
   const rtt = typeof session.directRttMs === 'number' ? ` · ${session.directRttMs}ms` : '';
   switch (session.transport) {
+    case 'direct-tcp':
+      return { label: `TCP 直连${rtt}`, tone: 'cyan' };
     case 'direct-ipv6':
       return { label: `IPv6 直连${rtt}`, tone: 'cyan' };
     case 'direct-lan':

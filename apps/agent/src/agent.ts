@@ -102,6 +102,7 @@ interface ActiveSessionState {
   connectedAt: number;
   scopes: PermissionScope[];
   isAssistSession?: boolean;
+  ownedGrant?: boolean;
 }
 
 function emptyStreamCapabilities(): StreamCapabilities {
@@ -1073,6 +1074,7 @@ export class NexDeskAgent {
       return;
     }
     this.activeSessions.set(frame.sessionId, {
+      ownedGrant: this.mode === 'owned',
       sessionId: frame.sessionId,
       controllerId: frame.controllerId,
       label: frame.controllerLabel,
@@ -1484,6 +1486,7 @@ export class NexDeskAgent {
         grantedScopes,
         isAi: [frame.actor, controllerId, controllerLabel].some((actor) => actor !== undefined && isAiActor(actor)),
         allowConfirmBypass: controllerId === undefined,
+        ownedAudio: this.activeSessions.get(frame.sessionId)?.ownedGrant === true,
         audioControllerLabel: this.activeSessions.get(frame.sessionId)?.label,
       });
       return {

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 
 import {
-  SYSTEM_AUDIO_MAX_READ_BYTES,
+  systemAudioReadLimit,
   type SystemAudioReadResult,
   type SystemAudioStreamParams,
 } from '@nexdesk/protocol';
@@ -14,7 +14,6 @@ type EndReason = Extract<SystemAudioReadResult, { state: 'ended' }>['reason'];
 const IDLE_MS = 4_000;
 const APPROVAL_MS = 22_000;
 const SHARE_MS = 5 * 60_000;
-const MAX_QUEUE_BYTES = SYSTEM_AUDIO_MAX_READ_BYTES * 2;
 
 export interface SystemAudioProcess {
   closed: Promise<EndReason>;
@@ -26,8 +25,10 @@ export interface SystemAudioSink {
   pcm(bytes: Buffer): void;
 }
 
-export function spawnSystemAudio(executable: string, controller: string, sink: SystemAudioSink): SystemAudioProcess {
-  const child = spawn(executable, ['audio-loopback', '--controller', controller], {
+export function spawnSystemAudio(executable: string, controller: string, sink: SystemAudioSink, owned = false, highRate = false): SystemAudioProcess {
+  const limit = systemAudioReadLimit(highRate ? 48000 : 24000);
+  const child = spawn(executable, ['audio-loopback', '--controller', controller,
+    ...(owned ? ['--mode', 'owned'] : []), ...(highRate ? ['--rate', '48000'] : [])], {
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'ignore'],
   });
@@ -36,7 +37,7 @@ export function spawnSystemAudio(executable: string, controller: string, sink: S
   let stopping = false;
   const lines = createInterface({ input: child.stdout });
   lines.on('line', (line) => {
-    if (stopping || line.length > SYSTEM_AUDIO_MAX_READ_BYTES * 2) return;
+    if (stopping || line.length > limit * 2) return;
     try {
       const payload = JSON.parse(line);
       if (payload.event === 'ready') {
@@ -73,6 +74,7 @@ export function spawnSystemAudio(executable: string, controller: string, sink: S
 }
 
 interface Lease {
+  limit: number;
   sessionId: string;
   streamId: string;
   process?: SystemAudioProcess;
@@ -87,16 +89,17 @@ export class SystemAudioSessions {
   private closing?: Promise<EndReason>;
   private readonly ended = new Map<string, { streamId: string; reason: EndReason }>();
 
-  constructor(private readonly bridge: DesktopBridge, private readonly idleMs = IDLE_MS) {}
+  constructor(private readonly bridge: DesktopBridge, private readonly idleMs = IDLE_MS,
+    private readonly shareMs = SHARE_MS) {}
 
   async available(): Promise<boolean> {
     return Boolean(this.bridge.startSystemAudio &&
       await this.bridge.supportsSystemAudio?.().catch(() => false));
   }
 
-  start(sessionId: string, controller: string): SystemAudioStreamParams | undefined {
+  start(sessionId: string, controller: string, owned = false, highRate = false): SystemAudioStreamParams | undefined {
     if (this.lease || this.closing || !this.bridge.startSystemAudio) return undefined;
-    const lease: Lease = { sessionId, streamId: randomUUID(), playing: false, pcm: Buffer.alloc(0) };
+    const lease: Lease = { limit: systemAudioReadLimit(highRate ? 48000 : 24000), sessionId, streamId: randomUUID(), playing: false, pcm: Buffer.alloc(0) };
     this.ended.delete(sessionId);
     this.lease = lease;
     this.setDeadline(lease, APPROVAL_MS);
@@ -105,21 +108,22 @@ export class SystemAudioSessions {
         ready: () => {
           if (this.lease !== lease || lease.playing) return;
           lease.playing = true;
-          this.setDeadline(lease, SHARE_MS);
+          if (owned) clearTimeout(lease.deadline);
+          else this.setDeadline(lease, this.shareMs);
         },
         pcm: (bytes) => {
           if (this.lease !== lease || !lease.playing || bytes.length % 2 ||
-              !bytes.length || bytes.length > SYSTEM_AUDIO_MAX_READ_BYTES) return;
-          const tail = lease.pcm.subarray(Math.max(0, lease.pcm.length + bytes.length - MAX_QUEUE_BYTES));
+              !bytes.length || bytes.length > lease.limit) return;
+          const tail = lease.pcm.subarray(Math.max(0, lease.pcm.length + bytes.length - lease.limit));
           lease.pcm = Buffer.concat([tail, bytes]);
         },
-      });
+      }, owned, highRate);
       void lease.process.closed.then((reason) => this.finish(lease, reason));
     } catch {
       this.finish(lease, 'unavailable');
     }
     if (this.lease === lease) this.refreshIdle(lease);
-    return { streamId: lease.streamId };
+    return { streamId: lease.streamId, ...(highRate ? { sampleRate: 48000 as const } : {}) };
   }
 
   read(sessionId: string, streamId: string): SystemAudioReadResult {
@@ -131,7 +135,7 @@ export class SystemAudioSessions {
     this.refreshIdle(lease);
     if (!lease.playing) return { state: 'pending' };
     // Prefer recent playback when a congested route falls behind.
-    const pcmBase64 = lease.pcm.subarray(-SYSTEM_AUDIO_MAX_READ_BYTES).toString('base64');
+    const pcmBase64 = lease.pcm.subarray(-lease.limit).toString('base64');
     lease.pcm = Buffer.alloc(0);
     return { state: 'playing', pcmBase64 };
   }

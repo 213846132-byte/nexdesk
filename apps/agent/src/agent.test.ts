@@ -179,7 +179,9 @@ class AudioBridge extends MockBridge {
   stops = 0;
   async supportsSystemAudio() { return true; }
 
-  startSystemAudio(_label: string, sink: SystemAudioSink): SystemAudioProcess {
+  owned = false;
+  startSystemAudio(_label: string, sink: SystemAudioSink, owned = false): SystemAudioProcess {
+    this.owned = owned;
     this.sink = sink;
     return {
       closed: new Promise((resolve) => { this.finish = resolve; }),
@@ -190,6 +192,19 @@ class AudioBridge extends MockBridge {
     };
   }
 }
+
+test('48 kHz keeps the latest 120 ms of PCM', async () => {
+  const bridge = new AudioBridge();
+  const executor = makeExecutor({ bridge, mode: 'owned' });
+  const session = makeContext({ grantedScopes: ['view_screen'], audioControllerLabel: 'Test' });
+  const stream = await executor.execute('audio.start', { sampleRate: 48000 }, session);
+  bridge.sink!.ready();
+  bridge.sink!.pcm(Buffer.alloc(200, 1));
+  bridge.sink!.pcm(Buffer.alloc(11520, 2));
+  assert.deepEqual(await executor.execute('audio.read', stream, session),
+    { state: 'playing', pcmBase64: Buffer.alloc(11520, 2).toString('base64') });
+  await executor.execute('audio.stop', stream, session);
+});
 
 test('系统音频独立授权、隔离会话、丢弃旧数据和错误停止令牌', async () => {
   const bridge = new AudioBridge();
@@ -730,7 +745,33 @@ test('已过期直连令牌和 session.closed 关闭已认证连接', { timeout:
   await closed;
 });
 
-test('已认证的直连仍须等待被控端批准，并在会话关闭时释放音频', { timeout: 6_000 }, async t => {
+test('only owned playback survives the sharing deadline, idle cleanup remains active', async () => {
+  for (const owned of [false, true]) {
+    const bridge = new AudioBridge();
+    const audio = new SystemAudioSessions(bridge, 4000, 15);
+    const { streamId } = audio.start('session', 'host', owned)!;
+    bridge.sink!.ready();
+    await delay(40);
+    assert.deepEqual(audio.read('session', streamId), owned
+      ? { state: 'playing', pcmBase64: '' } : { state: 'ended', reason: 'expired' });
+    audio.release('session');
+    assert.equal(bridge.stops, 1);
+  }
+});
+
+test('assist and unmarked sessions cannot request owned audio via RPC parameters', async () => {
+  for (const mode of ['owned', 'assist'] as const) {
+    const bridge = new AudioBridge();
+    const executor = makeExecutor({ bridge, mode });
+    const ctx = makeContext({ grantedScopes: ['view_screen'], audioControllerLabel: 'Test' });
+    const stream = await executor.execute('audio.start', { ...{ mode: 'owned' }, sampleRate: 48000 }, ctx);
+    assert.equal(bridge.owned, false);
+    assert.deepEqual(await executor.execute('audio.read', stream, ctx), { state: 'pending' });
+    await executor.execute('audio.stop', stream, ctx);
+  }
+});
+
+test('自有直连免确认，并在会话关闭时释放音频', { timeout: 6_000 }, async t => {
   const bridge = new AudioBridge();
   const { agent, socket: signaling } = await startTestAgent(t, { mode: 'owned', bridge });
   const grant: Frame<'session.direct_grant'> = {
@@ -758,6 +799,7 @@ test('已认证的直连仍须等待被控端批准，并在会话关闭时释�
   }
 
   const stream = await call('audio.start', {}) as { streamId: string };
+  assert.equal(bridge.owned, true);
   assert.deepEqual(await call('audio.read', stream), { state: 'pending' });
   bridge.sink?.ready();
   bridge.sink?.pcm(Buffer.from([0, 128]));

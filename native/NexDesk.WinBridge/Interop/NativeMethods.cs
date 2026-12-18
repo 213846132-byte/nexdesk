@@ -189,6 +189,8 @@ namespace NexDesk.WinBridge.Interop
         public const uint InputMouse = 0;
         public const uint InputKeyboard = 1;
 
+        public const uint MouseEventXDown = 0x0080;
+        public const uint MouseEventXUp = 0x0100;
         public const uint MouseEventMove = 0x0001;
         public const uint MouseEventLeftDown = 0x0002;
         public const uint MouseEventLeftUp = 0x0004;

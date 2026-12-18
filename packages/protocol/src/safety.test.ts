@@ -1,5 +1,5 @@
 import test from 'node:test';
-import { readVideoHeader } from './messages.js';
+import { isDesktopInputEvent, readVideoHeader } from './messages.js';
 import assert from 'node:assert/strict';
 import {
   assessCommandRisk,
@@ -57,4 +57,17 @@ test('video RPC scope and NXV1 header match the wire format', () => {
 test('formatHostForUrl wraps IPv6', () => {
   assert.equal(formatHostForUrl('2001:db8::1'), '[2001:db8::1]');
   assert.equal(formatHostForUrl('127.0.0.1'), '127.0.0.1');
+});
+
+test('game input keeps absolute coordinates paired and deltas bounded', () => {
+  for (const button of ['left', 'middle', 'right', 'x1', 'x2']) {
+    const press = { kind: 'button', button, down: true };
+    assert.ok(isDesktopInputEvent(press));
+    assert.ok(isDesktopInputEvent({ ...press, x: -12, y: 32 }));
+    assert.ok(!isDesktopInputEvent({ ...press, x: 12 }));
+  }
+  assert.ok(isDesktopInputEvent({ kind: 'move_rel', dx: -4096, dy: 4096 }));
+  for (const dx of [undefined, null, '1', 0.25, NaN, Infinity, -4097, 4097])
+    assert.ok(!isDesktopInputEvent({ kind: 'move_rel', dx, dy: 0 }));
+  assert.ok(!isDesktopInputEvent({ kind: 'button', button: 'x3', down: true }));
 });

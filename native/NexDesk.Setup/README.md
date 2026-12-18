@@ -1,6 +1,6 @@
 # NexDesk Windows 安装与更新
 
-从 [NexDesk 官方发行页](https://github.com/213846132-byte/nexdesk/releases) 下载并运行 **NexDesk.Setup.exe**。安装版使用原生 Windows x64、Windows 10 1809 或更新版本，以及 Microsoft Edge WebView2 Evergreen Runtime。首次安装后点「打开 NexDesk」。后续可从 NexDesk 托盘的「安装与更新」进入，也可在 Windows 已安装的应用中卸载。
+从 [NexDesk 官方发行页](https://github.com/sldgtr/nexdesk/releases) 下载并运行 **NexDesk.Setup.exe**。安装版使用原生 Windows x64、Windows 10 1809 或更新版本，以及 Microsoft Edge WebView2 Evergreen Runtime。首次安装后点「打开 NexDesk」。后续可从 NexDesk 托盘的「安装与更新」进入，也可在 Windows 已安装的应用中卸载。
 
 「修复」重新下载当前版本。更新检查在已安装的 NexDesk 启动后自动进行，连续运行时每天检查一次。安装器会在下载程序包前询问，校验通过后提示从托盘退出客户端，再切换程序文件。切换和注册失败时恢复原版本，断电等中断会在下次维护时恢复。账号、设备身份、WebView2 数据和其他用户配置留在原来的用户目录。
 

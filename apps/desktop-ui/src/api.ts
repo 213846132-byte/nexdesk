@@ -21,7 +21,7 @@ function resolveDefaultGatewayUrl(): string {
 
 export const DEFAULT_GATEWAY_URL = resolveDefaultGatewayUrl();
 
-export type TransportKind = 'relay' | 'direct-ipv6' | 'direct-lan' | 'direct-mesh' | 'direct-rtc';
+export type TransportKind = 'relay' | 'direct-tcp' | 'direct-ipv6' | 'direct-lan' | 'direct-mesh' | 'direct-rtc';
 
 export interface ActiveSessionView {
   mode?: 'owned' | 'assist';
@@ -432,7 +432,15 @@ export class GatewayApi {
   }
 
   openInput(sessionId: string): WebSocket {
-    const url = new URL(`/api/sessions/${encodeURIComponent(sessionId)}/input`, this.baseUrl);
+    return this.sessionSocket(sessionId, 'input');
+  }
+
+  openAudio(sessionId: string): WebSocket {
+    return this.sessionSocket(sessionId, 'audio');
+  }
+
+  private sessionSocket(sessionId: string, channel: 'input' | 'audio'): WebSocket {
+    const url = new URL(`/api/sessions/${encodeURIComponent(sessionId)}/${channel}`, this.baseUrl);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     const pin = getAccessPinHeader()['X-NexDesk-Pin'];
     if (pin) url.searchParams.set('pin', pin);

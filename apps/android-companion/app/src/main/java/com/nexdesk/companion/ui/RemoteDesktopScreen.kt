@@ -1,5 +1,15 @@
 package com.nexdesk.companion.ui
 
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.findViewTreeLifecycleOwner
+
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.viewinterop.AndroidView
+import com.nexdesk.companion.input.GameInput
+import com.nexdesk.companion.input.InputCaps
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -162,6 +172,39 @@ fun RemoteDesktopScreen(
 
     var localBanner by remember { mutableStateOf<String?>(null) }
 
+    val sound by client.audio.state.collectAsState()
+    val lifecycle = androidx.compose.ui.platform.LocalView.current.findViewTreeLifecycleOwner()?.lifecycle
+    DisposableEffect(client, session.sessionId, lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP)
+                client.audio.stop(session.sessionId)
+        }
+        lifecycle?.addObserver(observer)
+        onDispose {
+            lifecycle?.removeObserver(observer)
+            client.audio.stop(session.sessionId)
+        }
+    }
+    LaunchedEffect(running, canView, session.sessionId) {
+        if (!running || !canView) client.audio.stop(session.sessionId)
+    }
+    LaunchedEffect(sound) {
+        sound.notice?.let { localBanner = it }
+        if (sound.session == session.sessionId && sound.label == "等待确认")
+            localBanner = "等待被控端确认共享系统声音"
+    }
+
+    @Composable
+    fun SoundButton() {
+        if (canView && running && session.device.platform == "win32") {
+            val listening = sound.session == session.sessionId
+            SmallHudButton(if (listening) sound.label else "声音关", listening) {
+                if (listening) client.audio.stop(session.sessionId)
+                else client.audio.start(session.sessionId, session.owned)
+            }
+        }
+    }
+
     DisposableEffect(activity) {
         onDispose {
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -234,6 +277,48 @@ fun RemoteDesktopScreen(
         return rx to ry
     }
 
+    var caps by remember(session.sessionId, session.transport, canControl) { mutableStateOf<InputCaps?>(null) }
+    LaunchedEffect(session.sessionId, session.transport, canControl) {
+        if (canControl && session.device.platform == "win32") caps = client.probeInput(session.sessionId)
+    }
+    var gaming by remember { mutableStateOf(false) }
+    var controls by remember { mutableStateOf(true) }
+    var drag by remember { mutableStateOf(DragMode.Camera) }
+    var speed by remember { mutableIntStateOf(1) }
+    val inputEpoch by client.inputEpoch.collectAsState()
+    val devices = remember(caps, stats, activeDisplay, inputEpoch) {
+        caps?.let {
+            val epoch = inputEpoch
+            DesktopDevices(context, GameInput(it) { batch ->
+                client.sendInput(session.sessionId, session.transport, batch, epoch)
+            })
+        }
+    }
+    val enabled = running && stats.hasPicture && canControl && canView && activeDisplay != null
+    val game = gaming && caps?.relative == true && enabled
+    if (devices != null && enabled) {
+        androidx.compose.runtime.SideEffect {
+            devices.game = game
+            if (game || !hudVisible) devices.dock = androidx.compose.ui.geometry.Rect.Zero
+            devices.map = ::mapTapToRemote
+            devices.scroll = { amount, p ->
+                scope.launch { client.sendScroll(amount, p?.first, p?.second, session.sessionId) }
+            }
+        }
+        DisposableEffect(devices, game) {
+            val host = activity as? MainActivity
+            host?.desktopDevices = devices
+            onDispose {
+                host?.desktopDevices = null
+                devices.reset()
+            }
+        }
+        LaunchedEffect(devices) {
+            launch { while (isActive) { delay(1500); devices.input.keepAlive() } }
+            while (isActive) { delay(14); devices.input.flush() }
+        }
+    }
+
     fun clampPan(raw: Offset, scale: Float): Offset {
         if (scale <= 1.01f || canvasSize.width <= 0 || canvasSize.height <= 0) return Offset.Zero
         val maxX = (canvasSize.width * (scale - 1f)) / 2f
@@ -254,6 +339,7 @@ fun RemoteDesktopScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .onSizeChanged { canvasSize = it }
+                .onGloballyPositioned { devices?.origin = it.positionInWindow() }
                 .pointerInput(session.sessionId) {
                     detectTransformGestures { _, pan, zoom, _ ->
                         val nextScale = (zoomScale * zoom).coerceIn(1f, 4f)
@@ -342,11 +428,17 @@ fun RemoteDesktopScreen(
             }
         }
 
+        if (devices != null && enabled) key(devices) {
+            AndroidView(factory = { devices }, modifier = Modifier.size(1.dp))
+            if (game) GameOverlay(devices.input, drag, speed, controls, ::mapTapToRemote)
+        }
+
         // Top HUD bar
         if (hudVisible) {
             Surface(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
+                    .onGloballyPositioned { devices?.toolbar = it.boundsInWindow() }
                     .fillMaxWidth()
                     .statusBarsPadding()
                     .padding(horizontal = 10.dp, vertical = 8.dp),
@@ -361,7 +453,18 @@ fun RemoteDesktopScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    if (game && devices != null) Row(
+                        Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        SoundButton()
+                        SmallHudButton(if (devices.locked) "解锁" else "锁鼠", devices.locked) {
+                            if (devices.locked) devices.reset() else devices.lock()
+                        }
+                        SmallHudButton(if (controls) "藏键" else "显键", controls) { controls = !controls }
+                        SmallHudButton(drag.label, true) { drag = DragMode.entries[(drag.ordinal + 1) % 3] }
+                        SmallHudButton("灵敏度" + listOf("低", "中", "高")[speed], false) { speed = (speed + 1) % 3 }
+                    } else Column(modifier = Modifier.weight(1f)) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -392,6 +495,17 @@ fun RemoteDesktopScreen(
                         )
                     }
 
+                    if (caps?.relative == true && enabled) SmallHudButton(
+                        if (game) "退出游戏" else "游戏模式", game
+                    ) {
+                        gaming = !gaming
+                        if (gaming) {
+                            zoomScale = 1f
+                            panOffset = Offset.Zero
+                            landscape = true
+                            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        }
+                    }
                     SmallHudButton(
                         text = if (landscape) "竖屏" else "横屏",
                         active = landscape,
@@ -430,6 +544,7 @@ fun RemoteDesktopScreen(
             Surface(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
+                    .onGloballyPositioned { devices?.toolbar = it.boundsInWindow() }
                     .statusBarsPadding()
                     .padding(10.dp)
                     .clickable { hudVisible = true },
@@ -468,10 +583,11 @@ fun RemoteDesktopScreen(
         }
 
         // Bottom touch control dock
-        if (hudVisible) {
+        if (hudVisible && !game) {
             Surface(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
+                    .onGloballyPositioned { devices?.dock = it.boundsInWindow() }
                     .fillMaxWidth()
                     .navigationBarsPadding()
                     .padding(horizontal = 10.dp, vertical = 8.dp),
@@ -487,6 +603,7 @@ fun RemoteDesktopScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    SoundButton()
                     if (canControl) SmallHudButton(
                         text = if (rightClickMode) "右键模式" else "左键模式",
                         active = rightClickMode,

@@ -86,6 +86,7 @@ export interface RpcCallContext {
   allowConfirmBypass?: boolean;
   /** Host-verified identity of an active desktop session. */
   audioControllerLabel?: string;
+  ownedAudio?: boolean;
 }
 
 export interface RpcExecutorOptions {
@@ -470,7 +471,8 @@ export class RpcExecutor {
           if (!this.options.bridge.startSystemAudio) {
             throw new RpcError('audio_unavailable', '被控端不支持共享系统声音');
           }
-          const stream = this.systemAudio.start(context.sessionId, context.audioControllerLabel);
+          const stream = this.systemAudio.start(context.sessionId, context.audioControllerLabel,
+            this.options.mode === 'owned' && context.ownedAudio === true, asRecord(params)['sampleRate'] === 48000);
           if (!stream) throw new RpcError('audio_busy', '被控端正在处理另一个系统声音请求');
           return Promise.resolve(stream);
         }
@@ -1059,7 +1061,7 @@ export class RpcExecutor {
     }
   }
 
-  private async inputState(sessionId: string, events: unknown): Promise<{ ok: true }> {
+  private async inputState(sessionId: string, events: unknown): Promise<RpcMethodMap['input.state']['result']> {
     const bridge = this.options.bridge;
     if (!bridge.statefulInput) throw new RpcError('unsupported_input', '旧版输入桥接');
     if (!Array.isArray(events) || !events.length || events.length > 128) {
@@ -1069,7 +1071,9 @@ export class RpcExecutor {
     if (events.some(event => event?.kind === 'key' || event?.kind === 'button')) {
       this.inputSessions.add(sessionId);
     }
-    await bridge.statefulInput(sessionId, events as DesktopInputEvent[]);
+    const reply = await bridge.statefulInput(sessionId, events as DesktopInputEvent[]);
+    if (events.length === 1 && events[0]?.kind === 'probe' && reply?.capabilities)
+      return { ok: true, capabilities: reply.capabilities };
     return { ok: true };
   }
 

@@ -8,7 +8,7 @@ import WebSocket, { WebSocketServer } from 'ws';
 import type { RpcRequestFrame } from '@nexdesk/protocol';
 import { createLocalGateway } from './gateway.js';
 
-async function fixture(t: TestContext, grant = true) {
+async function fixture(t: TestContext, grant = true, direct = false) {
   // No real config, agent, bridge, direct candidates, display or input devices.
   process.env.NEXDESK_CONFIG_DIR = join(tmpdir(), 'synthetic-input-' + crypto.randomUUID());
   delete process.env.NEXDESK_SERVER;
@@ -21,19 +21,25 @@ async function fixture(t: TestContext, grant = true) {
   const arrival: number[] = [];
   const timers: NodeJS.Timeout[] = [];
   let firstReply = Infinity;
-  relay.on('connection', socket => {
+  let directSocket: WebSocket | undefined;
+  relay.on('connection', (socket, request) => {
+    if (request.url === '/direct') directSocket = socket;
     socket.on('message', bytes => {
       const frame = JSON.parse(bytes.toString());
       const reply = (value: unknown) => socket.send(JSON.stringify(value));
+      if (frame.type === 'direct.auth') reply({ type: 'direct.authed', sessionId: frame.sessionId, ok: true });
       if (frame.type === 'controller.hello') reply({
         type: 'controller.authed', controllerId: frame.controllerId, hasOwnerAccess: true, serverTime: Date.now(),
       });
       if (frame.type === 'session.connect_owned') reply({
         type: 'session.ready', sessionId: 'mock', requestId: frame.requestId,
         device: { deviceId: 'fake', platform: 'win32', mode: 'owned', endpoints: [] },
+        ...(direct ? { directToken: 'one-time-direct-token',
+          directEndpoints: [{ kind: 'ipv4_lan', host: '127.0.0.1', port: address.port, priority: 1 }] } : {}),
         grantedScopes: grant ? ['view_screen','input_control'] : ['view_screen'],
       });
       if (frame.type !== 'rpc.request') return;
+      if (direct && socket !== directSocket && frame.params?.events?.[0]?.kind !== 'release') return;
       received.push(frame);
       arrival.push(performance.now());
       timers.push(setTimeout(() => {
@@ -66,7 +72,7 @@ async function fixture(t: TestContext, grant = true) {
     return ws;
   }
   const severRelay = () => { for (const socket of relay.clients) socket.terminate(); };
-  return { gateway, origin, url, open, received, arrival, firstReply: () => firstReply, session, severRelay };
+  return { gateway, origin, url, open, dropDirect: () => directSocket?.terminate(), received, arrival, firstReply: () => firstReply, session, severRelay };
 }
 
 async function waitUntil(condition: () => boolean) {
@@ -150,7 +156,7 @@ test('explicit release and immediate close do not send a second release before r
   assert.deepEqual(f.received.map(frame => frame.params), [{ events: [down] }, { events: [release] }]);
 });
 
-test('requires video-equivalent origin and PIN plus input_control and relay', { timeout: 6000 }, async t => {
+test('requires video-equivalent origin and PIN plus input_control', { timeout: 6000 }, async t => {
   const f = await fixture(t, false);
   for (const [query, origin, reason] of [
     ['', f.origin, /401/],
@@ -160,11 +166,42 @@ test('requires video-equivalent origin and PIN plus input_control and relay', { 
     const [error] = await once(new WebSocket(f.url + query, { origin }), 'error');
     assert.match(String(error), reason);
   }
-  f.session.grantedScopes.push('input_control');
-  f.session.transport = 'direct-rtc';
-  await assert.rejects(f.open(), /403/);
+
   assert.equal(f.received.length, 0);
 });
+
+test('authenticated LAN socket pipelines input, then releases on relay after direct loss', async t => {
+  const f = await fixture(t, true, true);
+  await waitUntil(() => f.session.transport === 'direct-lan');
+  const ws = await f.open();
+  const closed = once(ws, 'close');
+  state(ws, 1, { kind: 'button', button: 'x1', down: true });
+  state(ws, 2, { kind: 'move_rel', dx: 12, dy: -3 });
+  await waitUntil(() => f.received.length === 2);
+  assert.equal(f.firstReply(), Infinity);
+  f.dropDirect();
+  await closed;
+  await waitUntil(() => f.received.length === 3);
+  assert.equal(f.session.transport, 'relay');
+  assert.deepEqual(f.received[2]?.params, { events: [release] });
+});
+
+for (const transport of ['direct-tcp','direct-rtc','direct-lan','direct-ipv6','direct-mesh'] as const) {
+  test(transport + ' accepts relative motion and side buttons, rejects invalid motion', async t => {
+    const f = await fixture(t);
+    f.session.transport = transport;
+    const ws = await f.open();
+    const events = [{ kind: 'move_rel', dx: -4096, dy: 12 },
+      ...['x1','x2'].map(button => ({ kind: 'button', button, down: true }))];
+    events.forEach((event, i) => state(ws, i + 1, event));
+    await waitUntil(() => f.received.length === 3);
+    const closed = once(ws, 'close');
+    state(ws, 4, { kind: 'move_rel', dx: 4097, dy: 0 });
+    await closed;
+    await waitUntil(() => f.received.length === 4);
+    assert.deepEqual(f.received.map(r => r.params), [...events, release].map(event => ({ events: [event] })));
+  });
+}
 
 for (const fault of ['duplicate', 'overload', 'wrong method', 'route change']) {
   test('gateway fails closed on ' + fault, { timeout: 6000 }, async t => {
@@ -188,3 +225,20 @@ for (const fault of ['duplicate', 'overload', 'wrong method', 'route change']) {
     if (fault === 'route change') assert.ok(f.arrival[1]! >= f.firstReply());
   });
 }
+
+test('browser closes before direct release fails, relay receives only cleanup', { timeout: 6000 }, async t => {
+  const f = await fixture(t, true, true);
+  await waitUntil(() => f.session.transport === 'direct-lan');
+  const ws = await f.open();
+  state(ws, 1, down);
+  state(ws, 2, release);
+  const closed = once(ws, 'close');
+  ws.close();
+  await closed;
+  await waitUntil(() => f.received.length === 2);
+  assert.equal(f.firstReply(), Infinity);
+  f.dropDirect();
+  await waitUntil(() => f.received.length === 3);
+  assert.equal(f.session.transport, 'relay');
+  assert.deepEqual(f.received.map(r => r.params), [down, release, release].map(event => ({ events: [event] })));
+});

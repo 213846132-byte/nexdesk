@@ -62,24 +62,35 @@ namespace NexDesk.WinBridge.Commands
 
         private static void ApplyEvent(JsonElement item, string? kind)
         {
-            if (kind == "move" || kind == "button")
+            if (kind == "move_rel")
             {
-                int x = item.GetProperty("x").GetInt32();
-                int y = item.GetProperty("y").GetInt32();
-                if (kind == "move")
-                {
-                    InputInjector.Move(x, y);
-                    return;
-                }
+                int dx = item.GetProperty("dx").GetInt32();
+                int dy = item.GetProperty("dy").GetInt32();
+                if (dx is < -4096 or > 4096 || dy is < -4096 or > 4096)
+                    throw new UsageException("Invalid relative motion.");
+                InputInjector.MoveRelative(dx, dy);
+                return;
+            }
+            if (kind == "move")
+            {
+                InputInjector.Move(item.GetProperty("x").GetInt32(), item.GetProperty("y").GetInt32());
+                return;
+            }
+            if (kind == "button")
+            {
                 var button = item.GetProperty("button").GetString() switch
                 {
                     "left" => MouseButtonKind.Left,
                     "right" => MouseButtonKind.Right,
                     "middle" => MouseButtonKind.Middle,
+                    "x1" => MouseButtonKind.X1,
+                    "x2" => MouseButtonKind.X2,
                     _ => throw new UsageException("Unknown mouse button.")
                 };
                 bool down = item.GetProperty("down").GetBoolean();
-                InputInjector.Move(x, y);
+                if (item.TryGetProperty("x", out var x) != item.TryGetProperty("y", out var y))
+                    throw new UsageException("Both coordinates are required.");
+                if (x.ValueKind != JsonValueKind.Undefined) InputInjector.Move(x.GetInt32(), y.GetInt32());
                 if (Buttons.Contains(button) == down) return;
                 InputInjector.SetButton(button, down);
                 if (down) Buttons.Add(button); else Buttons.Remove(button);

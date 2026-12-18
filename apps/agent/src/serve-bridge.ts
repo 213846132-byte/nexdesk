@@ -92,8 +92,8 @@ export class ServeDesktopBridge implements DesktopBridge {
     return this.fallback.supportsSystemAudio();
   }
 
-  startSystemAudio(controller: string, sink: SystemAudioSink) {
-    return this.fallback.startSystemAudio(controller, sink);
+  startSystemAudio(controller: string, sink: SystemAudioSink, owned = false, highRate = false) {
+    return this.fallback.startSystemAudio(controller, sink, owned, highRate);
   }
 
   private executable(): string {
@@ -294,8 +294,8 @@ export class ServeDesktopBridge implements DesktopBridge {
     });
   }
 
-  statefulInput(sessionId: string, events: DesktopInputEvent[]): Promise<void> {
-    return this.call<void>('input-state', ['--owner', sessionId, '--events', JSON.stringify(events)], 5_000);
+  statefulInput(sessionId: string, events: DesktopInputEvent[]) {
+    return this.call<{ capabilities?: { relativeMove: boolean; xButtons: boolean } }>('input-state', ['--owner', sessionId, '--events', JSON.stringify(events)], 5_000);
   }
 
   click(params: InputClickParams): Promise<void> {

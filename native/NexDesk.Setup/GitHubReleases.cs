@@ -12,7 +12,7 @@ namespace NexDesk.Setup;
 
 internal sealed class GitHubReleases : IDisposable
 {
-    private const string Repository = "213846132-byte/nexdesk";
+    private const string Repository = "sldgtr/nexdesk";
     private const string DownloadRoot = "https://github.com/" + Repository + "/releases/download/";
     private static readonly Uri Latest = new("https://api.github.com/repos/" + Repository + "/releases/latest");
     internal const string ReleasesPage = "https://github.com/" + Repository + "/releases";

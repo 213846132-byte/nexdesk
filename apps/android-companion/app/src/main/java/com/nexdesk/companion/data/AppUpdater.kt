@@ -64,7 +64,7 @@ data class GithubReleaseParsed(
 )
 
 object UpdateParsers {
-    const val DEFAULT_GITHUB_RELEASE_API = "https://api.github.com/repos/213846132-byte/nexdesk/releases/latest"
+    const val DEFAULT_GITHUB_RELEASE_API = "https://api.github.com/repos/sldgtr/nexdesk/releases/latest"
 
     private val versionPattern = Regex(
         """[vV]?([0-9]+(?:\.[0-9]+)*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"""

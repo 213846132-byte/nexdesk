@@ -11,7 +11,7 @@ namespace NexDesk.WinBridge.Interop
     {
         Left,
         Right,
-        Middle
+        Middle, X1, X2
     }
 
     /// <summary>
@@ -46,6 +46,24 @@ namespace NexDesk.WinBridge.Interop
         public static void Move(int x, int y)
         {
             Send(new[] { CreateAbsoluteMove(x, y) });
+        }
+
+        internal static void MoveRelative(int dx, int dy)
+        {
+            if (dx == 0 && dy == 0) return;
+            Send(new[] { CreateRelative(dx, dy) });
+        }
+
+        internal static NativeMethods.Input CreateRelative(int dx, int dy)
+        {
+            return new NativeMethods.Input
+            {
+                type = NativeMethods.InputMouse,
+                u = new NativeMethods.InputUnion
+                {
+                    mi = new NativeMethods.MouseInput { dx = dx, dy = dy, dwFlags = NativeMethods.MouseEventMove }
+                }
+            };
         }
 
         internal static void SetButton(MouseButtonKind button, bool down)
@@ -274,11 +292,15 @@ namespace NexDesk.WinBridge.Interop
             };
         }
 
-        private static NativeMethods.Input CreateButton(MouseButtonKind button, bool down)
+        internal static NativeMethods.Input CreateButton(MouseButtonKind button, bool down)
         {
             uint flag;
             switch (button)
             {
+                case MouseButtonKind.X1:
+                case MouseButtonKind.X2:
+                    flag = down ? NativeMethods.MouseEventXDown : NativeMethods.MouseEventXUp;
+                    break;
                 case MouseButtonKind.Right:
                     flag = down ? NativeMethods.MouseEventRightDown : NativeMethods.MouseEventRightUp;
                     break;
@@ -299,7 +321,7 @@ namespace NexDesk.WinBridge.Interop
                     {
                         dx = 0,
                         dy = 0,
-                        mouseData = 0,
+                        mouseData = button == MouseButtonKind.X1 ? 1u : button == MouseButtonKind.X2 ? 2u : 0u,
                         dwFlags = flag,
                         time = 0,
                         dwExtraInfo = IntPtr.Zero

@@ -12,7 +12,7 @@
 
 ## 快速使用（Windows x64）
 
-以下说明对应当前源码，已发布版本可能有所不同。安装版见[安装、修复和回滚](native/NexDesk.Setup/README.md)。便携使用请前往 [Releases](https://github.com/213846132-byte/nexdesk/releases) 下载 `NexDesk-Unified-win-x64.zip`（内置 .NET 6 Desktop Runtime、Node.js、EasyTier 与 WinBridge）：
+以下说明对应当前源码，已发布版本可能有所不同。安装版见[安装、修复和回滚](native/NexDesk.Setup/README.md)。便携使用请前往 [Releases](https://github.com/sldgtr/nexdesk/releases) 下载 `NexDesk-Unified-win-x64.zip`（内置 .NET 6 Desktop Runtime、Node.js、EasyTier 与 WinBridge）：
 
 1. 完整解压后双击 **`NexDesk.exe`**（创建虚拟网卡与局域网广播转发需要管理员权限）。
 2. **远程控制**：左侧查看本机识别码与验证码，右侧直接粘贴对方识别码与验证码即可连接。
@@ -24,7 +24,8 @@
 
 - 桌面端默认使用本机信令 `ws://127.0.0.1:18790/ws`。可在专业模式下填写自建地址，或通过 `NEXDESK_SERVER` 显式指定。服务运营者可用 `NEXDESK_HOSTED_SERVER` 为新桌面端、Agent 和 CLI 配置默认远程信令。已有保存地址继续使用。Android 首次使用时在设置里填写信令地址。
 - 已选的自有或长期信任设备遇到连接中断，桌面端最多尝试恢复三分钟。请在设备列表核对主机名和设备 ID，临时协助需要重新授权。会话关闭后不会自动切换到另一台电脑。
-- Windows 被控端须在本机单独批准系统声音，每次最多五分钟。文本剪贴板同步默认关闭，窗口失焦或切换设备后停止。文件单次上限 256 MiB，上传采用同目录临时文件并校验 SHA-256，目标文件系统需支持硬链接，遇到同名文件会停止。
+- 在 Windows 远控画面点「游戏模式」或聚焦画面后按 Ctrl+Alt+G，按 Esc 解锁鼠标，再点画面继续。直连时自动或高清档优先请求最高 120 fps，实际帧率取决于显示器、编码器和链路。
+- Windows 自有会话可一键开启游戏声音，断开后停止。临时协助和受信任的非自有会话仍须被控端本机批准，每次最多五分钟。文本剪贴板同步默认关闭，窗口失焦或切换设备后停止。文件单次上限 256 MiB，上传采用同目录临时文件并校验 SHA-256，目标文件系统需支持硬链接，遇到同名文件会停止。
 - 在账号面板提前生成单次恢复码并离线保管。重置密码会让所有设备退出。未提前生成恢复码的旧账号需要先用原密码登录。登录设备列表和异常提醒也在这个面板。
 - 远程桌面失联时，请从系统托盘打开「本机远控诊断」。这里可以单独检查本机服务、复检修复结果和导出脱敏报告。
 - [登录前在线服务](native/NexDesk.BootPresence/README.md)需要管理员单独配置。它只报告开机状态。目标已启用系统远程桌面且可达时，可在设备卡中输入自己核对过的地址，通过 [Windows 远程桌面](https://learn.microsoft.com/windows-server/administration/windows-commands/mstsc) 登录。该连接不经过 NexDesk 中继，不会自动开启系统远程桌面。

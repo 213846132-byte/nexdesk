@@ -14,7 +14,7 @@ namespace NexDesk.WinBridge.Interop
         private const uint Discontinuity = 0x1;
         private const uint ClassContextAll = 23;
 
-        public static void Capture(CancellationToken cancel, Action ready, Action<byte[]> output)
+        public static void Capture(CancellationToken cancel, Action ready, Action<byte[]> output, int rate = 24000)
         {
             var enumerator = (IDeviceEnumerator)new DeviceEnumerator();
             IDevice? endpoint = null;
@@ -29,7 +29,7 @@ namespace NexDesk.WinBridge.Interop
                 endpoint.Activate(ref audioClientId, ClassContextAll, IntPtr.Zero, out object audioClient);
                 client = (IAudioClient)audioClient;
                 client.GetMixFormat(out format);
-                var mixer = new LoopbackPcm(LoopbackPcm.MixFormat.FromWaveFormat(format), output);
+                var mixer = new LoopbackPcm(LoopbackPcm.MixFormat.FromWaveFormat(format), output, rate);
                 // Shared-mode loopback on the default playback endpoint. Polling also
                 // works on drivers without loopback event notifications.
                 client.Initialize(0, Loopback | NoPersist, 1_000_000, 0, format, IntPtr.Zero);

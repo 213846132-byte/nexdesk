@@ -161,7 +161,14 @@ function DesktopSession({
   const [streaming, setStreaming] = useState(true);
   const [qualityChoice, setQualityChoice] = useState<'auto' | QualityProfile['id']>('auto');
   const [autoProfile, setAutoProfile] = useState<QualityProfile['id']>('balanced');
-  const profileId = qualityChoice === 'auto' ? autoProfile : qualityChoice;
+  const [game, setGame] = useState(false);
+  const [locked, setLocked] = useState(false);
+  const [hint, setHint] = useState(false);
+  const [caps, setCaps] = useState<{ relativeMove: boolean; xButtons: boolean }>();
+  const [highRateFailed, setHighRateFailed] = useState(false);
+  const preferGame = game && !highRateFailed && session.transport?.startsWith('direct-') && canUseWebCodecs &&
+    (qualityChoice === 'auto' || qualityChoice === 'balanced');
+  const profileId = preferGame ? 'game120' : qualityChoice === 'auto' ? autoProfile : qualityChoice;
   const [displayIndex, setDisplayIndex] = useState(0);
   const [displays, setDisplays] = useState<DisplayInfo[]>([]);
   const [hasFrame, setHasFrame] = useState(false);
@@ -191,10 +198,10 @@ function DesktopSession({
   const targetFps = profile.fps > 60 ? (gameSupported ? Math.min(profile.fps, gamingFps) : 60) : profile.fps;
 
   useEffect(() => {
-    if (profile.fps <= 60) return;
+    if (preferGame || profile.fps <= 60) return;
     if (!gameSupported) setQualityChoice('balanced');
     else if (profile.id === 'game' && gamingFps <= 120) setQualityChoice('game120');
-  }, [gameSupported, gamingFps, profile]);
+  }, [gameSupported, gamingFps, profile, preferGame]);
 
   const drawFrame = useCallback((source: CanvasImageSource, width: number, height: number) => {
     const canvas = canvasRef.current;
@@ -342,6 +349,7 @@ function DesktopSession({
       live = false;
       releaseInput();
       if (targetFps > 60) {
+        if (targetFps <= 120) setHighRateFailed(true);
         setQualityChoice(targetFps > 120 ? 'game120' : 'balanced');
         setStreamError(targetFps > 120 ? '高刷出画中断，正在以 120 fps 重试' : '高刷出画中断，正在以 60 fps 重试');
         return;
@@ -473,7 +481,15 @@ function DesktopSession({
   }, [api, session.sessionId, session.transport, streaming, videoMode, displayIndex, topologyVersion, profile, drawFrame, jpegBackup, releaseInput]);
 
   useEffect(() => {
-    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    const onFsChange = () => {
+      const active = document.fullscreenElement === stageRef.current;
+      setIsFullscreen(active);
+      if (!active) {
+        gameFullscreen.current = false;
+        releaseInput();
+        if (document.pointerLockElement === canvasRef.current) document.exitPointerLock();
+      }
+    };
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
@@ -532,18 +548,96 @@ function DesktopSession({
     }, 450);
   };
 
-  const relayInput = session.transport === 'relay';
+  const gameReady = canControl && streaming && inputMode === 'stateful' && caps?.relativeMove;
+  const gameActive = useRef(false);
+  const gameFullscreen = useRef(false);
+  const requestLock = async () => {
+    const canvas = canvasRef.current;
+    if (!canvas || !gameActive.current) return;
+    stageRef.current?.focus();
+    try {
+      await canvas.requestPointerLock({ unadjustedMovement: true });
+    } catch {
+      if (!gameActive.current) return;
+      try { await canvas.requestPointerLock(); }
+      catch { notice.current('锁鼠失败，请点击画面重试，或按 Ctrl+Alt+G 退出游戏模式'); }
+    }
+  };
+  const toggleGame = () => {
+    releaseInput();
+    if (gameActive.current) {
+      gameActive.current = false;
+      setGame(false);
+      if (document.pointerLockElement === canvasRef.current) document.exitPointerLock();
+      if (gameFullscreen.current && document.fullscreenElement === stageRef.current)
+        void document.exitFullscreen().catch(() => {});
+      gameFullscreen.current = false;
+    } else if (gameReady) {
+      gameActive.current = true;
+      setHighRateFailed(false);
+      setGame(true);
+      // Fullscreen consumes transient activation. Request pointer lock first.
+      void requestLock();
+      const stage = stageRef.current;
+      if (stage?.requestFullscreen && !document.fullscreenElement) {
+        gameFullscreen.current = true;
+        void stage.requestFullscreen().catch(() => { gameFullscreen.current = false; });
+      }
+    }
+  };
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    let held = false;
+    let timer: number;
+    const changed = () => {
+      const active = !!canvas && document.pointerLockElement === canvas;
+      if (active && !gameActive.current) { document.exitPointerLock(); return; }
+      if (held && !active) {
+        resetHeld();
+        inputQueue.current?.release(true);
+      }
+      held = active;
+      setLocked(active);
+      setHint(active);
+      clearTimeout(timer);
+      if (active) timer = window.setTimeout(() => setHint(false), 3000);
+    };
+    document.addEventListener('pointerlockchange', changed);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener('pointerlockchange', changed);
+      if (canvas && document.pointerLockElement === canvas) document.exitPointerLock();
+    };
+  }, [resetHeld]);
+
+  useEffect(() => {
+    if (!game || !locked || !isFullscreen) return;
+    const keyboard = (navigator as Navigator & { keyboard?: {
+      lock?(keys: string[]): Promise<void>; unlock?(): void;
+    } }).keyboard;
+    void keyboard?.lock?.(['Tab','AltLeft','AltRight','MetaLeft','MetaRight','Space']).catch(() => {});
+    return () => { keyboard?.unlock?.(); releaseInput(); };
+  }, [game, locked, isFullscreen, releaseInput]);
+
+  useEffect(() => {
+    if (game && (!canControl || !streaming || (inputMode !== 'pending' && !gameReady))) toggleGame();
+  }, [game, canControl, streaming, inputMode, gameReady]);
   useEffect(() => {
     if (!canControl) return;
     let live = true;
     let queue: CanvasInputQueue | undefined;
     let modern = false;
     setInputMode('pending');
+    setCaps(undefined);
     const setup = closingInput.current.then(async () => {
       if (!live) return;
       if (session.device.platform === 'win32') {
         modern = await api.rpc(session.sessionId, 'input.state', { events: [{ kind: 'probe' }] })
-          .then(result => result?.ok === true, () => false);
+          .then(result => {
+            if (live) setCaps(result?.capabilities);
+            return result?.ok === true;
+          }, () => false);
       }
       if (!live) return;
       queue = new CanvasInputQueue(api, session.sessionId, modern, error => {
@@ -551,7 +645,7 @@ function DesktopSession({
         resetHeld();
         notice.current(`远端输入失败：${error instanceof Error ? error.message : String(error)}`);
       });
-      if (modern && relayInput) await queue.connect();
+      if (modern) await queue.connect();
       if (!live) return;
       inputQueue.current = queue;
       setInputMode(modern ? 'stateful' : 'legacy');
@@ -573,7 +667,7 @@ function DesktopSession({
       inputQueue.current = null;
       closingInput.current = queue ? queue.close() : setup;
     };
-  }, [api, canControl, session.sessionId, session.device.platform, relayInput, releaseInput, resetHeld]);
+  }, [api, canControl, session.sessionId, session.device.platform, session.transport, releaseInput, resetHeld]);
 
   useEffect(() => { releaseInput(); }, [displayIndex, topologyVersion, streaming, releaseInput]);
 
@@ -586,29 +680,49 @@ function DesktopSession({
     const queue = inputQueue.current;
     if (!canControl || !streaming || !queue || !e.isPrimary) return;
     if (pointer.current !== null && pointer.current !== e.pointerId) return;
-    const pos = resolveRemoteCoords(e.clientX, e.clientY, pointer.current !== null);
-    if (!pos) return;
-    const { x, y } = pos;
-    if (down) {
+    const relative = document.pointerLockElement === e.currentTarget;
+    if (e.button === 3 || e.button === 4) e.preventDefault();
+    if (game && !relative) {
+      if (down) { e.preventDefault(); void requestLock(); }
+      return;
+    }
+    const next = e.buttons & 31;
+    const changed = buttons.current ^ next;
+    if (relative) {
+      e.preventDefault();
+      if (e.type === 'pointermove') {
+        let dx = Math.round(e.movementX), dy = Math.round(e.movementY);
+        while (dx || dy) {
+          const x = Math.max(-4096, Math.min(4096, dx));
+          const y = Math.max(-4096, Math.min(4096, dy));
+          queue.push({ kind: 'move_rel', dx: x, dy: y });
+          dx -= x;
+          dy -= y;
+        }
+      }
+    }
+    const pos = relative ? null : resolveRemoteCoords(e.clientX, e.clientY, pointer.current !== null);
+    if (!relative && !pos) return;
+    if (!relative && down) {
       e.preventDefault();
       pointer.current = e.pointerId;
       e.currentTarget.setPointerCapture(e.pointerId);
     }
-    if (pointer.current === null) {
-      if (e.type === 'pointermove' && !e.buttons) queue.push({ kind: 'move', x, y });
+    if (pos && pointer.current === null) {
+      if (e.type === 'pointermove' && !e.buttons) queue.push({ kind: 'move', x: pos.x, y: pos.y });
       return;
     }
-    const next = e.buttons & 7;
-    const changed = buttons.current ^ next;
     buttons.current = next;
-    for (const [mask, button] of [[1, 'left'], [2, 'right'], [4, 'middle']] as const) {
+    for (const [mask, button] of [[1, 'left'], [2, 'right'], [4, 'middle'], [8, 'x1'], [16, 'x2']] as const) {
       if (!(changed & mask)) continue;
       const held = Boolean(next & mask);
-      if (held) pushRipple(pos.xPct, pos.yPct, button);
-      if (queue.modern) queue.push({ kind: 'button', button, down: held, x, y });
-      else if (!held) queue.push({ kind: 'click', button, x, y });
+      const side = button === 'x1' || button === 'x2';
+      if (side && !caps?.xButtons) continue;
+      if (held && pos && !side) pushRipple(pos.xPct, pos.yPct, button);
+      if (queue.modern) queue.push({ kind: 'button', button, down: held, ...(pos && { x: pos.x, y: pos.y }) });
+      else if (!held && pos && !side) queue.push({ kind: 'click', button, x: pos.x, y: pos.y });
     }
-    if (!changed && e.type === 'pointermove') queue.push({ kind: 'move', x, y });
+    if (pos && !changed && e.type === 'pointermove') queue.push({ kind: 'move', x: pos.x, y: pos.y });
     if (!next) pointer.current = null;
   };
 
@@ -616,10 +730,11 @@ function DesktopSession({
     const canvas = canvasRef.current;
     if (!canvas || !canControl || !streaming) return;
     const wheel = (e: WheelEvent) => {
-      const pos = resolveRemoteCoords(e.clientX, e.clientY);
-      if (!pos || !inputQueue.current) return;
+      const relative = document.pointerLockElement === canvas;
+      const pos = relative ? null : resolveRemoteCoords(e.clientX, e.clientY);
+      if ((!relative && !pos) || !inputQueue.current) return;
       e.preventDefault();
-      inputQueue.current.push({ kind: 'wheel', x: pos.x, y: pos.y,
+      inputQueue.current.push({ kind: 'wheel', ...(pos && { x: pos.x, y: pos.y }),
         deltaY: -3 * Math.sign(e.deltaY), deltaX: 3 * Math.sign(e.deltaX) });
     };
     canvas.addEventListener('wheel', wheel, { passive: false });
@@ -629,6 +744,15 @@ function DesktopSession({
   const handleKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (!canControl || !streaming || !inputQueue.current || e.nativeEvent.isComposing) return;
     const down = e.type === 'keydown';
+    if (e.code === 'KeyG' && e.ctrlKey && e.altKey && (game || gameReady)) {
+      e.preventDefault();
+      if (down && !e.repeat) toggleGame();
+      return;
+    }
+    if (game && e.code === 'Escape') {
+      if (down && document.pointerLockElement) document.exitPointerLock();
+      return;
+    }
     const scan = scanCodes.get(e.code);
     if (inputQueue.current.modern && scan !== undefined) {
       e.preventDefault();
@@ -734,6 +858,10 @@ function DesktopSession({
             {streaming ? '实时画面' : '已暂停'}
           </button>
 
+          {canControl && <button className={game ? 'btn primary' : 'btn'} aria-pressed={game}
+            title="Ctrl+Alt+G 开关游戏模式，Esc 解锁" disabled={!game && !gameReady} onClick={toggleGame}>
+            游戏模式{game ? (locked ? ' · 已锁鼠' : ' · 点击画面锁鼠') : ''}
+          </button>}
           <select
             className="select"
             aria-label="画质"
@@ -858,13 +986,20 @@ function DesktopSession({
           <canvas
             ref={canvasRef}
             aria-label="远端实时画面"
-            style={{ visibility: hasFrame ? 'visible' : 'hidden', touchAction: 'none' }}
+            style={{ visibility: hasFrame ? 'visible' : 'hidden', touchAction: 'none', cursor: locked ? 'none' : undefined }}
+            onAuxClick={e => e.preventDefault()}
+            onMouseDown={e => { if (e.button >= 3) e.preventDefault(); }}
+            onMouseUp={e => { if (e.button >= 3) e.preventDefault(); }}
             onPointerDown={handlePointer}
             onPointerMove={handlePointer}
             onPointerUp={handlePointer}
             onPointerCancel={releaseInput}
             onLostPointerCapture={() => { if (pointer.current !== null) releaseInput(); }}
           />
+          {game && <span className="live-overlay-warn" style={{ pointerEvents: 'none',
+            opacity: !locked || hint ? 1 : 0, transition: 'opacity .3s' }}>
+            {locked ? '已锁鼠，按 Esc 解锁' : '点击画面重新锁鼠'} · Ctrl+Alt+G 开关游戏模式
+          </span>}
           {ripples.map((r) => (
             <span
               key={r.id}

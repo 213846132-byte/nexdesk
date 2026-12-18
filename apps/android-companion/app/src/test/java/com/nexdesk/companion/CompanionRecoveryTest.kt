@@ -29,6 +29,124 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CompanionRecoveryTest {
+    private suspend fun Harness.gameSocket(): TestSocket {
+        val socket = connect()
+        socket.authenticate()
+        client.connectOwned("desktop")
+        socket.ready(socket.sent("session.connect_owned"), "game", control = true)
+        return socket
+    }
+
+    private fun Harness.sendEdge(kind: String, epoch: Long = client.inputEpoch.value) {
+        val event = JSONObject().put("kind", kind)
+        if (kind == "key") event.put("scan", 17).put("down", true)
+        if (kind == "move_rel") event.put("dx", 1).put("dy", 0)
+        client.sendInput("game", "relay", listOf(event), epoch)
+    }
+
+    private fun kindOf(frame: JSONObject) = frame.getJSONObject("params").getJSONArray("events")
+        .getJSONObject(0).getString("kind")
+
+    @Test fun fullWindowDropsMotionAndFencesOldProducer() = scenario {
+        val socket = gameSocket()
+        val epoch = client.inputEpoch.value
+        sendEdge("key")
+        repeat(30) { sendEdge("move_rel") }
+        assertEquals("key", kindOf(socket.nextMessage()))
+        repeat(23) { assertEquals("move_rel", kindOf(socket.nextMessage())) }
+        val cleanup = socket.nextMessage()
+        assertEquals("release", kindOf(cleanup))
+        socket.reply(cleanup, JSONObject().put("ok", true))
+        sendEdge("key", epoch)
+        client.closeSession("game")
+        assertEquals("session.close", socket.nextMessage().getString("type"))
+    }
+
+    @Test fun rejectedWriteRetriesOnlyCleanup() = scenario {
+        val socket = gameSocket()
+        socket.rejectWrites = true
+        sendEdge("key")
+        socket.rejectWrites = false
+        assertEquals("release", kindOf(socket.nextMessage()))
+    }
+
+    @Test fun failedDirectPressIsNeverReplayedOnRelay() = scenario {
+        val signal = connect()
+        signal.authenticate()
+        client.connectOwned("desktop")
+        signal.ready(signal.sent("session.connect_owned"), "game", direct = true, control = true)
+        val direct = sockets.opened.receive()
+        direct.message(JSONObject().put("type", "direct.authed").put("sessionId", "game").put("ok", true))
+        client.session.first { it?.transport == "direct-lan" }
+        direct.rejectWrites = true
+        client.sendInput("game", "direct-lan", listOf(JSONObject().put("kind", "key").put("down", true).put("scan", 17)))
+        assertEquals("release", kindOf(signal.sentRpc("input.state")))
+        assertEquals("relay", client.session.value?.transport)
+    }
+
+    @Test fun rejectedRpcTriggersCleanup() = scenario {
+        val socket = gameSocket()
+        sendEdge("key")
+        socket.reply(socket.nextMessage(), JSONObject().put("ok", false))
+        assertEquals("release", kindOf(socket.nextMessage()))
+    }
+
+    @Test fun lostReleaseTimesOutAndLateSuccessCannotClearNewPress() = scenario {
+        val socket = gameSocket()
+        val ok = JSONObject().put("ok", true)
+        sendEdge("key")
+        socket.reply(socket.nextMessage(), ok)
+        sendEdge("release")
+        val lost = socket.nextMessage()
+        val retry = socket.nextMessage()
+        assertEquals("release", kindOf(retry))
+        socket.reply(retry, ok)
+        sendEdge("key")
+        socket.reply(socket.nextMessage(), ok)
+        socket.reply(lost, ok)
+        client.closeSession("game")
+        assertEquals("release", kindOf(socket.nextMessage()))
+    }
+
+    @Test fun audioStopsBeforeSessionClose() = scenario {
+        val socket = gameSocket()
+        client.audio.start("game", true)
+        socket.reply(socket.sentRpc("audio.status"), JSONObject().put("available", true))
+        val start = socket.sentRpc("audio.start")
+        assertEquals(48000, start.getJSONObject("params").getInt("sampleRate"))
+        socket.reply(start, JSONObject().put("streamId", "music"))
+        socket.sentRpc("audio.read")
+        client.closeSession("game")
+        val stop = socket.nextMessage()
+        assertEquals("audio.stop", stop.getString("method"))
+        assertEquals("music", stop.getJSONObject("params").getString("streamId"))
+        assertEquals("session.close", socket.nextMessage().getString("type"))
+    }
+
+    @Test
+    fun stateProbeIsSessionBoundAndReleasePrecedesClose() = scenario {
+        val socket = connect()
+        socket.authenticate()
+        client.connectOwned("desktop")
+        socket.ready(socket.sent("session.connect_owned"), "game", control = true)
+        val probe = async { client.probeInput("game") }
+        val request = socket.sentRpc("input.state")
+        fun kind(frame: JSONObject) = frame.getJSONObject("params").getJSONArray("events")
+            .getJSONObject(0).getString("kind")
+        assertEquals("probe", kind(request))
+        socket.reply(request, JSONObject().put("ok", true).put("capabilities",
+            JSONObject().put("relativeMove", true).put("xButtons", true)))
+        assertTrue(probe.await()?.sides == true)
+        val down = listOf(JSONObject().put("kind", "key").put("scan", 17).put("down", true))
+        client.sendInput("old", "relay", down)
+        client.sendInput("game", "direct-lan", down)
+        client.sendInput("game", "relay", down)
+        assertEquals("key", kind(socket.sentRpc("input.state")))
+        client.closeSession("game")
+        assertEquals("release", kind(socket.nextMessage()))
+        assertEquals("session.close", socket.nextMessage().getString("type"))
+    }
+
     @Test
     fun networkLossClearsSessionAndFailsPendingRpcBeforeNewAuthentication() = scenario {
         val old = connect()
@@ -322,11 +440,15 @@ class CompanionRecoveryTest {
         fun authenticate(owner: Boolean = true) =
             message(JSONObject().put("type", "controller.authed").put("hasOwnerAccess", owner))
 
-        fun ready(request: JSONObject, sessionId: String, direct: Boolean = false) {
+        fun ready(request: JSONObject, sessionId: String, direct: Boolean = false, control: Boolean = false) {
             val response = JSONObject().put("type", "session.ready")
                 .put("requestId", request.getString("requestId")).put("sessionId", sessionId)
                 .put("device", JSONObject().put("deviceId", "desktop").put("name", "Desktop"))
                 .put("grantedScopes", JSONArray(listOf("view_screen")))
+            if (control) {
+                response.getJSONObject("device").put("platform", "win32")
+                response.getJSONArray("grantedScopes").put("input_control")
+            }
             if (direct) {
                 val endpoint = JSONObject().put("kind", "ipv4_lan").put("host", "192.0.2.10").put("port", 9999)
                 response.put("directToken", "test-direct-token").put("directEndpoints", JSONArray().put(endpoint))

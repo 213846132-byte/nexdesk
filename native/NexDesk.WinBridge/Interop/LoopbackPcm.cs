@@ -4,11 +4,11 @@ using System.Runtime.InteropServices;
 
 namespace NexDesk.WinBridge.Interop
 {
-    // Converts the endpoint mix to 24 kHz, mono, signed 16-bit little endian.
+    // Converts the endpoint mix to 24 or 48 kHz, mono, signed 16-bit little endian.
     internal sealed class LoopbackPcm
     {
-        private const int OutputRate = 24_000;
-        private readonly byte[] chunk = new byte[OutputRate * 2 / 25];
+        private readonly int OutputRate;
+        private readonly byte[] chunk;
         private readonly MixFormat format;
         private readonly Action<byte[]> output;
         private int length;
@@ -16,8 +16,10 @@ namespace NexDesk.WinBridge.Interop
         private int count;
         private double sum;
 
-        public LoopbackPcm(MixFormat format, Action<byte[]> output)
+        public LoopbackPcm(MixFormat format, Action<byte[]> output, int rate = 24_000)
         {
+            OutputRate = rate;
+            chunk = new byte[rate * 2 / 50];
             this.format = format;
             this.output = output;
         }

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { ActiveSessionView, GatewayApi, LatencyReport, LatencyStats } from '../api';
 
 type Props = {api: GatewayApi; gatewayId: string; session?: ActiveSessionView; onResult: (result: LatencyReport | null) => void};
-const paths = {'direct-rtc':'WebRTC 直连','direct-ipv6':'IPv6 直连','direct-lan':'局域网直连','direct-mesh':'组网直连',relay:'信令中继'};
+const paths = {'direct-tcp':'TCP 直连','direct-rtc':'WebRTC 直连','direct-ipv6':'IPv6 直连','direct-lan':'局域网直连','direct-mesh':'组网直连',relay:'信令中继'};
 
 function Stats({title,stats}: {title:string;stats:LatencyStats}) {
   return <div className="latency-stat">

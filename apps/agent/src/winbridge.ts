@@ -52,7 +52,7 @@ export interface DesktopBridge {
   screenshot(params: ScreenCaptureParams): Promise<ScreenCaptureResult>;
   windows(): Promise<WindowInfo[]>;
   uiaTree(params: { windowHandle?: string; maxDepth?: number }): Promise<UiNode | null>;
-  statefulInput?(sessionId: string, events: DesktopInputEvent[]): Promise<void>;
+  statefulInput?(sessionId: string, events: DesktopInputEvent[]): Promise<void | { capabilities?: { relativeMove: boolean; xButtons: boolean } }>;
   click(params: InputClickParams): Promise<void>;
   move(params: InputMoveParams): Promise<void>;
   scroll(params: InputScrollParams): Promise<void>;
@@ -68,7 +68,7 @@ export interface DesktopBridge {
   ): StatusBarHandle;
   startVideo?(params: VideoStartParams, onFrame: (packet: Buffer) => void): VideoProcess;
   supportsSystemAudio?(): Promise<boolean>;
-  startSystemAudio?(controller: string, sink: SystemAudioSink): SystemAudioProcess;
+  startSystemAudio?(controller: string, sink: SystemAudioSink, owned?: boolean, highRate?: boolean): SystemAudioProcess;
   /** Optional teardown for bridges that keep a warm worker process alive. */
   dispose?(): void;
 }
@@ -359,9 +359,9 @@ export class ProcessDesktopBridge implements DesktopBridge {
     return result.available === true;
   }
 
-  startSystemAudio(controller: string, sink: SystemAudioSink): SystemAudioProcess {
+  startSystemAudio(controller: string, sink: SystemAudioSink, owned = false, highRate = false): SystemAudioProcess {
     if (process.platform !== 'win32') throw new WinBridgeUnavailableError('系统声音共享仅支持 Windows 被控端。');
-    return spawnSystemAudio(this.executable(), controller, sink);
+    return spawnSystemAudio(this.executable(), controller, sink, owned, highRate);
   }
 
   private readonly options: ProcessDesktopBridgeOptions;

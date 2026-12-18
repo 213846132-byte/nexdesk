@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  SYSTEM_AUDIO_MAX_READ_BYTES,
+  systemAudioReadLimit,
   SYSTEM_AUDIO_SAMPLE_RATE,
   type SystemAudioReadResult,
 } from '@nexdesk/protocol/audio';
@@ -18,16 +18,16 @@ const END_MESSAGE: Record<Extract<SystemAudioReadResult, { state: 'ended' }>['re
   unavailable: '被控端无法共享默认播放设备的声音',
 };
 
-export function scheduleSystemAudio(audio: BaseAudioContext, pcmBase64: string, scheduledUntil: number): number {
+export function scheduleSystemAudio(audio: BaseAudioContext, pcmBase64: string, scheduledUntil: number, sampleRate = SYSTEM_AUDIO_SAMPLE_RATE): number {
   if (!pcmBase64) return scheduledUntil;
   const bytes = atob(pcmBase64);
-  if (bytes.length > SYSTEM_AUDIO_MAX_READ_BYTES || bytes.length % 2 !== 0) {
+  if (bytes.length > systemAudioReadLimit(sampleRate) || bytes.length % 2 !== 0) {
     throw new Error('系统声音分片格式无效');
   }
   const now = audio.currentTime;
   if (scheduledUntil > now + 0.15) return scheduledUntil;
 
-  const buffer = audio.createBuffer(1, bytes.length / 2, SYSTEM_AUDIO_SAMPLE_RATE);
+  const buffer = audio.createBuffer(1, bytes.length / 2, sampleRate);
   const samples = buffer.getChannelData(0);
   for (let i = 0; i < samples.length; i++) {
     const value = bytes.charCodeAt(i * 2) | (bytes.charCodeAt(i * 2 + 1) << 8);
@@ -44,6 +44,7 @@ export function scheduleSystemAudio(audio: BaseAudioContext, pcmBase64: string, 
 
 export function RemoteSystemAudio({ api, session }: RemoteSystemAudioProps) {
   const { sessionId } = session;
+  const owned = session.mode === 'owned' && !session.trusted;
   const canRequest = session.device.platform === 'win32' && session.grantedScopes.includes('view_screen') &&
     typeof AudioContext !== 'undefined';
   const [supportedSession, setSupportedSession] = useState<string>();
@@ -85,12 +86,15 @@ export function RemoteSystemAudio({ api, session }: RemoteSystemAudioProps) {
     let streamId: string | undefined;
     let timer: number | undefined;
     let scheduledUntil = 0;
+    let sampleRate = SYSTEM_AUDIO_SAMPLE_RATE;
+    let socket: WebSocket | undefined;
     let markedPlaying = false;
     const callDeadline = () => AbortSignal.timeout(2_500);
 
     function stop(message?: string) {
       if (lifetime.signal.aborted) return;
       lifetime.abort();
+      socket?.close();
       stopRef.current = undefined;
       window.clearTimeout(timer);
       void audio.close().catch(() => {});
@@ -109,6 +113,44 @@ export function RemoteSystemAudio({ api, session }: RemoteSystemAudioProps) {
       stop(error instanceof Error ? error.message : '系统声音连接中断');
     }
 
+    function play(result: SystemAudioReadResult) {
+      if (result.state === 'ended') {
+        streamId = undefined;
+        stop(END_MESSAGE[result.reason]);
+        return;
+      }
+      if (result.state === 'playing') {
+        if (!markedPlaying) {
+          markedPlaying = true;
+          setState('playing');
+        }
+        scheduledUntil = scheduleSystemAudio(audio, result.pcmBase64, scheduledUntil, sampleRate);
+      }
+    }
+
+    function subscribe(id: string) {
+      let ws: WebSocket;
+      try { ws = api.openAudio(sessionId); }
+      catch { void read(id); return; }
+      socket = ws;
+      const fallback = () => {
+        if (socket !== ws || lifetime.signal.aborted) return;
+        socket = undefined;
+        window.clearTimeout(timer);
+        ws.close();
+        void read(id);
+      };
+      timer = window.setTimeout(fallback, 1500);
+      ws.onopen = () => ws.send(id);
+      ws.onerror = ws.onclose = fallback;
+      ws.onmessage = ({ data }) => {
+        if (socket !== ws || lifetime.signal.aborted) return;
+        window.clearTimeout(timer);
+        timer = window.setTimeout(fallback, 2500);
+        try { play(JSON.parse(data)); } catch { fallback(); }
+      };
+    }
+
     async function read(id: string) {
       const started = performance.now();
       try {
@@ -116,18 +158,8 @@ export function RemoteSystemAudio({ api, session }: RemoteSystemAudioProps) {
           lifetime.signal, callDeadline(),
         ]));
         if (lifetime.signal.aborted) return;
-        if (result.state === 'ended') {
-          streamId = undefined;
-          stop(END_MESSAGE[result.reason]);
-          return;
-        }
-        if (result.state === 'playing') {
-          if (!markedPlaying) {
-            markedPlaying = true;
-            setState('playing');
-          }
-          scheduledUntil = scheduleSystemAudio(audio, result.pcmBase64, scheduledUntil);
-        }
+        play(result);
+        if (lifetime.signal.aborted) return;
         const interval = result.state === 'pending' ? 250 : 50;
         timer = window.setTimeout(() => void read(id), Math.max(0, interval - (performance.now() - started)));
       } catch (error) {
@@ -143,24 +175,25 @@ export function RemoteSystemAudio({ api, session }: RemoteSystemAudioProps) {
       if (lifetime.signal.aborted) return;
       // Keep the start reply alive after cancellation so that a late grant can
       // still be stopped immediately. The host also has a short no-read timeout.
-      const stream = await api.rpc(sessionId, 'audio.start', {}, undefined, callDeadline());
+      const stream = await api.rpc(sessionId, 'audio.start', { sampleRate: 48000 }, undefined, callDeadline());
       if (lifetime.signal.aborted) {
         release(stream.streamId);
         return;
       }
       streamId = stream.streamId;
-      void read(streamId);
+      sampleRate = stream.sampleRate === 48000 ? 48000 : SYSTEM_AUDIO_SAMPLE_RATE;
+      subscribe(streamId);
     }).catch(fail);
   }
 
   if (!canRequest || supportedSession !== sessionId) return null;
   return (
     <div className="remote-system-audio">
-      <button type="button" onClick={() => state === 'off' ? start() : stopRef.current?.('')}>
-        {state === 'off' ? '请求系统声音' : state === 'pending' ? '取消声音请求' : '停止系统声音'}
+      <button type="button" className={owned ? "btn primary" : "btn"} onClick={() => state === 'off' ? start() : stopRef.current?.('')}>
+        {state === 'off' ? (owned ? '开启游戏声音' : '请求系统声音') : state === 'pending' ? '取消声音请求' : '停止系统声音'}
       </button>
       <span className="muted" role="status">
-        {state === 'pending' ? ' 等待被控端在本机确认' : state === 'playing' ? ' 正在接收系统声音' : notice}
+        {state === 'pending' ? (owned ? ' 正在连接游戏声音' : ' 等待被控端在本机确认') : state === 'playing' ? ' 正在接收系统声音' : notice}
       </span>
     </div>
   );

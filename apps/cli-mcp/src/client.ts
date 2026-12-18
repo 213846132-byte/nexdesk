@@ -75,7 +75,7 @@ export interface ActiveSession {
   directControlUrl?: string;
   rtcUntil?: number;
   measured?: RouteSample;
-  transport: 'relay' | 'direct-ipv6' | 'direct-lan' | 'direct-mesh' | 'direct-rtc';
+  transport: 'relay' | 'direct-tcp' | 'direct-ipv6' | 'direct-lan' | 'direct-mesh' | 'direct-rtc';
   directEndpoint?: string;
   directRttMs?: number;
   connectedAt: number;
@@ -673,7 +673,13 @@ export class NexDeskClient {
     if (this.sessions.get(frame.sessionId)?.transport === 'direct-rtc') {
       const pending = this.pending.get(frame.requestId);
       if (pending) pending.sentDirect = true;
-      if (this.peers.get(frame.sessionId)?.send(JSON.stringify(frame))) return;
+      const peer = this.peers.get(frame.sessionId);
+      if (peer?.send(JSON.stringify(frame))) return;
+      if (peer && frame.method.startsWith('input.')) {
+        // Never let a relay write overtake older input on a congested data channel.
+        peer.close();
+        return;
+      }
       if (pending) pending.sentDirect = false;
       this.sendFrame(frame);
       return;

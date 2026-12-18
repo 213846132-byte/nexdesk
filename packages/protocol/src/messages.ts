@@ -320,17 +320,37 @@ export interface VideoStartResult {
 
 export type DesktopInputEvent =
   | { kind: 'move'; x: number; y: number }
-  | { kind: 'button'; button: 'left' | 'right' | 'middle'; down: boolean; x: number; y: number }
+  | { kind: 'move_rel'; dx: number; dy: number }
+  | { kind: 'button'; button: 'left' | 'right' | 'middle' | 'x1' | 'x2'; down: boolean; x?: number; y?: number }
   | { kind: 'key'; scan: number; down: boolean; repeat?: boolean }
   | { kind: 'keepalive' | 'release' | 'probe' };
 
+export function isDesktopInputEvent(value: unknown): value is DesktopInputEvent {
+  if (!value || typeof value !== 'object') return false;
+  const e = value as Record<string, unknown>;
+  const int32 = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) &&
+    n >= -2147483648 && n <= 2147483647;
+  const coords = () => int32(e.x) && int32(e.y);
+  switch (e.kind) {
+    case 'move': return coords();
+    case 'move_rel': return int32(e.dx) && int32(e.dy) && Math.abs(e.dx) <= 4096 && Math.abs(e.dy) <= 4096;
+    case 'button': return typeof e.button === 'string' && ['left','right','middle','x1','x2'].includes(e.button) &&
+      typeof e.down === 'boolean' && ((e.x === undefined && e.y === undefined) || coords());
+    case 'key': return int32(e.scan) && e.scan > 0 && e.scan <= 0x17f && (e.scan & 255) > 0 &&
+      (e.scan & 255) <= 0x7f && typeof e.down === 'boolean' &&
+      (e.repeat === undefined || typeof e.repeat === 'boolean');
+    case 'probe': case 'release': case 'keepalive': return true;
+    default: return false;
+  }
+}
+
 export interface RpcMethodMap {
   'audio.status': { params: Record<string, never>; result: { available: boolean } };
-  'audio.start': { params: Record<string, never>; result: SystemAudioStreamParams };
+  'audio.start': { params: { sampleRate?: 48000 }; result: SystemAudioStreamParams };
   'audio.read': { params: SystemAudioStreamParams; result: SystemAudioReadResult };
   'audio.stop': { params: SystemAudioStreamParams; result: { stopped: boolean } };
   'net.ping': { params: Record<string, never>; result: { ok: true } };
-  'input.state': { params: { events: DesktopInputEvent[] }; result: { ok: true } };
+  'input.state': { params: { events: DesktopInputEvent[] }; result: { ok: true; capabilities?: { relativeMove: boolean; xButtons: boolean } } };
   'video.start': { params: VideoStartParams; result: VideoStartResult };
   'video.stop': { params: { streamId?: string }; result: { ok: boolean } };
   'video.keyframe': { params: { streamId?: string }; result: { ok: boolean } };

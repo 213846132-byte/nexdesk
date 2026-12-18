@@ -16,7 +16,7 @@ const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.NEXDESK_PLAYWRIGHT_MODULE || 'playwright');
 const root = fileURLToPath(new URL('../../', import.meta.url));
 
-test('synthetic audio requires host approval and reaches an offline browser through gateway and relay', { timeout: 30_000 }, async t => {
+test('owned audio negotiates 48 kHz and reaches an offline browser through gateway and relay', { timeout: 30_000 }, async t => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'nexdesk-audio-'));
   const originalConfig = process.env.NEXDESK_CONFIG_DIR;
   const ownerToken = randomUUID();
@@ -40,10 +40,10 @@ test('synthetic audio requires host approval and reaches an offline browser thro
   const captures = [];
   const bridge = {
     async supportsSystemAudio() { return true; },
-    startSystemAudio(_controller, sink) {
+    startSystemAudio(_controller, sink, owned, highRate) {
       let finish;
       const closed = new Promise(resolve => { finish = resolve; });
-      const capture = { sink, finish, stops: 0 };
+      const capture = { sink, finish, owned, highRate, stops: 0 };
       captures.push(capture);
       return { closed, stop() { capture.stops++; finish('stopped'); } };
     },
@@ -97,7 +97,7 @@ test('synthetic audio requires host approval and reaches an offline browser thro
     // entirely to memory. No operating-system playback device is opened.
     window.AudioContext = class {
       constructor() {
-        this.context = new OfflineAudioContext(1, 24_000, 24_000);
+        this.context = new OfflineAudioContext(1, 48_000, 48_000);
         window.audioFixture = this;
       }
       get currentTime() { return this.context.currentTime; }
@@ -112,10 +112,10 @@ test('synthetic audio requires host approval and reaches an offline browser thro
     };
   });
   const mount = () => page.evaluate(({ base, sessionId, device, scopes }) => {
-    window.mountAudio(base, { sessionId, device: { ...device, platform: 'win32' }, grantedScopes: scopes });
+    window.mountAudio(base, { sessionId, mode: "owned", device: { ...device, platform: 'win32' }, grantedScopes: scopes });
   }, { base: gateway.url, sessionId: session.sessionId, device: session.device, scopes: session.grantedScopes });
 
-  const start = page.getByRole('button', { name: '请求系统声音', exact: true });
+  const start = page.getByRole('button', { name: '开启游戏声音', exact: true });
   const rpcUrl = gateway.url + '/api/rpc';
   await page.route(rpcUrl, route => route.fulfill({
     status: 400, contentType: 'application/json', body: JSON.stringify({ error: 'METHOD_NOT_ALLOWED' }),
@@ -128,7 +128,7 @@ test('synthetic audio requires host approval and reaches an offline browser thro
   await start.waitFor();
   assert.deepEqual(captures, []);
   await start.click();
-  await page.getByText('等待被控端在本机确认').waitFor();
+  await page.getByText('正在连接游戏声音').waitFor();
   await waitForCapture(0);
   const syntheticPcm = Buffer.alloc(960);
   for (let i = 0; i < syntheticPcm.length; i += 2) syntheticPcm.writeInt16LE(-8192, i);
@@ -138,15 +138,20 @@ test('synthetic audio requires host approval and reaches an offline browser thro
   await page.getByText('被控端未同意共享系统声音').waitFor();
   assert.equal(await page.evaluate(() => window.audioFixture.closed), true);
 
+  const subscribed = page.waitForEvent('websocket', socket => socket.url().endsWith('/audio'));
   await start.click();
   await waitForCapture(1);
+  await subscribed;
+  assert.equal(captures[1].owned, true);
+  assert.equal(captures[1].highRate, true);
   captures[1].sink.ready();
-  captures[1].sink.pcm(syntheticPcm);
+  // A full 120 ms negotiated chunk must also survive the browser decoder.
+  captures[1].sink.pcm(Buffer.concat(Array(12).fill(syntheticPcm)));
   await page.getByText('正在接收系统声音').waitFor();
   await page.waitForFunction(() => window.audioFixture.scheduled);
   const rendered = await page.evaluate(async () => {
     const audio = await window.audioFixture.context.startRendering();
-    return audio.getChannelData(0).slice(960, 964).join(',');
+    return audio.getChannelData(0).slice(1920, 1924).join(',');
   });
   assert.equal(rendered, '-0.25,-0.25,-0.25,-0.25');
   await page.getByRole('button', { name: '停止系统声音' }).click();
@@ -163,6 +168,7 @@ test('synthetic audio requires host approval and reaches an offline browser thro
   await page.getByText('被控端已停止共享系统声音').waitFor();
   assert.equal(await page.evaluate(() => window.audioFixture.closed), true);
 
+  await page.evaluate(() => { window.WebSocket = class { constructor() { throw Error('legacy'); } }; });
   await start.click();
   await waitForCapture(3);
   captures[3].sink.ready();

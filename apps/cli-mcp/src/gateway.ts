@@ -1309,7 +1309,7 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
   server.on('upgrade', (req, socket, head) => {
     try {
       const url = new URL(req.url ?? '/', 'http://' + req.headers.host);
-      const route = /^\/api\/sessions\/([^/]+)\/(video|input)$/.exec(url.pathname);
+      const route = /^\/api\/sessions\/([^/]+)\/(video|input|audio)$/.exec(url.pathname);
       if (!route) { socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n'); return; }
       const origin = req.headers.origin ? new URL(req.headers.origin) : undefined;
       const sameOrigin = !origin || ((origin.protocol === 'http:' || origin.protocol === 'https:') && origin.host === url.host);
@@ -1322,6 +1322,42 @@ export async function createLocalGateway(options: LocalGatewayOptions = {}): Pro
         return;
       }
       const sessionId = decodeURIComponent(route[1]!);
+      if (route[2] === 'audio') {
+        const connection = client;
+        const session = connection.getSession(sessionId);
+        if (!session?.grantedScopes.includes('view_screen') || !connection.connected) {
+          socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+          return;
+        }
+        // Subscribe only to an existing session-bound lease. Never grant capture on upgrade.
+        videoServer.handleUpgrade(req, socket, head, ws => {
+          let timer = setTimeout(() => ws.close(1008), 2000);
+          const off = connection.on('sessionClosed', info => {
+            if (info.sessionId === sessionId) ws.close();
+          });
+          ws.once('close', () => { clearTimeout(timer); off(); });
+          ws.on('error', () => ws.terminate());
+          ws.once('message', bytes => {
+            clearTimeout(timer);
+            const streamId = bytes.toString();
+            if (!/^[a-f0-9-]{36}$/i.test(streamId)) return ws.close(1008);
+            const pump = async () => {
+              if (ws.readyState !== WebSocket.OPEN) return;
+              if (connection.getSession(sessionId) !== session || ws.bufferedAmount > 32768) return ws.close();
+              try {
+                const start = Date.now();
+                const result = await connection.rpc(sessionId, 'audio.read', { streamId }, 'human:desktop-ui', 2200);
+                if (ws.readyState !== WebSocket.OPEN) return;
+                ws.send(JSON.stringify(result));
+                if (result.state === 'ended') return ws.close();
+                timer = setTimeout(pump, Math.max(0, (result.state === 'pending' ? 100 : 20) - (Date.now() - start)));
+              } catch { ws.close(); }
+            };
+            void pump();
+          });
+        });
+        return;
+      }
       if (route[2] === 'input') {
         const session = client.getSession(sessionId);
         if (!acceptsInput(client, session) || inputChannels.has(sessionId)) {

@@ -249,7 +249,7 @@ internal static partial class Program
         {
             if (uri.Host == "api.github.com")
                 return Response("{\"tag_name\":\"v1.0.0\",\"draft\":false,\"prerelease\":false}");
-            if (uri.AbsoluteUri == "https://github.com/213846132-byte/nexdesk/releases/download/v1.0.0/version.json")
+            if (uri.AbsoluteUri == "https://github.com/sldgtr/nexdesk/releases/download/v1.0.0/version.json")
                 return Redirect("https://release-assets.githubusercontent.com/metadata");
             if (uri.AbsoluteUri == "https://release-assets.githubusercontent.com/metadata") return Response(Json("1.0.0"));
             throw new Exception("unexpected endpoint " + uri);
@@ -261,7 +261,7 @@ internal static partial class Program
         await Reject(() => mismatch.ReadReleaseAsync(new ReleaseVersion("1.0.0"), CancellationToken.None), "metadata differs from pinned tag");
         byte[] payload = File.ReadAllBytes(Path.Combine(test, "first.zip"));
         string expected = Package.Hash(new MemoryStream(payload));
-        const string release = "https://github.com/213846132-byte/nexdesk/releases/download/v1.0.0/";
+        const string release = "https://github.com/sldgtr/nexdesk/releases/download/v1.0.0/";
         using var download = new GitHubReleases(new Stub(uri =>
         {
             if (uri.AbsoluteUri == release + Package.ChecksumsName) return Response(expected + "  " + Package.ArchiveName);

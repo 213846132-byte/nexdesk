@@ -99,7 +99,7 @@ public partial class MainWindow : Window
         {
             if (!automatic)
                 MessageBox.Show("当前从解压目录运行。请从官方 GitHub 发行页下载并打开 NexDesk.Setup.exe。\n\n" +
-                    "https://github.com/213846132-byte/nexdesk/releases", "NexDesk 安装与更新");
+                    "https://github.com/sldgtr/nexdesk/releases", "NexDesk 安装与更新");
             return;
         }
         try

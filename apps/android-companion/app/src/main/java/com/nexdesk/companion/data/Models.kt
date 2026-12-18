@@ -51,7 +51,8 @@ data class ActiveSession(
     val trusted: Boolean = false,
     val transport: String = "relay",
     val directEndpoint: String? = null,
-    val directRttMs: Long? = null
+    val directRttMs: Long? = null,
+    val owned: Boolean = false
 )
 
 data class ScreenFrame(

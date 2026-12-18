@@ -9,6 +9,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppUpdaterTest {
+    @Test fun defaultRepository() {
+        assertEquals("https://api.github.com/repos/sldgtr/nexdesk/releases/latest",
+            UpdateParsers.DEFAULT_GITHUB_RELEASE_API)
+    }
+
     private val hash = "0123456789abcdef".repeat(4)
     private val apkUrl = "https://github.com/owner/repo/releases/download/v0.2.2/NexDesk-Android.apk"
     private val manifestUrl = "https://github.com/owner/repo/releases/download/v0.2.2/android-update.json"

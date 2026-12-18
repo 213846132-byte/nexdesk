@@ -91,6 +91,27 @@ private enum class MainTab(val label: String) {
 }
 
 class MainActivity : ComponentActivity() {
+    internal var desktopDevices: DesktopDevices? = null
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent) =
+        desktopDevices?.keyboard(event) == true || super.dispatchKeyEvent(event)
+
+    override fun dispatchTouchEvent(event: android.view.MotionEvent) =
+        desktopDevices?.mouse(event) == true || super.dispatchTouchEvent(event)
+
+    override fun dispatchGenericMotionEvent(event: android.view.MotionEvent) =
+        desktopDevices?.mouse(event) == true || super.dispatchGenericMotionEvent(event)
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) desktopDevices?.reset()
+    }
+
+    override fun onPause() {
+        desktopDevices?.reset()
+        super.onPause()
+    }
+
     private val openHostTabRequests = MutableStateFlow(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {

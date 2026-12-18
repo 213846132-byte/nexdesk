@@ -18,7 +18,10 @@ namespace NexDesk.WinBridge.Commands
 
         public static void Run(CommandLine commandLine)
         {
-            commandLine.EnsureOnly("controller", "probe");
+            commandLine.EnsureOnly("controller", "probe", "mode", "rate");
+            bool owned = commandLine.OptionalString("mode") == "owned";
+            int rate = commandLine.OptionalInt("rate", 24000);
+            if (rate != 24000 && rate != 48000) throw new UsageException("Invalid audio rate.");
             bool available = Environment.UserInteractive && Console.IsInputRedirected;
             if (commandLine.OptionalBool("probe", false))
             {
@@ -33,7 +36,7 @@ namespace NexDesk.WinBridge.Commands
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
 
             using var cancel = new CancellationTokenSource();
-            using var form = new AudioShareForm(controller);
+            using var form = new AudioShareForm(controller, owned);
             using var timer = new Timer { Interval = ApprovalMilliseconds };
             Thread? capture = null;
             string reason = "denied";
@@ -52,21 +55,24 @@ namespace NexDesk.WinBridge.Commands
             }
 
             timer.Tick += (_, _) => End("expired");
-            form.Approved += (_, _) =>
+            void StartCapture()
             {
                 if (capture != null || cancel.IsCancellationRequested) return;
                 reason = "stopped";
                 timer.Stop();
-                timer.Interval = ShareMilliseconds;
-                timer.Start();
-                form.ShowSharing();
+                if (!owned)
+                {
+                    timer.Interval = ShareMilliseconds;
+                    timer.Start();
+                    form.ShowSharing();
+                }
                 capture = new Thread(() =>
                 {
                     try
                     {
                         LoopbackAudio.Capture(cancel.Token,
                             () => JsonOut.Write(new { @event = "ready" }),
-                            pcm => JsonOut.Write(new { @event = "pcm", data = Convert.ToBase64String(pcm) }));
+                            pcm => JsonOut.Write(new { @event = "pcm", data = Convert.ToBase64String(pcm) }), rate);
                     }
                     catch (Exception error) when (!cancel.IsCancellationRequested)
                     {
@@ -80,7 +86,15 @@ namespace NexDesk.WinBridge.Commands
                 }) { IsBackground = true, Name = "NexDesk.WasapiLoopback" };
                 capture.SetApartmentState(ApartmentState.STA);
                 capture.Start();
-            };
+            }
+            if (owned)
+            {
+                // Keep the hidden message window for lock/disconnect notifications.
+                form.ShowInTaskbar = false;
+                form.Opacity = 0;
+                form.TopMost = false;
+            }
+            else form.Approved += (_, _) => StartCapture();
             form.FormClosing += (_, _) => cancel.Cancel();
             form.Shown += (_, _) =>
             {
@@ -89,7 +103,8 @@ namespace NexDesk.WinBridge.Commands
                     End("unavailable");
                     return;
                 }
-                timer.Start();
+                if (owned) { form.Hide(); StartCapture(); }
+                else timer.Start();
                 new Thread(() =>
                 {
                     try { Console.In.ReadLine(); }
@@ -112,8 +127,12 @@ namespace NexDesk.WinBridge.Commands
             private readonly string controller;
             private bool watching;
 
-            public AudioShareForm(string controller)
+            private readonly bool background;
+            protected override bool ShowWithoutActivation => background;
+
+            public AudioShareForm(string controller, bool background)
             {
+                this.background = background;
                 this.controller = controller;
                 Text = "NexDesk · 系统声音共享";
                 Font = new Font("Microsoft YaHei UI", 10);

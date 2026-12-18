@@ -75,6 +75,17 @@ class NexDeskSignalingClient internal constructor(
     private var directJob: Job? = null
     private var directAttempt: DirectAttempt? = null
     private var directSocket: WebSocket? = null
+    internal val audio = com.nexdesk.companion.audio.RemoteAudioPlayer(this, scope,
+        rpc = { id, method, params -> rpcSuspend(method, params, expectedSessionId = id).getOrThrow() },
+        stopRemote = { id, stream ->
+            if (_session.value?.sessionId == id) {
+                val payload = frame("rpc.request").put("requestId", newId()).put("sessionId", id)
+                    .put("method", "audio.stop").put("actor", "human:android")
+                    .put("params", JSONObject().put("streamId", stream)).toString()
+                if (directSocket?.send(payload) != true) socket?.send(payload)
+            }
+        })
+
     private val pendingRpcs = mutableMapOf<String, PendingRpc>()
     internal class VideoFeed(val sessionId: String, val transport: String) {
         val streamId = UUID.randomUUID().toString()
@@ -207,6 +218,8 @@ class NexDeskSignalingClient internal constructor(
         reconnectFailures = 0
         reconnectJob?.cancel()
         reconnectJob = null
+        audio.stop()
+        releaseInput()
         val previous = socket
         socket = null
         resetConnection("未连接")
@@ -229,6 +242,8 @@ class NexDeskSignalingClient internal constructor(
         reconnectJob?.cancel()
         reconnectJob = null
         reconnectFailures = 0
+        audio.stop()
+        releaseInput()
         val previous = socket
         if (previous != null) rememberSessionForRecovery()
         socket = null
@@ -547,6 +562,103 @@ class NexDeskSignalingClient internal constructor(
         }
     }
 
+    internal suspend fun probeInput(id: String) = com.nexdesk.companion.input.InputCaps.parse(
+        rpcSuspend("input.state", JSONObject().put("events", JSONArray().put(JSONObject().put("kind", "probe"))),
+            expectedSessionId = id).getOrNull()
+    )
+
+    // All input state is confined to the client monitor. No event payload is retained for replay.
+    private data class InputReceipt(val socket: WebSocket, val release: Boolean, val timer: Job)
+    private val inputs = mutableMapOf<String, InputReceipt>()
+    private val _inputEpoch = MutableStateFlow(0L)
+    internal val inputEpoch = _inputEpoch.asStateFlow()
+    private var inputActive = false
+    private var latestRelease: String? = null
+    private var recoveringInput = false
+    private var retryInput: Job? = null
+
+    @Synchronized
+    internal fun sendInput(id: String, transport: String, events: List<JSONObject>, epoch: Long = inputEpoch.value) {
+        val active = _session.value ?: return
+        if (active.sessionId != id || active.transport != transport || epoch != inputEpoch.value ||
+            recoveringInput || events.isEmpty() || "input_control" !in active.grantedScopes ||
+            active.device.platform != "win32") return
+        if (inputs.size >= 24) return recoverInput()
+        if (events.any { it.optBoolean("down") }) {
+            inputActive = true
+            latestRelease = null
+        }
+        queueInput(id, events, events.last().optString("kind") == "release")
+    }
+
+    private fun queueInput(id: String, events: List<JSONObject>, release: Boolean) {
+        val destination = directSocket ?: socket ?: return
+        val token = newId()
+        val payload = frame("rpc.request").put("requestId", token).put("sessionId", id)
+            .put("method", "input.state").put("actor", "human:android")
+            .put("params", JSONObject().put("events", JSONArray(events))).toString()
+        if (release) latestRelease = token
+        if (!destination.send(payload)) {
+            if (destination === directSocket) {
+                directClosed(destination)
+                destination.cancel()
+            } else if (recoveringInput) {
+                scheduleInputRetry()
+            } else recoverInput()
+            return
+        }
+        inputs[token] = InputReceipt(destination, release, scope.launch {
+            delay(4000)
+            synchronized(this@NexDeskSignalingClient) { settleInput(destination, token, false) }
+        })
+    }
+
+    private fun settleInput(source: WebSocket, token: String, ok: Boolean) {
+        val receipt = inputs[token] ?: return
+        if (receipt.socket !== source) return
+        inputs.remove(token)
+        receipt.timer.cancel()
+        if (!ok) {
+            if (recoveringInput) scheduleInputRetry() else recoverInput()
+        } else if (receipt.release && token == latestRelease) {
+            inputActive = false
+            latestRelease = null
+            if (recoveringInput) _inputEpoch.value++
+            recoveringInput = false
+        }
+    }
+
+    private fun clearReceipts() {
+        retryInput?.cancel()
+        retryInput = null
+        inputs.values.forEach { it.timer.cancel() }
+        inputs.clear()
+        latestRelease = null
+    }
+
+    private fun recoverInput() {
+        clearReceipts()
+        _inputEpoch.value++
+        recoveringInput = true
+        releaseInput()
+    }
+
+    private fun scheduleInputRetry() {
+        val epoch = inputEpoch.value
+        retryInput = scope.launch {
+            delay(1000)
+            synchronized(this@NexDeskSignalingClient) {
+                if (recoveringInput && inputEpoch.value == epoch) releaseInput()
+            }
+        }
+    }
+
+    private fun releaseInput() {
+        val active = _session.value ?: return
+        if ((inputActive || recoveringInput) && "input_control" in active.grantedScopes)
+            queueInput(active.sessionId, listOf(JSONObject().put("kind", "release")), true)
+    }
+
     suspend fun sendClick(
         x: Int, y: Int, button: String = "left", doubleClick: Boolean = false, expectedSessionId: String? = null
     ): Result<Unit> = rpcSuspend("input.click", JSONObject().put("x", x).put("y", y)
@@ -734,6 +846,7 @@ class NexDeskSignalingClient internal constructor(
                 if (requestId == sessionRequest?.id) sessionRequest = null
                 if (requestId == trustedQueryId) trustedQueryId = null
                 val error = message.optString("message", message.optString("code", "未知错误"))
+                if (requestId in inputs) return settleInput(webSocket, requestId, false)
                 val pending = pendingRpcs[requestId]
                 if (pending != null && pending.socket === webSocket) {
                     pendingRpcs.remove(requestId)
@@ -806,6 +919,8 @@ class NexDeskSignalingClient internal constructor(
             return
         }
         val origin = socket
+        audio.stop()
+        releaseInput()
         if (current != null) sendClose(current.sessionId)
         if (socket !== origin) return
         resetSession("会话已切换")
@@ -816,7 +931,8 @@ class NexDeskSignalingClient internal constructor(
             showNotice("会话返回了不匹配的授权")
             return
         }
-        val active = ActiveSession(sessionId, device, granted, trusted = message.optBoolean("trusted"))
+        val active = ActiveSession(sessionId, device, granted, trusted = message.optBoolean("trusted"),
+            owned = request.target != null && request.target.trustId == null)
         activeTarget = request.target?.copy(scopes = granted, recovering = false)
         _session.value = active
         _privacyEnabled.value = deviceJson?.optJSONObject("stream")?.optBoolean("privacyScreenActive") == true
@@ -902,6 +1018,12 @@ class NexDeskSignalingClient internal constructor(
     }
 
     private fun resetSession(reason: String) {
+        audio.stop()
+        releaseInput()
+        clearReceipts()
+        _inputEpoch.value++
+        recoveringInput = false
+        inputActive = false
         closeVideoFeed()
         directJob?.cancel()
         directJob = null
@@ -909,7 +1031,7 @@ class NexDeskSignalingClient internal constructor(
         directAttempt = null
         directSocket = null
         direct?.authenticated?.complete(false)
-        direct?.socket?.cancel()
+        direct?.socket?.close(1000, "session ended")
         _session.value = null
         activeTarget = null
         _displays.value = emptyList()
@@ -1004,6 +1126,11 @@ class NexDeskSignalingClient internal constructor(
 
     private fun settleRpc(webSocket: WebSocket, message: JSONObject) {
         val requestId = message.optString("requestId")
+        if (requestId in inputs && message.optString("sessionId") == _session.value?.sessionId) {
+            settleInput(webSocket, requestId, message.opt("ok") == true &&
+                message.optJSONObject("result")?.opt("ok") == true)
+            return
+        }
         val pending = pendingRpcs[requestId] ?: return
         if (pending.socket !== webSocket || pending.sessionId != message.optString("sessionId")) return
         pendingRpcs.remove(requestId)
@@ -1043,6 +1170,26 @@ class NexDeskSignalingClient internal constructor(
                 DirectAttempt(newSocket, authenticated).also { directAttempt = it }
             }
             val accepted = withTimeoutOrNull(DIRECT_TIMEOUT_MS) { attempt.authenticated.await() } == true
+            val needRelayFence = accepted && synchronized(this) {
+                val active = _session.value
+                if (directAttempt === attempt && active?.sessionId == sessionId &&
+                    (inputActive || inputs.isNotEmpty() || recoveringInput)) {
+                    recoveringInput = true
+                    _inputEpoch.value++
+                    true
+                } else false
+            }
+            // Fence all in-flight relay inputs before upgrading to direct so a late relay release
+            // can never arrive after new key/button presses on the direct socket.
+            val relayFenced = if (needRelayFence) {
+                withTimeoutOrNull(1500L) {
+                    rpcSuspend(
+                        "input.state",
+                        JSONObject().put("events", JSONArray().put(JSONObject().put("kind", "release"))),
+                        expectedSessionId = sessionId
+                    ).getOrNull()?.optBoolean("ok") == true
+                } == true
+            } else false
             synchronized(this) {
                 val active = _session.value
                 if (directAttempt === attempt && active?.sessionId == sessionId && accepted) {
@@ -1053,6 +1200,18 @@ class NexDeskSignalingClient internal constructor(
                     }
                     closeVideoFeed()
                     directSocket = attempt.socket
+                    if (needRelayFence) {
+                        clearReceipts()
+                        if (relayFenced) {
+                            inputActive = false
+                            recoveringInput = false
+                            _inputEpoch.value++
+                        } else {
+                            recoverInput()
+                        }
+                    } else if (inputActive || inputs.isNotEmpty() || recoveringInput) {
+                        recoverInput()
+                    }
                     _session.value = active.copy(
                         transport = transport,
                         directEndpoint = url.toString().replaceFirst("http://", "ws://"),
@@ -1063,6 +1222,16 @@ class NexDeskSignalingClient internal constructor(
                 }
                 if (directAttempt === attempt) directAttempt = null
                 attempt.socket.cancel()
+                if (needRelayFence && _session.value?.sessionId == sessionId) {
+                    clearReceipts()
+                    if (relayFenced) {
+                        inputActive = false
+                        recoveringInput = false
+                        _inputEpoch.value++
+                    } else {
+                        recoverInput()
+                    }
+                }
             }
         }
     }
@@ -1097,6 +1266,7 @@ class NexDeskSignalingClient internal constructor(
                 when (message.optString("type")) {
                     "direct.authed" -> authenticated.complete(message.optBoolean("ok"))
                     "rpc.response" -> if (directSocket === webSocket) settleRpc(webSocket, message)
+                    "error" -> settleInput(webSocket, message.optString("requestId"), false)
                 }
             }
         }
@@ -1125,6 +1295,8 @@ class NexDeskSignalingClient internal constructor(
 
         closeVideoFeed()
         directSocket = null
+        audio.stop()
+        if (inputActive || inputs.isNotEmpty() || recoveringInput) recoverInput()
         _session.value?.let { active ->
             _session.value = active.copy(transport = "relay", directEndpoint = null, directRttMs = null)
             _statusText.value = "已连接 ${active.device.name} · 中继"
@@ -1215,11 +1387,13 @@ class NexDeskSignalingClient internal constructor(
         const val DIRECT_TIMEOUT_MS = 2_500L
         val DIRECT_KINDS = listOf("ipv6", "ipv4_lan", "easytier")
         val RPC_SCOPES = mapOf(
+            "audio.status" to "view_screen", "audio.start" to "view_screen",
+            "audio.read" to "view_screen", "audio.stop" to "view_screen",
             "video.start" to "view_screen", "video.keyframe" to "view_screen",
             "screen.capture" to "view_screen", "screen.displays" to "view_screen",
             "sys.info" to "view_screen", "stream.prepare" to "view_screen",
             "input.click" to "input_control", "input.scroll" to "input_control", "input.type" to "input_control",
-            "input.hotkey" to "input_control", "stream.privacy" to "input_control",
+            "input.state" to "input_control", "input.hotkey" to "input_control", "stream.privacy" to "input_control",
             "clipboard.get" to "input_control", "clipboard.set" to "input_control",
             "shell.exec" to "shell_exec", "power.wol" to "shell_exec"
         )

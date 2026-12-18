@@ -122,7 +122,7 @@ async function fixture(t, legacy = false, transport = 'direct-lan', channel = fa
           window.blockInput = false;
           await new Promise(done => { window.unblock = done; });
         }
-        return { ok: true };
+        return { ok: true, capabilities: { relativeMove: true, xButtons: true } };
       } },
       session: { sessionId: 'mock', device: { platform: 'win32' }, grantedScopes: ['view_screen','input_control'], transport },
       privacyEnabled: false, onTogglePrivacy() {}, onOpenHighRefresh() {}, onNotice(text) { window.notices.push(text); },
@@ -366,4 +366,69 @@ test('old gateway keeps exactly one HTTP operation in flight', async t => {
   await page.evaluate(() => window.unblock());
   assert.equal(await page.evaluate(() => calls.filter(([m]) => m === 'input.scroll').length), 3);
   assert.equal(await page.evaluate(() => inputs.length), 0);
+});
+
+test('direct game lock coalesces deltas, flushes on side buttons and releases on Escape', async t => {
+  const page = await fixture(t, false, 'direct-rtc', true);
+  await page.evaluate(() => {
+    const canvas = document.querySelector('canvas');
+    let lock;
+    Object.defineProperty(document, 'pointerLockElement', { get: () => lock });
+    canvas.requestPointerLock = async options => {
+      if (options?.unadjustedMovement) throw Error('unsupported');
+      lock = canvas;
+      document.dispatchEvent(new Event('pointerlockchange'));
+    };
+    document.exitPointerLock = () => {
+      lock = null;
+      document.dispatchEvent(new Event('pointerlockchange'));
+    };
+    document.querySelector('.live-stage').requestFullscreen = async () => { throw Error('unsupported'); };
+    window.pointer = (type, data) => canvas.dispatchEvent(new PointerEvent(type, {
+      bubbles: true, isPrimary: true, pointerId: 1, pointerType: 'mouse', ...data,
+    }));
+  });
+  await page.getByRole('button', { name: '游戏模式', exact: true }).click();
+  await page.getByText('游戏模式 · 已锁鼠').waitFor();
+  await page.evaluate(() => {
+    pointer('pointermove', { movementX: 11, movementY: 3 });
+    pointer('pointermove', { movementX: -4, movementY: 5 });
+    pointer('pointerdown', { button: 3, buttons: 8 });
+    pointer('pointermove', { button: 4, buttons: 24 });
+  });
+  await page.keyboard.press('Escape');
+  assert.deepEqual(await page.evaluate(() => inputs.flatMap(f => f.params.events)), [
+    { kind: 'move_rel', dx: 7, dy: 8 }, { kind: 'button', button: 'x1', down: true },
+    { kind: 'button', button: 'x2', down: true }, { kind: 'release' },
+  ]);
+  await page.evaluate(() => pointer('pointerdown', { button: 0, buttons: 1 }));
+  await page.getByText('游戏模式 · 已锁鼠').waitFor();
+  await page.evaluate(() => pointer('pointermove', { movementX: 4, movementY: 0 }));
+  await page.clock.runFor(9);
+  assert.deepEqual(await page.evaluate(() => inputs.at(-1).params.events), [{ kind: 'move_rel', dx: 4, dy: 0 }]);
+  assert.equal(await page.evaluate(() => sockets.at(-1).url.searchParams.get('fps')), '120');
+  await page.evaluate(() => sockets.at(-1).onclose());
+  await page.waitForFunction(() => sockets.at(-1).url.searchParams.get('fps') === '60', null, { timeout: 3000 });
+  await page.keyboard.press('Control+Alt+g');
+  await page.getByRole('button', { name: '游戏模式', exact: true }).waitFor();
+});
+
+test('desktop side clicks include coordinates and switching direct routes renews input', async t => {
+  const page = await fixture(t, false, 'direct-lan', true);
+  await page.locator('canvas').evaluate(canvas => {
+    const { left, top } = canvas.getBoundingClientRect();
+    canvas.setPointerCapture = () => {};
+    for (const [type, buttons] of [['pointerdown', 16], ['pointerup', 0]]) {
+      canvas.dispatchEvent(new PointerEvent(type, { bubbles: true, button: 4, buttons, pointerId: 2,
+        isPrimary: true, clientX: left + 30, clientY: top + 20 }));
+    }
+    window.previous = inputSocket;
+    switchSession({ sessionId: 'mock', device: { platform: 'win32' }, grantedScopes: ['input_control'], transport: 'direct-rtc' });
+  });
+  await page.waitForFunction(() => previous.readyState === 3 && previous !== inputSocket, null, { timeout: 3000 });
+  const events = await page.evaluate(() => inputs.flatMap(frame => frame.params.events));
+  assert.deepEqual(events.slice(0, 2).map(e => [e.button, e.down, e.x, e.y]), [
+    ['x2', true, 180, 120], ['x2', false, 180, 120],
+  ]);
+  assert.equal(events.at(-1).kind, 'release');
 });

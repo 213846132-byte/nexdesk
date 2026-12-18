@@ -6,7 +6,7 @@ type CanvasInput = DesktopInputEvent
   | ({ kind: 'click'; button: 'left' | 'right' | 'middle' } & Point)
   | { kind: 'text'; text: string; sent?: () => void }
   | { kind: 'hotkey'; keys: string[]; sent?: () => void }
-  | ({ kind: 'wheel'; deltaY: number; deltaX: number } & Point);
+  | ({ kind: 'wheel'; deltaY: number; deltaX: number } & Partial<Point>);
 type Method = 'input.state' | 'input.click' | 'input.move' | 'input.scroll' | 'input.type' | 'input.hotkey';
 type Request = { [K in Method]: { method: K; params: RpcMethodMap[K]['params']; sent?: () => void } }[Method];
 
@@ -14,7 +14,7 @@ function isState(event: CanvasInput): event is DesktopInputEvent {
   return event.kind !== 'click' && event.kind !== 'wheel' && event.kind !== 'text' && event.kind !== 'hotkey';
 }
 
-// Only the negotiated relay socket gets a window. HTTP always waits for the
+// Only the negotiated input socket gets a window. HTTP always waits for the
 // preceding reply. No pending or queued write survives a socket failure.
 export class CanvasInputQueue {
   private events: CanvasInput[] = [];
@@ -78,6 +78,15 @@ export class CanvasInputQueue {
 
   push(event: CanvasInput) {
     const last = this.events.at(-1);
+    if (event.kind === 'move_rel') {
+      if (!event.dx && !event.dy) return;
+      if (last?.kind === 'move_rel' && Math.abs(last.dx + event.dx) <= 4096 && Math.abs(last.dy + event.dy) <= 4096) {
+        last.dx += event.dx;
+        last.dy += event.dy;
+        if (!last.dx && !last.dy) this.events.pop();
+        return;
+      }
+    }
     if (event.kind === 'move' && last?.kind === 'move') this.events[this.events.length - 1] = event;
     else if (event.kind === 'keepalive' && (this.http || this.events.length)) return;
     else if (this.events.length >= 256) {
@@ -85,8 +94,8 @@ export class CanvasInputQueue {
       this.failed(new Error('输入积压，已取消待发操作'));
       return;
     } else this.events.push(event);
-    if (event.kind === 'move') {
-      this.scheduled ??= setTimeout(() => { this.scheduled = undefined; this.drain(); }, 16);
+    if (event.kind === 'move' || event.kind === 'move_rel') {
+      this.scheduled ??= setTimeout(() => { this.scheduled = undefined; this.drain(); }, event.kind === 'move_rel' ? 8 : 16);
     } else {
       clearTimeout(this.scheduled);
       this.scheduled = undefined;
@@ -100,9 +109,9 @@ export class CanvasInputQueue {
     this.events = [];
   }
 
-  release() {
+  release(force = false) {
     this.clear();
-    if (this.touched) this.push({ kind: 'release' });
+    if (force || this.touched) this.push({ kind: 'release' });
   }
 
   async close() {

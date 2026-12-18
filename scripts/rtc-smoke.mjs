@@ -16,7 +16,8 @@ test('signaling, ICE transport, scoped control and session teardown', {timeout: 
   const server = createSignalingServer({host: '127.0.0.1', port: 0, ownerToken, dataDir});
   const {port} = await server.start();
   const serverUrl = 'ws://127.0.0.1:' + port + '/ws';
-  const bridge = {startStatusBar() {return {close(){}, updateActivity(){}}}};
+  const input = [];
+  const bridge = {async statefulInput(_, events) { input.push(...events); }, startStatusBar() {return {close(){}, updateActivity(){}}}};
   const agent = createNexDeskAgent({mode:'owned', deviceId: 'rtc-test', serverUrl, ownerToken,
     allowAssistCode: false, directPort: 0, localApiPort: 0, dataDir: path.join(dataDir, 'host'), bridge});
   const client = new NexDeskClient({serverUrl, ownerToken, controllerId: 'rtc-test-control', disableDirectTcp: true});
@@ -63,4 +64,12 @@ test('signaling, ICE transport, scoped control and session teardown', {timeout: 
   await client.disconnect(session.sessionId);
   assert.equal(client.peerTimers.has(session.sessionId),false);
   assert.equal(client.getSession(session.sessionId), undefined);
+
+  const game = await client.connectOwned('rtc-test', ['view_screen', 'input_control']);
+  for (let i = 0; i < 180 && game.transport === 'relay'; i++) await delay(100);
+  assert.equal(game.transport, 'direct-rtc');
+  const events = [{kind:'button', button:'x2', down:true}, {kind:'move_rel', dx:11, dy:-17}, {kind:'release'}];
+  await Promise.all(events.map(event => client.rpc(game.sessionId, 'input.state', { events:[event] }, 'human:test', 2500)));
+  assert.deepEqual(input, events);
+  await client.disconnect(game.sessionId);
 });

@@ -1,6 +1,6 @@
 import WebSocket from 'ws';
 import type { ActiveSession, NexDeskClient } from './client.js';
-import type { RpcMethodMap } from '@nexdesk/protocol';
+import { isDesktopInputEvent, type RpcMethodMap } from '@nexdesk/protocol';
 
 const WINDOW = 48;
 const ACTOR = 'human:desktop-ui';
@@ -9,25 +9,53 @@ const methods = ['input.state', 'input.scroll', 'input.type', 'input.hotkey'] as
 type InputMethod = typeof methods[number];
 
 export function acceptsInput(client: NexDeskClient, session?: ActiveSession): session is ActiveSession {
-  return client.connected && session?.transport === 'relay' && session.device.platform === 'win32'
+  return client.connected && !!session &&
+    ['relay', 'direct-tcp', 'direct-lan', 'direct-ipv6', 'direct-mesh', 'direct-rtc'].includes(session.transport) && session.device.platform === 'win32'
     && session.grantedScopes.includes('input_control') && client.getSession(session.sessionId) === session;
 }
 
-// The browser and the signaling relay each have one FIFO WebSocket. Never await
+// Keep writes on one ordered route for the lifetime of the channel. Never await
 // between validating the route and rpc(): dispatch() enqueues the frame before
-// returning its promise. Direct/RTC can silently switch sockets, so stay serial there.
+// returning its promise.
 export class InputChannel {
   draining?: Promise<void>;
 
   constructor(ws: WebSocket, client: NexDeskClient, session: ActiveSession, done: () => void) {
     const id = session.sessionId;
+    const route = session.transport;
     const pending = new Set<Promise<unknown>>();
     let sequence = 0;
-    let touched = false;
+    let lastDown = 0;
+    let releasePending = 0;
     let stopped = false;
-    const release = async () => {
-      if (touched && client.connected && client.getSession(id) === session && session.grantedScopes.includes('input_control')) {
-        await client.rpc(id, 'input.state', { events: [{ kind: 'release' }] }, ACTOR, TIMEOUT).catch(() => {});
+    const release = async (): Promise<boolean> => {
+      if (!lastDown) return true;
+      if (!acceptsInput(client, session)) return false;
+      const result = await client.rpc(id, 'input.state', { events: [{ kind: 'release' }] }, ACTOR, TIMEOUT).catch(() => null);
+      if (result?.ok === true) {
+        lastDown = 0;
+        return true;
+      }
+      return false;
+    };
+    const ensureReleased = async () => {
+      for (const waitMs of [0, 250, 500]) {
+        if (!lastDown || client.getSession(id) !== session) return;
+        if (waitMs > 0) {
+          await new Promise<void>(resolve => {
+            const timer = setTimeout(finish, waitMs);
+            const offRetryRoute = client.on('transportChanged', info => { if (info.sessionId === id) finish(); });
+            const offRetryClose = client.on('sessionClosed', info => { if (info.sessionId === id) finish(); });
+            function finish() {
+              clearTimeout(timer);
+              offRetryRoute();
+              offRetryClose();
+              resolve();
+            }
+          });
+          if (!lastDown || client.getSession(id) !== session) return;
+        }
+        if (await release()) return;
       }
     };
     const stop = (reason: string) => {
@@ -36,10 +64,11 @@ export class InputChannel {
       offRoute();
       offSession();
       const settled = Promise.allSettled(pending);
-      // On the original relay, release immediately behind all accepted writes.
-      // Across a transport change, first fence off outstanding relay writes.
-      const cleanup = session.transport === 'relay' ? release() : settled.then(release);
-      this.draining = Promise.all([settled, cleanup]).then(done);
+      // On the original route, release immediately behind all accepted writes.
+      // Across a transport change, first fence off outstanding writes.
+      const immediate = session.transport === route && lastDown > releasePending ? release() : undefined;
+      // A browser close can precede failure of an already queued release.
+      this.draining = Promise.all([settled, immediate]).then(ensureReleased).then(done);
       if (ws.readyState === WebSocket.OPEN) ws.close(1008, reason);
     };
     const offRoute = client.on('transportChanged', info => {
@@ -52,7 +81,7 @@ export class InputChannel {
     ws.on('error', () => { stop('Input error'); ws.terminate(); });
     ws.on('message', (data, binary) => {
       if (stopped) return;
-      if (binary || !acceptsInput(client, session) || ws.readyState !== WebSocket.OPEN) return stop('Input unavailable');
+      if (binary || route !== session.transport || !acceptsInput(client, session) || ws.readyState !== WebSocket.OPEN) return stop('Input unavailable');
       try {
         const { seq, method, params } = JSON.parse(data.toString()) as {
           seq: number; method: InputMethod; params: RpcMethodMap[InputMethod]['params'];
@@ -61,22 +90,22 @@ export class InputChannel {
           return stop('Invalid input');
         }
         const events = 'events' in params ? params.events : undefined;
-        if (method === 'input.state' && (!Array.isArray(events) || !events.length || events.length > 128)) {
+        if (method === 'input.state' && (!Array.isArray(events) || !events.length || events.length > 128 ||
+          !events.every(isDesktopInputEvent))) {
           return stop('Invalid input batch');
         }
         const releasing = method === 'input.state' && events?.length === 1 && events[0]?.kind === 'release';
         if (pending.size >= WINDOW + (releasing ? 1 : 0) || ws.bufferedAmount > 256 * 1024) {
           return stop('Input overloaded');
         }
-        if (method === 'input.state' && events?.some(e => e.kind === 'button' || e.kind === 'key')) touched = true;
-        // The release itself is already queued on this FIFO. A normal Canvas
-        // teardown closes the socket immediately, often before its reply.
-        if (releasing) touched = false;
+        if (method === 'input.state' && events?.some(e => (e.kind === 'button' || e.kind === 'key') && e.down)) lastDown = seq;
+        if (releasing) releasePending = seq;
         sequence = seq;
         const response = client.rpc(id, method, params, ACTOR, TIMEOUT);
         pending.add(response);
         void response.then(result => {
           pending.delete(response);
+          if (releasing && result?.ok === true && lastDown < seq) lastDown = 0;
           if (!result?.ok) return stop('Input rejected');
           if (!stopped && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'input.ack', seq }));
         }, () => {
